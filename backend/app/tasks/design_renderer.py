@@ -1480,6 +1480,15 @@ def render_facebook_photo(self, job_id: int):
                 return
             original_missing = True
             job.design_engine_note = "original photo missing"
+        if idea is not None and idea.category == "photo":
+            job.status = PublishJobStatus.pending_design
+            job.last_error = (
+                "original photo missing" if original_missing
+                else "plain photo needs a repost or ChatGPT-edit source"
+            )
+            db.commit()
+            logger.warning("Facebook photo: job %d is a plain photo without a direct source/original", job_id)
+            return
         speaker_enabled = fmt == "chatgpt" and not prompt
         article = None
         if speaker_enabled and job.source_article_id:

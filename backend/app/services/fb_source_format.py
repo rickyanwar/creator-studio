@@ -9,6 +9,14 @@ def format_of(source: Any) -> str:
     return value if value in FB_FORMATS else "follow"
 
 
+def is_direct_photo(source: Any) -> bool:
+    """Repost, or ChatGPT with an edit prompt: the original photo itself is posted."""
+    fmt = format_of(source)
+    if fmt == "repost":
+        return True
+    return fmt == "chatgpt" and bool((getattr(source, "chatgpt_edit_prompt", None) or "").strip())
+
+
 def format_for_job(db, job) -> str:
     """Resolve the newest matching idea's source format; missing provenance follows."""
     from app.models.facebook_photo_ideas import FacebookPhotoIdea

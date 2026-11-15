@@ -225,7 +225,7 @@ export function FacebookTab({
                             className="input w-full text-sm"
                             value={editFbIdeaTitle}
                             onChange={(e) => setEditFbIdeaTitle(e.target.value)}
-                            placeholder={idea.category === "discussion" ? "Question" : idea.category === "quote" ? "Quote (no quotation marks)" : "Headline"}
+                            placeholder={idea.category === "photo" ? "Photo description (used to write the caption)" : idea.category === "discussion" ? "Question" : idea.category === "quote" ? "Quote (no quotation marks)" : "Headline"}
                           />
                           {idea.category === "quote" && (
                             <input

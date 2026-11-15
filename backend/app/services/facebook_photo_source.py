@@ -241,10 +241,45 @@ def fetch_photo_candidates(
     return out
 
 
+_PHOTO_PEOPLE_MIN_CONFIDENCE = 0.8
+
+
+def _photo_fields(desc: dict | None) -> dict | None:
+    """Idea fields for a plain photo from describe_image_for_caption's dict.
+    None when there is no usable description."""
+    if not isinstance(desc, dict):
+        return None
+    description = (desc.get("description") or "").strip()
+    if not description:
+        return None
+
+    people_names = []
+    raw_people = desc.get("people")
+    if isinstance(raw_people, list):
+        for item in raw_people:
+            if isinstance(item, dict):
+                name = item.get("name")
+                conf = item.get("confidence")
+                if isinstance(name, str) and name.strip() and isinstance(conf, (int, float)) and conf >= _PHOTO_PEOPLE_MIN_CONFIDENCE:
+                    people_names.append(name.strip())
+            elif isinstance(item, str) and item.strip():
+                people_names.append(item.strip())
+    people_or_none = ", ".join(people_names) if people_names else None
+
+    visible_raw = (desc.get("visible_text") or "").strip()
+    visible_or_none = visible_raw or None
+
+    return {
+        "design_title": description,
+        "design_subtitle": people_or_none,
+        "design_caption": visible_or_none,
+    }
+
+
 def _idea_fields(ctype: str, cls: dict) -> dict | None:
     """Map a classification onto the idea's design fields, per each template
     pool's render contract. None when the category isn't usable (other, or a
-    required field came back empty)."""
+    required field came back empty; plain photos for direct sources use _photo_fields)."""
     if ctype == "news" and cls["headline"]:
         return {"design_title": cls["headline"], "design_subtitle": None, "design_caption": None}
     if ctype == "quote" and cls["quote"] and cls["speaker"]:
@@ -432,6 +467,11 @@ def build_idea_from_candidate(db, fanpage, candidate: FacebookPhotoCandidate, so
     if candidate.fbid in _seen_fbids(db, fanpage.id):
         return None
 
+    from app.models.facebook_photo_sources import FacebookPhotoSource
+    from app.services.fb_source_format import is_direct_photo
+    source = db.query(FacebookPhotoSource).filter_by(id=source_id).first() if source_id else None
+    direct = is_direct_photo(source)
+
     # No photo-quality gate: only the photo's TEXT is used, and a slightly
     # soft graphic can still be perfectly legible.
     item = _download_photo(candidate.image_url, dest_dir, _MIN_SIZE)
@@ -441,12 +481,12 @@ def build_idea_from_candidate(db, fanpage, candidate: FacebookPhotoCandidate, so
         if int(item.width) > 1.6 * int(item.height) or int(item.height) > 1.6 * int(item.width):
             _record_seen(db, fanpage.id, candidate, item)
             return None
-        return _build_downloaded_idea(db, fanpage, candidate, source_id, item, niche, s)
+        return _build_downloaded_idea(db, fanpage, candidate, source_id, item, niche, s, direct=direct)
     finally:
         Path(item.local_path).unlink(missing_ok=True)
 
 
-def _build_downloaded_idea(db, fanpage, candidate, source_id, item, niche, settings):
+def _build_downloaded_idea(db, fanpage, candidate, source_id, item, niche, settings, direct: bool = False):
     from app.models.facebook_photo_ideas import FacebookPhotoIdea
     from app.services.facebook_content_classifier import classify_facebook_photo
 
@@ -485,6 +525,17 @@ def _build_downloaded_idea(db, fanpage, candidate, source_id, item, niche, setti
                 candidate.fbid, fanpage.id, exc,
             )
             return None
+
+    if not fields and direct and cls["on_topic"]:
+        from app.services.caption_grounding import describe_image_for_caption
+        fields = _photo_fields(describe_image_for_caption(image_bytes, niche_hint=niche))
+        if not fields:
+            logger.warning(
+                "Facebook photo: describe failed fbid=%s fanpage %d — left unseen, retried next tick",
+                candidate.fbid, fanpage.id,
+            )
+            return None
+        ctype = "photo"
 
     gi = _record_seen(db, fanpage.id, candidate, item)
     if gi is None:
