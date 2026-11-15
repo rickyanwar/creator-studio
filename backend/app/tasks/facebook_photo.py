@@ -128,10 +128,26 @@ def _topup_queue(db, fanpage) -> int:
     return created
 
 
+def _photo_description(idea) -> dict:
+    """image_description for build_caption_prompt, rebuilt from a plain-photo idea."""
+    return {
+        "description": idea.design_title or "",
+        "visible_text": idea.design_caption or "",
+        "people": [n.strip() for n in (idea.design_subtitle or "").split(",") if n.strip()],
+        "is_meme": False,
+    }
+
+
 def _caption_inputs(idea, title: str) -> tuple[str, str | None]:
     """(caption context, verbatim quote) for build_caption_prompt. A quote's
     caption must repeat the exact quote rendered on the card (same reason
     as ig_recreate); a discussion's must invite readers to take a side."""
+    if idea.category == "photo":
+        return (
+            "A photo post with no text of its own. Write the caption from the IMAGE DESCRIPTION below; "
+            "do not invent facts it does not support.",
+            None,
+        )
     if idea.category == "quote":
         speaker = (idea.design_subtitle or "").strip()
         quoted = f'{speaker}: "{title}"' if speaker else f'"{title}"'
@@ -170,13 +186,14 @@ def _consume_one(db, fanpage) -> bool:
         return False
 
     title = idea.design_title
+    is_photo = idea.category == "photo"
     try:
         context, quote_text = _caption_inputs(idea, title)
         caption, provider = generate_caption(
             build_caption_prompt(
                 fanpage, fanpage.name, context, source=None,
                 quote_text=quote_text, with_attribution=False,
-                image_description=None,
+                image_description=_photo_description(idea) if is_photo else None,
             ),
         )
         caption = strip_credit_lines(caption)
@@ -186,7 +203,7 @@ def _consume_one(db, fanpage) -> bool:
 
     # render_facebook_photo re-resolves (and falls back from) this; pinning
     # it here keeps the category visible on the job for the Queue/History.
-    template = resolve_template(db, idea.category, fanpage=fanpage)
+    template = None if is_photo else resolve_template(db, idea.category, fanpage=fanpage)
 
     job = PublishJob(
         fanpage_id=fanpage.id,
@@ -197,8 +214,8 @@ def _consume_one(db, fanpage) -> bool:
         # on Facebook" link for the History page.
         source_gallery_image_id=idea.gallery_image_id,
         design_title=title,
-        design_subtitle=idea.design_subtitle,
-        design_caption=idea.design_caption,
+        design_subtitle=None if is_photo else idea.design_subtitle,
+        design_caption=None if is_photo else idea.design_caption,
         ai_generated_caption=caption,
         ai_provider_used=AIProvider(provider),
         design_template_id=template.id if template else None,
