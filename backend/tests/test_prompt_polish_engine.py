@@ -17,6 +17,7 @@ from app.models.target_fanpages import TargetFanpage
 @pytest.mark.parametrize("account,expected", [
     ("chatgpt:utama", "chatgpt"),
     ("codex:cx/gpt-6.1-sol", "codex"),
+    ("antigravity:FlashFast", "antigravity"),
     ("andis", "argon"), ("budi", "argon"),
     ("tiska", "argon"), ("mamiqq", "argon"),
     (None, None), ("", None), (42, None), ({}, None),

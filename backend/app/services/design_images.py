@@ -131,6 +131,7 @@ def _vision_chat(content: list, max_tokens: int = 1500, temperature: float = 0, 
     from openai import OpenAI  # type: ignore
     from app.services.ai_caption import log_ai_copy_event
     from app.services.nine_router import get_nine_router_config
+    from app.services.ai_errors import is_account_error, VisionAccountError
 
     cfg = get_nine_router_config()
     if not cfg.base_url:
@@ -149,6 +150,7 @@ def _vision_chat(content: list, max_tokens: int = 1500, temperature: float = 0, 
     t0 = time.monotonic()
     models_tried: list[str] = []
     last_exc: Exception | None = None
+    account_error: bool = False
     # The 9Router relay sometimes answers "User location is not supported" for a moment and then works
     # again (owner 2026-10-24). Those 400s come back at once, so a short wait and another pass is cheap;
     # no other error is retried, so a slow or dead model never makes a card slower.
@@ -183,6 +185,11 @@ def _vision_chat(content: list, max_tokens: int = 1500, temperature: float = 0, 
             except Exception as exc:
                 last_exc = exc
                 logger.debug("vision model %s failed: %s", model, exc)
+                if is_account_error(exc):
+                    account_error = True
+                    break
+        if account_error:
+            break
 
     log_ai_copy_event(
         context=context, fanpage_id=None, article_id=None, outcome="failed",
@@ -191,6 +198,8 @@ def _vision_chat(content: list, max_tokens: int = 1500, temperature: float = 0, 
         latency_ms=int((time.monotonic() - t0) * 1000),
     )
     vision_breaker.record_failure()
+    if account_error:
+        raise VisionAccountError(str(last_exc)) from last_exc
     raise last_exc or RuntimeError("no vision models configured")
 
 

@@ -24,6 +24,8 @@ def polish_engine(account) -> str | None:
         return "chatgpt"
     if account.startswith("codex"):
         return "codex"
+    if account.startswith("antigravity"):
+        return "antigravity"
     return "argon"
 
 

@@ -12,7 +12,7 @@ from app.services.ai_video_dispatch import _utcnow
 from app.services.ai_video_narration import prompt_engine
 from app.services.ai_video_clip_qc import (
     CLIP_QC_WAIT_LIMIT_S, CLIP_QC_WAIT_RETRY_S,
-    accept_attempt, best_attempt, logic_check, max_attempts_for_job,
+    accept_attempt, best_attempt, logic_check, logic_check_with_engine, max_attempts_for_job,
 )
 
 logger = logging.getLogger(__name__)
@@ -41,7 +41,10 @@ def _still_current(db, job_id: int, generation: int) -> bool:
 def check_clip(qc_id: int):
     from app.models.ai_video import VideoClipQc, VideoJob
     from app.models.target_fanpages import TargetFanpage
-    from app.services.prompt_polish import PolishUnavailable, get_polish_config, repolish_clip
+    from app.services.ai_video_engines import get_engines, record_qc_engines
+    from app.services.prompt_polish import (
+        PolishUnavailable, get_polish_config, polish_config_for_fanpage, repolish_clip,
+    )
     from app.services.video_templates import fanpage_niche, get_template
 
     db = SessionLocal()
@@ -70,6 +73,7 @@ def check_clip(qc_id: int):
             template = get_template(job.template_key)
             fanpage = db.query(TargetFanpage).filter_by(id=job.fanpage_id).first()
             niche = fanpage_niche(fanpage)
+            engines = get_engines(db, job.fanpage_id)
         except Exception as exc:
             db.commit()
             _wait(db, row, f"clip QC setup error: {type(exc).__name__}")
@@ -92,6 +96,7 @@ def check_clip(qc_id: int):
         clip_attempt = row.attempt
         clip_index = row.clip_index
         clips_total = len(job.clips or [])
+        fanpage_id = job.fanpage_id
         job_id = job.id
         max_attempts = max_attempts_for_job(job)
         no_voice = (job.narration or {}).get("engine") in ("tts", "asmr")
@@ -105,7 +110,9 @@ def check_clip(qc_id: int):
                 check_clip_speech.delay(row.id)
                 return
             try:
-                issues = logic_check(clip_path, clip_prompt, previous_path)
+                issues, used_check = logic_check_with_engine(
+                    clip_path, clip_prompt, previous_path, engine=engines["check_engine"],
+                )
             except Exception as exc:
                 _wait(db, row, f"vision QC unavailable: {str(exc)[:200]}")
                 return
@@ -121,6 +128,7 @@ def check_clip(qc_id: int):
             row.minor_count = sum(1 for issue in issues if issue.get("severity") == "minor")
             row.status = "passed" if row.major_count == 0 else "failed"
             row.waiting_reason = None
+            record_qc_engines(db, row.id, check_engine=used_check)
             db.commit()
 
         clip_issues = row.issues or []
@@ -138,7 +146,7 @@ def check_clip(qc_id: int):
 
         has_speech = no_voice and (row.speech or {}).get("words", 0) >= SPEECH_MIN_WORDS
         if clip_attempt < max_attempts and not (has_speech and clip_attempt >= 2):
-            config = get_polish_config(db)
+            config = polish_config_for_fanpage(db, get_polish_config(db), fanpage_id)
             db.commit()
             next_prompt = clip_prompt
             if config is not None:
@@ -162,6 +170,8 @@ def check_clip(qc_id: int):
             row.verdict = "retry"
             row.next_prompt = next_prompt
             row.processing_until = None
+            if config is not None and next_prompt != clip_prompt:
+                record_qc_engines(db, row.id, prompt_engine=engines["prompt_engine"])
             db.commit()
             return
 
