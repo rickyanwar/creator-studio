@@ -2,8 +2,8 @@
 
 import { useState } from "react";
 
-export const polishEngineName = (engine?: "chatgpt" | "codex" | "argon" | null) =>
-  engine === "chatgpt" ? "ChatGPT" : engine === "codex" ? "Codex" : engine === "argon" ? "Argon" : null;
+export const polishEngineName = (engine?: "chatgpt" | "codex" | "argon" | "antigravity" | null) =>
+  engine === "chatgpt" ? "ChatGPT" : engine === "codex" ? "Codex" : engine === "antigravity" ? "Antigravity" : engine === "argon" ? "Argon" : null;
 
 export interface PromptPolishClipItem {
   index?: number;
@@ -15,7 +15,7 @@ export interface PromptPolishClipItem {
 export interface PromptPolishViewProps {
   clips: PromptPolishClipItem[];
   changes?: string[];
-  engine?: "chatgpt" | "codex" | "argon" | null;
+  engine?: "chatgpt" | "codex" | "argon" | "antigravity" | null;
 }
 
 export function PromptPolishView({ clips = [], changes = [], engine }: PromptPolishViewProps) {

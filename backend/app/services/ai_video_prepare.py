@@ -17,7 +17,7 @@ from app.services.ai_video_fill import (
     fill_idea,
     research_ready,
 )
-from app.services.prompt_polish import PolishConfig, PolishInterrupted, polish_clips
+from app.services.prompt_polish import PolishConfig, PolishInterrupted, polish_clips, polish_config_for_fanpage
 from app.services.video_templates import (
     allowed_video_templates,
     fit_clips_to_credits,
@@ -193,6 +193,7 @@ def candidate_ideas(db, fanpage) -> list[VideoIdea]:
 
 def prepare_idea(db, idea, fanpage, config: PolishConfig) -> str:
     """Fill and polish one idea. Returns 'prepared' | 'failed' | 'skipped'."""
+    config = polish_config_for_fanpage(db, config, getattr(fanpage, "id", None))
     template = get_template(idea.template_key)
     clips = planned_clip_count(idea, fanpage, template)
     if clips is None:

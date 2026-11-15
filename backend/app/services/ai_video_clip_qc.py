@@ -21,6 +21,7 @@ logger = logging.getLogger(__name__)
 CLIP_QC_MAX_ATTEMPTS = 4
 CLIP_QC_WAIT_RETRY_S = 120
 CLIP_QC_WAIT_LIMIT_S = 6 * 3600
+CODEX_CHECK_MODELS = ("cx/gpt-6.1-sol", "cx/gpt-6-sol")
 
 
 def max_attempts_for_job(job) -> int:
@@ -125,8 +126,8 @@ def parse_logic_answer(text: str) -> list[dict]:
             and item.get("severity") in ("major", "minor")]
 
 
-def logic_check(clip_path: str, clip_prompt: str, previous_clip_path: str | None) -> list[dict]:
-    from app.services.design_images import _vision_chat, _vision_datauri
+def _logic_content(clip_path: str, clip_prompt: str, previous_clip_path: str | None) -> list:
+    from app.services.design_images import _vision_datauri
 
     sheet = contact_sheet(clip_path, n=8)
     try:
@@ -135,15 +136,149 @@ def logic_check(clip_path: str, clip_prompt: str, previous_clip_path: str | None
         logger.warning("Could not save the QC contact sheet for %s", clip_path, exc_info=True)
     frame_times = contact_sheet_times(_duration(clip_path), n=8)
     prompt = build_logic_prompt(clip_prompt, has_previous_frame=bool(previous_clip_path), frame_times=frame_times)
-    content = [{"type": "text", "text": prompt},
-               {"type": "image_url", "image_url": {"url": _vision_datauri(sheet, max_dim=1024)}}]
+    content = [
+        {"type": "text", "text": prompt},
+        {"type": "image_url", "image_url": {"url": _vision_datauri(sheet, max_dim=1024)}},
+    ]
     if previous_clip_path:
         content.append({"type": "image_url", "image_url": {"url": _vision_datauri(last_frame_jpeg(previous_clip_path), max_dim=1024)}})
+    return content
 
-    def check():
-        return parse_logic_answer(_vision_chat(content, max_tokens=1500, context="ai_video_clip_qc"))
 
-    return run_vision_check(check, label="ai_video_clip_qc")
+def _codex_vision_chat(content: list, max_tokens: int = 1500, http_post=None) -> str:
+    import time
+    from datetime import datetime, timezone
+    import httpx
+    from app.database import SessionLocal
+    from app.services.ai_caption import log_ai_copy_event
+    from app.services.ai_errors import is_account_error, VisionAccountError
+    from app.services.codex_budget import codex_resting
+    from app.services.nine_router import get_nine_router_config
+
+    cfg = get_nine_router_config()
+    if not cfg.base_url:
+        raise RuntimeError("9Router base URL not configured")
+
+    try:
+        db = SessionLocal()
+        try:
+            resting = codex_resting(db, datetime.now(timezone.utc))
+        except Exception as exc:
+            logger.warning("ai_video_clip_qc: codex_resting check failed: %s", exc)
+            resting = False
+        finally:
+            db.close()
+    except Exception as exc:
+        logger.warning("ai_video_clip_qc: db session failed for codex_resting: %s", exc)
+        resting = False
+
+    if resting:
+        raise VisionAccountError("codex resting")
+
+    post_fn = http_post or httpx.post
+    url = f"{cfg.base_url.rstrip('/')}/chat/completions"
+    headers = {"Authorization": f"Bearer {cfg.api_key or 'sk-9router'}"}
+    remembered: list[str] = []
+    models_tried: list[str] = []
+    account_error: VisionAccountError | None = None
+    t0 = time.monotonic()
+
+    for model in CODEX_CHECK_MODELS:
+        models_tried.append(model)
+        try:
+            resp = post_fn(
+                url,
+                headers=headers,
+                json={"model": model, "messages": [{"role": "user", "content": content}], "max_tokens": max_tokens, "stream": False},
+                timeout=120,
+            )
+        except (httpx.TransportError, OSError):
+            remembered.append(f"{model}: unreachable")
+            continue
+        status_code = getattr(resp, "status_code", 500)
+        resp_text = getattr(resp, "text", "")
+        if status_code != 200:
+            if is_account_error(resp_text, status_code):
+                account_error = VisionAccountError(f"{model}: HTTP {status_code}")
+                remembered.append(f"{model}: HTTP {status_code}")
+                break
+            remembered.append(f"{model}: HTTP {status_code}")
+            continue
+        try:
+            data = resp.json()
+            text = (data["choices"][0]["message"]["content"] or "").strip()
+        except (KeyError, IndexError, TypeError, ValueError):
+            remembered.append(f"{model}: bad answer")
+            continue
+        if not text:
+            remembered.append(f"{model}: empty answer")
+            continue
+
+        log_ai_copy_event(
+            context="ai_video_clip_qc",
+            fanpage_id=None,
+            article_id=None,
+            outcome="success" if len(models_tried) == 1 else "recovered",
+            models_tried=models_tried,
+            final_provider=model,
+            error_message="; ".join(remembered) if remembered else None,
+            latency_ms=int((time.monotonic() - t0) * 1000),
+        )
+        return text
+
+    err_msg = "; ".join(remembered) if remembered else "no models tried"
+    log_ai_copy_event(
+        context="ai_video_clip_qc",
+        fanpage_id=None,
+        article_id=None,
+        outcome="failed",
+        models_tried=models_tried,
+        final_provider=None,
+        error_message=str(account_error or err_msg),
+        latency_ms=int((time.monotonic() - t0) * 1000),
+    )
+    if account_error is not None:
+        raise account_error
+    raise RuntimeError("codex vision failed: " + err_msg)
+
+
+CHECK_ENGINES = ("antigravity", "codex")
+
+
+def logic_check_with_engine(
+    clip_path: str,
+    clip_prompt: str,
+    previous_clip_path: str | None,
+    engine: str = "antigravity",
+    http_post=None,
+) -> tuple[list[dict], str]:
+    from app.services.design_images import _vision_chat
+
+    content = _logic_content(clip_path, clip_prompt, previous_clip_path)
+    primary = engine if engine in CHECK_ENGINES else "antigravity"
+    order = [primary, "codex" if primary == "antigravity" else "antigravity"]
+    last_exc: Exception | None = None
+    for eng in order:
+        try:
+            if eng == "antigravity":
+                issues = run_vision_check(
+                    lambda: parse_logic_answer(_vision_chat(content, max_tokens=1500, context="ai_video_clip_qc")),
+                    label="ai_video_clip_qc",
+                )
+                return issues, eng
+            elif eng == "codex":
+                return parse_logic_answer(_codex_vision_chat(content, http_post=http_post)), eng
+        except Exception as exc:
+            last_exc = exc
+            logger.warning("logic_check_with_engine %s failed: %s", eng, exc)
+
+    if last_exc is not None:
+        raise last_exc
+    raise RuntimeError("all check engines failed")
+
+
+def logic_check(clip_path: str, clip_prompt: str, previous_clip_path: str | None) -> list[dict]:
+    return logic_check_with_engine(clip_path, clip_prompt, previous_clip_path, engine="antigravity")[0]
 
 
 def best_attempt(rows):
@@ -175,6 +310,8 @@ def clip_qc_history(db, job) -> dict:
         )
         .all()
     )
+    from app.services.ai_video_engines import qc_engines_for
+    engine_map = qc_engines_for(db, [r.id for r in rows])
 
     base = (get_settings().storage_base_url or "http://localhost/media").rstrip("/")
     grouped: dict[tuple[int, int], list[VideoClipQc]] = {}
@@ -224,6 +361,8 @@ def clip_qc_history(db, job) -> dict:
                 "waiting_reason": row.waiting_reason,
                 "clip_url": clip_url,
                 "sheet_url": sheet_url,
+                "check_engine": engine_map.get(row.id, {}).get("check_engine"),
+                "prompt_engine": engine_map.get(row.id, {}).get("prompt_engine"),
                 "used_in_video": bool(current_gen and used_attempt is not None and row.attempt == used_attempt),
                 "created_at": row.created_at.isoformat() if row.created_at else None,
             })

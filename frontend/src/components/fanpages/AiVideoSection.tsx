@@ -2,9 +2,10 @@
 
 import { useEffect, useRef, useState } from "react";
 import { Icon } from "@iconify/react";
+import useSWR from "swr";
 import useSWRImmutable from "swr/immutable";
-import type { FanpageDetail, AiVideoTemplate, TtsVoice } from "@/lib/types";
-import { listTtsVoices, previewAiVideoOverlay } from "@/lib/api";
+import type { FanpageDetail, AiVideoTemplate, TtsVoice, AiVideoEngines } from "@/lib/types";
+import { listTtsVoices, previewAiVideoOverlay, getAiVideoEngines, putAiVideoEngines } from "@/lib/api";
 import { LockedField, isLocked } from "@/components/brand/group-share/laneLock";
 
 type Props = {
@@ -20,6 +21,14 @@ export function AiVideoSection({ form, set, templates = [], onNavigateTab, locke
   const { data: voices = [] } = useSWRImmutable("ai-video-tts-voices", () =>
     listTtsVoices().then((r) => r.data as TtsVoice[])
   );
+  const { data: engines, mutate: mutateEngines } = useSWR(
+    form.id ? ["ai-video-engines", form.id] : null,
+    () => (form.id ? getAiVideoEngines(form.id) : null)
+  );
+  const [engineValues, setEngineValues] = useState<AiVideoEngines | null>(null);
+  useEffect(() => {
+    if (engines) setEngineValues(engines);
+  }, [engines]);
   const enabled = !!form.ai_video_enabled;
   const selectedTemplates: string[] = form.ai_video_templates ?? (form.ai_video_template ? [form.ai_video_template] : []);
   const firstKey = selectedTemplates[0] ?? form.ai_video_template;
@@ -48,6 +57,9 @@ export function AiVideoSection({ form, set, templates = [], onNavigateTab, locke
 
   const [previewUrl, setPreviewUrl] = useState<string | null>(null);
   const [previewing, setPreviewing] = useState(false);
+  const [savingField, setSavingField] = useState<"check_engine" | "prompt_engine" | null>(null);
+  const [engineSaveStatus, setEngineSaveStatus] = useState<"idle" | "saving" | "saved" | "error">("idle");
+  const engineSaveTimerRef = useRef<NodeJS.Timeout | null>(null);
   const voiceAudio = useRef<HTMLAudioElement | null>(null);
   const [playingVoice, setPlayingVoice] = useState<string | null>(null);
   const [voicePreviewError, setVoicePreviewError] = useState<string | null>(null);
@@ -60,7 +72,47 @@ export function AiVideoSection({ form, set, templates = [], onNavigateTab, locke
       voiceAudio.current.onerror = null;
       voiceAudio.current.pause();
     }
+    if (engineSaveTimerRef.current) clearTimeout(engineSaveTimerRef.current);
   }, []);
+
+  const handleEngineChange = async (field: "check_engine" | "prompt_engine", value: string) => {
+    if (!form.id) return;
+    setSavingField(field);
+    setEngineSaveStatus("saving");
+    const next: AiVideoEngines = {
+      check_engine: engineValues?.check_engine ?? "antigravity",
+      prompt_engine: engineValues?.prompt_engine ?? "chatgpt_codex",
+      [field]: value,
+    } as AiVideoEngines;
+    setEngineValues(next);
+    try {
+      await putAiVideoEngines(form.id, next);
+      await mutateEngines(next, false);
+      setEngineSaveStatus("saved");
+      if (engineSaveTimerRef.current) clearTimeout(engineSaveTimerRef.current);
+      engineSaveTimerRef.current = setTimeout(() => {
+        setEngineSaveStatus("idle");
+        setSavingField(null);
+      }, 2500);
+    } catch {
+      setEngineValues(engines ?? null);
+      setEngineSaveStatus("error");
+    }
+  };
+
+  const renderEngineStatus = (field: "check_engine" | "prompt_engine") => {
+    if (savingField !== field) return null;
+    if (engineSaveStatus === "saving") {
+      return <span className="text-[11px] text-text-secondary">Saving…</span>;
+    }
+    if (engineSaveStatus === "saved") {
+      return <span className="text-[11px] text-pri-text font-medium">Saved</span>;
+    }
+    if (engineSaveStatus === "error") {
+      return <span className="text-[11px] text-red-500 font-medium">Could not save</span>;
+    }
+    return null;
+  };
 
   const previewVoice = (key: string, voice: string) => {
     const audio = voiceAudio.current ?? (voiceAudio.current = new Audio());
@@ -230,6 +282,52 @@ export function AiVideoSection({ form, set, templates = [], onNavigateTab, locke
                 </p>
               </div>
             )}
+            <div className="sm:col-span-2 space-y-2">
+              <h3 className="label">AI engines</h3>
+              {!form.id ? (
+                <p className="text-[11px] text-text-secondary">Save the brand first to choose engines.</p>
+              ) : (
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                  <div>
+                    <label htmlFor="clip-check-engine-ai-video" className="label">Clip check engine</label>
+                    <div className="flex items-center gap-2 flex-wrap">
+                      <select
+                        id="clip-check-engine-ai-video"
+                        className="input w-full sm:w-64"
+                        value={engineValues?.check_engine ?? "antigravity"}
+                        onChange={(e) => handleEngineChange("check_engine", e.target.value)}
+                      >
+                        <option value="antigravity">Antigravity (Gemini Flash)</option>
+                        <option value="codex">Codex (GPT)</option>
+                      </select>
+                      {renderEngineStatus("check_engine")}
+                    </div>
+                    <p className="text-[11px] text-text-secondary mt-1">
+                      Looks at the frames of every clip. If this engine is blocked or out of quota, the other one checks the clip.
+                    </p>
+                  </div>
+                  <div>
+                    <label htmlFor="prompt-engine-ai-video" className="label">Prompt engine</label>
+                    <div className="flex items-center gap-2 flex-wrap">
+                      <select
+                        id="prompt-engine-ai-video"
+                        className="input w-full sm:w-64"
+                        value={engineValues?.prompt_engine ?? "chatgpt_codex"}
+                        onChange={(e) => handleEngineChange("prompt_engine", e.target.value)}
+                      >
+                        <option value="antigravity">Antigravity (Gemini Flash)</option>
+                        <option value="chatgpt_codex">ChatGPT CLI, then Codex</option>
+                        <option value="codex_chatgpt">Codex, then ChatGPT CLI</option>
+                      </select>
+                      {renderEngineStatus("prompt_engine")}
+                    </div>
+                    <p className="text-[11px] text-text-secondary mt-1">
+                      Writes the clip prompts and rewrites a prompt after a failed check. Argon is always the last fallback.
+                    </p>
+                  </div>
+                </div>
+              )}
+            </div>
             <div className="sm:col-span-2">
               <label className="label">Allowed Video Templates</label>
               <p className="text-[11px] text-text-secondary mb-2">

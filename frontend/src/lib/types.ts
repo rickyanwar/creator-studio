@@ -730,6 +730,10 @@ export interface ClipQcIssue {
   severity: "major" | "minor";
 }
 
+export type AiVideoCheckEngine = "antigravity" | "codex";
+export type AiVideoPromptEngine = "antigravity" | "chatgpt_codex" | "codex_chatgpt";
+export type AiVideoEngines = { check_engine: AiVideoCheckEngine; prompt_engine: AiVideoPromptEngine };
+
 export interface ClipQcAttempt {
   id: number;
   attempt: number;
@@ -743,6 +747,8 @@ export interface ClipQcAttempt {
   waiting_reason: string | null;
   clip_url: string | null;
   sheet_url: string | null;
+  check_engine?: string | null;
+  prompt_engine?: string | null;
   used_in_video: boolean;
   created_at: string;
 }
@@ -853,7 +859,7 @@ export interface PromptPolishClip {
 }
 
 export interface PromptPolishIdea {
-  engine?: "chatgpt" | "codex" | "argon" | null;
+  engine?: "chatgpt" | "codex" | "argon" | "antigravity" | null;
   idea_id: number;
   state: "off" | "polished" | "waiting" | "failed" | string;
   prepared_at: string | null;
@@ -866,7 +872,7 @@ export interface PromptPolishIdea {
 }
 
 export interface PromptPolishJob {
-  engine?: "chatgpt" | "codex" | "argon" | null;
+  engine?: "chatgpt" | "codex" | "argon" | "antigravity" | null;
   job_id: number;
   polished: boolean;
   clips: PromptPolishClip[];

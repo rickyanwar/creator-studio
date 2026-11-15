@@ -1,5 +1,5 @@
 import axios from "axios";
-import type { ClipQcHistory, PromptPolishHealth, PromptPolishIdea, PromptPolishJob, ScraperHealth } from "./types";
+import type { AiVideoEngines, ClipQcHistory, PromptPolishHealth, PromptPolishIdea, PromptPolishJob, ScraperHealth } from "./types";
 
 const API_URL = process.env.NEXT_PUBLIC_API_URL || "http://localhost:8000";
 
@@ -487,7 +487,7 @@ export const getPromptPolishIdeaStates = (ids: number[]) =>
     params: { ids: ids.join(",") },
   });
 export const getPromptPolishIdeaEngines = (ids: number[]) =>
-  api.get<Record<string, "chatgpt" | "codex" | "argon" | null>>("/prompt-polish/ideas-engine", {
+  api.get<Record<string, "chatgpt" | "codex" | "argon" | "antigravity" | null>>("/prompt-polish/ideas-engine", {
     params: { ids: ids.join(",") },
   });
 // F1 Drivers
@@ -614,6 +614,10 @@ export const createFbGroup = (data: import("./types").FbGroupIn) =>
 export const updateFbGroup = (id: number, data: Partial<import("./types").FbGroupIn>) =>
   api.patch<import("./types").FbGroup>(`/fb-groups/${id}`, data).then((r) => r.data);
 export const deactivateFbGroup = (id: number) => api.delete(`/fb-groups/${id}`).then((r) => r.data);
+export const getAiVideoEngines = (id: number) =>
+  api.get<AiVideoEngines>(`/fanpages/${id}/ai-video-engines`).then((r) => r.data);
+export const putAiVideoEngines = (id: number, data: AiVideoEngines) =>
+  api.put<AiVideoEngines>(`/fanpages/${id}/ai-video-engines`, data).then((r) => r.data);
 export const getGroupShare = (id: number) =>
   api.get<import("./types").GroupShareConfig>(`/fanpages/${id}/group-share`).then((r) => r.data);
 export const updateGroupShare = (id: number, data: import("./types").GroupShareConfig) =>

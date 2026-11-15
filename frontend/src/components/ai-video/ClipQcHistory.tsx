@@ -12,6 +12,24 @@ const OUTCOME_CONFIG: Record<ClipQcClip["outcome"], { label: string; className: 
   discarded: { label: "Discarded by restart", className: "bg-surface2 text-text2" },
 };
 
+const ENGINE_LABELS: Record<string, string> = {
+  antigravity: "Antigravity (Gemini Flash)",
+  codex: "Codex (GPT)",
+  chatgpt_codex: "ChatGPT CLI, then Codex",
+  codex_chatgpt: "Codex, then ChatGPT CLI",
+};
+
+function formatAttemptEngines(check?: string | null, prompt?: string | null): string | null {
+  const parts: string[] = [];
+  if (check) {
+    parts.push(`Check: ${ENGINE_LABELS[check] ?? check}`);
+  }
+  if (prompt) {
+    parts.push(`Prompt: ${ENGINE_LABELS[prompt] ?? prompt}`);
+  }
+  return parts.length > 0 ? parts.join(" · ") : null;
+}
+
 function getVerdictInfo(verdict: ClipQcAttempt["verdict"]) {
   switch (verdict) {
     case "pass":
@@ -92,6 +110,7 @@ export default function ClipQcHistorySection({ jobId }: { jobId: number }) {
                   <div className="flex gap-2 overflow-x-auto pb-1 mt-1.5">
                     {clip.attempts.map((att) => {
                       const verdict = getVerdictInfo(att.verdict);
+                      const engineLabel = formatAttemptEngines(att.check_engine, att.prompt_engine);
                       return (
                         <div
                           key={att.id ?? att.attempt}
@@ -103,6 +122,12 @@ export default function ClipQcHistorySection({ jobId }: { jobId: number }) {
                             <span className="text-text">Attempt {att.attempt}</span>
                             <span className={verdict.className}>{verdict.label}</span>
                           </div>
+
+                          {engineLabel && (
+                            <p className="text-[10px] text-text2 mt-0.5 leading-tight">
+                              {engineLabel}
+                            </p>
+                          )}
 
                           {att.used_in_video && (
                             <div className="mt-1">

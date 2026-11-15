@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
+import dataclasses
 import hashlib
 import json
 import logging
@@ -13,6 +14,7 @@ from dataclasses import dataclass, field
 import httpx
 
 from app.models.settings import Settings
+from app.services.ai_errors import is_account_error
 from app.services.encryption import decrypt
 from app.services.gptcli_client import (
     GptcliConfig,
@@ -27,6 +29,12 @@ logger = logging.getLogger(__name__)
 GENERATE_TIMEOUT_S = 900
 # Owner 2026-11-02: Codex is allowed for prompt polish only, as the 2nd engine.
 CODEX_POLISH_MODELS = ("cx/gpt-6.1-sol", "cx/gpt-6-sol")
+ANTIGRAVITY_POLISH_MODELS = (
+    "FlashFast",
+    "ag/gemini-3.8-flash-medium",
+    "ag/gemini-3.8-flash-low",
+    "ag/gemini-3.8-flash-high",
+)
 
 PROTECTED_PHRASES = (
     "no text",
@@ -129,6 +137,7 @@ class PolishConfig:
     token: str
     model: str
     chatgpt: GptcliConfig | None = None
+    engine: str = "chatgpt_codex"
 
 
 @dataclass
@@ -171,6 +180,13 @@ def get_polish_config(db) -> PolishConfig | None:
         chatgpt_cfg = None
 
     return PolishConfig(base_url=base_url, token=token, model=model, chatgpt=chatgpt_cfg)
+
+
+def polish_config_for_fanpage(db, config, fanpage_id):
+    if config is None:
+        return None
+    from app.services.ai_video_engines import get_engines
+    return dataclasses.replace(config, engine=get_engines(db, fanpage_id)["prompt_engine"])
 
 
 def build_instruction(clips: list[dict], *, template, niche: str | None, narration_engine: str = "flow") -> str:
@@ -498,25 +514,93 @@ def _post_generate_codex(prompt: str, http_post=None):
     raise PolishUnavailable("codex_unavailable", "; ".join(remembered))
 
 
+def _post_generate_antigravity(prompt: str, http_post=None):
+    from app.services.nine_router import get_nine_router_config
+    cfg = get_nine_router_config()
+    if not cfg.base_url or not cfg.api_key:
+        raise PolishUnavailable("antigravity_unavailable", "9Router is not configured")
+
+    post_fn = http_post or httpx.post
+    url = f"{cfg.base_url.rstrip('/')}/chat/completions"
+    remembered: list[str] = []
+
+    for model in ANTIGRAVITY_POLISH_MODELS:
+        started = time.monotonic()
+        try:
+            resp = post_fn(
+                url,
+                headers={"Authorization": f"Bearer {cfg.api_key}"},
+                json={"model": model, "messages": [{"role": "user", "content": prompt}], "stream": False},
+                timeout=GENERATE_TIMEOUT_S,
+            )
+        except (httpx.TransportError, OSError):
+            remembered.append(f"{model}: unreachable")
+            continue
+        if resp.status_code != 200:
+            resp_text = getattr(resp, "text", "")
+            if is_account_error(resp_text, resp.status_code):
+                raise PolishUnavailable("antigravity_unavailable", f"{model}: HTTP {resp.status_code} (account)")
+            remembered.append(f"{model}: HTTP {resp.status_code}")
+            continue
+        try:
+            text = resp.json()["choices"][0]["message"]["content"]
+        except (KeyError, IndexError, TypeError, ValueError):
+            remembered.append(f"{model}: bad answer")
+            continue
+        if not text or not text.strip():
+            remembered.append(f"{model}: empty answer")
+            continue
+        return GptcliTextResponse(text=text, account=f"antigravity:{model}", seconds=round(time.monotonic() - started, 1))
+
+    raise PolishUnavailable("antigravity_unavailable", "; ".join(remembered))
+
+
 def _ask(config: PolishConfig, prompt: str, http_post=None, attempt: int = 1):
     tried: list[str] = []
-    if config.chatgpt and gptcli_text_unavailable_until() is None:
-        try:
-            resp = _post_generate_chatgpt(config.chatgpt, prompt, http_post=http_post)
-            logger.info("prompt_polish attempt %d: answered by ChatGPT", attempt)
-            return resp
-        except PolishUnavailable as exc:
-            tried.append(f"chatgpt: {exc.kind}")
-            logger.info("prompt_polish attempt %d: ChatGPT unavailable (%s); asking Codex", attempt, exc.kind)
-    else:
-        tried.append("chatgpt: not available")
-    try:
+
+    def _step_chatgpt():
+        if not (config.chatgpt and gptcli_text_unavailable_until() is None):
+            tried.append("chatgpt: not available")
+            return None
+        resp = _post_generate_chatgpt(config.chatgpt, prompt, http_post=http_post)
+        logger.info("prompt_polish attempt %d: answered by ChatGPT", attempt)
+        return resp
+
+    def _step_codex():
         resp = _post_generate_codex(prompt, http_post=http_post)
         logger.info("prompt_polish attempt %d: answered by %s", attempt, resp.account)
         return resp
-    except PolishUnavailable as exc:
-        tried.append(f"codex: {exc.kind}")
-        logger.info("prompt_polish attempt %d: Codex unavailable (%s); asking Argon", attempt, exc.kind)
+
+    def _step_antigravity():
+        resp = _post_generate_antigravity(prompt, http_post=http_post)
+        logger.info("prompt_polish attempt %d: answered by %s", attempt, resp.account)
+        return resp
+
+    engine = getattr(config, "engine", "chatgpt_codex")
+    if engine == "codex_chatgpt":
+        steps = [("codex", _step_codex), ("chatgpt", _step_chatgpt)]
+    elif engine == "antigravity":
+        steps = [("antigravity", _step_antigravity)]
+    else:
+        steps = [("chatgpt", _step_chatgpt), ("codex", _step_codex)]
+
+    for idx, (name, step_fn) in enumerate(steps):
+        try:
+            resp = step_fn()
+            if resp is not None:
+                return resp
+        except PolishUnavailable as exc:
+            tried.append(f"{name}: {exc.kind}")
+            next_name = steps[idx + 1][0].capitalize() if idx + 1 < len(steps) else "Argon"
+            name_display = "ChatGPT" if name == "chatgpt" else name.capitalize()
+            logger.info(
+                "prompt_polish attempt %d: %s unavailable (%s); asking %s",
+                attempt,
+                name_display,
+                exc.kind,
+                next_name,
+            )
+
     try:
         return _post_generate(config, prompt, http_post=http_post)
     except PolishUnavailable as exc:
