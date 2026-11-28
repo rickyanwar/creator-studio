@@ -1979,13 +1979,23 @@ def recover_stuck_renders():
     db = SessionLocal()
     try:
         from datetime import datetime, timedelta, timezone
+        from sqlalchemy import and_, or_
 
-        from app.models.publish_jobs import PublishJob, PublishJobStatus
+        from app.models.publish_jobs import ContentType, PublishJob, PublishJobStatus
+        from app.tasks.yt_clip_render import YT_RENDER_RECOVERY_AGE
 
-        cutoff = datetime.now(timezone.utc).replace(tzinfo=None) - timedelta(minutes=_STALE_RENDERING_MINUTES)
+        now = datetime.now(timezone.utc).replace(tzinfo=None)
+        cutoff = now - timedelta(minutes=_STALE_RENDERING_MINUTES)
+        yt_cutoff = now - YT_RENDER_RECOVERY_AGE
         stuck = (
             db.query(PublishJob)
-            .filter(PublishJob.status == PublishJobStatus.rendering, PublishJob.updated_at < cutoff)
+            .filter(
+                PublishJob.status == PublishJobStatus.rendering,
+                or_(
+                    and_(PublishJob.content_type != ContentType.youtube_clip, PublishJob.updated_at < cutoff),
+                    and_(PublishJob.content_type == ContentType.youtube_clip, PublishJob.updated_at < yt_cutoff),
+                ),
+            )
             .all()
         )
         for job in stuck:
@@ -1993,9 +2003,6 @@ def recover_stuck_renders():
             job.last_error = "Recovered from a stuck 'rendering' state (likely an interrupted worker) — retried automatically."
         if stuck:
             db.commit()
-            logger.info(
-                "Recovery: reset %d job(s) stuck in 'rendering' for >%dm back to pending_design",
-                len(stuck), _STALE_RENDERING_MINUTES,
-            )
+            logger.info("Recovery: reset %d stale rendering job(s) back to pending_design", len(stuck))
     finally:
         db.close()

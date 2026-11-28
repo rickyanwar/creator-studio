@@ -105,8 +105,8 @@ class FanpageBase(BaseModel):
     yt_clip_enabled: bool = False
     yt_clip_publish_mode: PublishMode = PublishMode.manual_review
     yt_clip_daily_count: int = Field(2, ge=0, le=20)
-    yt_clip_min_s: int = Field(60, ge=15, le=170)
-    yt_clip_max_s: int = Field(120, ge=25, le=180)
+    yt_clip_min_s: int = Field(60, ge=15, le=600)
+    yt_clip_max_s: int = Field(120, ge=25, le=600)
     yt_clip_per_video: int = Field(3, ge=1, le=10)
     yt_clip_min_score: int = Field(6, ge=0, le=10)
     yt_clip_max_video_age_days: int = Field(7, ge=1, le=365)

@@ -218,14 +218,14 @@ Comprehensive architecture and implementation map covering content discovery, de
   - Skips videos older than `yt_clip_max_video_age_days` (default 7 days) (`yt_clip.py:90`).
   - Upserts `YtVideo(status="discovered")` with `ON CONFLICT DO NOTHING` on `(fanpage_id, video_id)` (`yt_clip.py:73`).
 - **On-Demand Analysis Trigger** (`yt_clip.py:384` `_dispatch_analysis`):
-  - Triggered only if pending ideas < $2 \times \text{daily\_count}$ (`yt_clip.py:389`).
+  - Counts pending ideas that fit the brand's current clip duration range. A queue below twice the daily count triggers analysis.
   - Gated by `blocked_until(db)`: halts if YouTube rate limit/ban detected (`yt_clip.py:387`).
   - Enqueues `analyze_video.delay(video.id)` on Celery `video` queue (`yt_clip.py:394`).
 
 ### 7.2 Subtitle Extraction & Highlight Search
 - **Video Skip Gates** (`yt_clip.py:182` `_skip_reason`):
   - Live streams (`is_live`, `is_upcoming`, `post_live`).
-  - Duration < 180s (`_MIN_VIDEO_S = 180`) or > 3 hours (`_MAX_VIDEO_S = 10800`).
+  - Shorter than 180 seconds or the brand's minimum clip length, whichever is greater. The maximum source duration is three hours.
   - Missing subtitle track (`meta.sub_track is None`).
 - **Highlight Model Chain** (`backend/app/services/yt_highlights.py:333` `find_highlights`):
   - Parses JSON3 subtitles to lines and words (`yt_transcript.py:parse_json3`).
@@ -233,6 +233,7 @@ Comprehensive architecture and implementation map covering content discovery, de
   - Tries preferred models (`_PREFERRED_MODELS`: Claude Sonnet 4.6, Claude Opus 4.6, Gemini 3.8 Flash, etc.; `yt_highlights.py:38-44`) down router fallback chain within total budget of 300s (`_TOTAL_BUDGET_S = 300.0`, `yt_highlights.py:46`).
 - **Pause Snapping** (`yt_highlights.py:266` `fit_clip`):
   - Snaps raw AI start/end timestamps to speech pause boundaries detected in transcript words (`nearest_pause`). Enforces clip duration within `[min_s, max_s]` (`yt_highlights.py:288`).
+  - Brand clip duration settings allow up to 600 seconds. Existing pending ideas outside the chosen range remain available in the idea list and are excluded from job creation.
 - **Deduplication & Overlap Prevention**:
   - `_taken_ranges` (`yt_clip.py:225`): collects all existing clip ranges for `video_id` across ALL fanpages from both `YtClipIdea` (`pending`, `used`) and active `PublishJob`.
   - `is_similar` (`yt_highlights.py:60`): drops candidate if overlap $\ge$ 30% of shorter clip (`overlap_fraction >= 0.30`, `yt_highlights.py:48`).
@@ -243,6 +244,7 @@ Comprehensive architecture and implementation map covering content discovery, de
 
 ### 7.3 Consumption & Single-Line Captions (S12)
 - **Pacing**: Consumes ideas 08:00–22:00 WIB ordered by `YtVideo.published_at.desc(), YtClipIdea.virality_score.desc()` (`yt_clip.py:449`). Bounded catch-up up to 3 clips/tick (`_MAX_CATCHUP_PER_TICK = 3`, `yt_clip.py:35, 577`).
+- **Render recovery**: Mode 7 uses a 40-minute soft limit and 42-minute hard limit on `worker-video`. The stale-render sweep recovers Mode 7 jobs after 45 minutes.
 - **Single-Line Caption Format** (`yt_clip.py:472-506`, `yt_clip_title.py:512` `one_line_caption`):
   - Enforces strict single line without newlines or paragraphs.
   - Hook + context sentence $\le 180$ chars (`desc_max`).

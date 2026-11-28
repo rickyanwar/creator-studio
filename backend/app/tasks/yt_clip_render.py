@@ -23,6 +23,9 @@ from app.tasks.celery_app import celery_app
 logger = logging.getLogger(__name__)
 
 _MAX_RENDER_ATTEMPTS = 3
+YT_RENDER_SOFT_LIMIT_S = 2400
+YT_RENDER_HARD_LIMIT_S = YT_RENDER_SOFT_LIMIT_S + 120
+YT_RENDER_RECOVERY_AGE = timedelta(seconds=YT_RENDER_HARD_LIMIT_S + 180)
 # Repliz may fetch the MP4 at go-live, not at scheduling time — keep it well
 # past scheduled_for, then delete (a clip is ~20-60 MB).
 _VIDEO_KEEP_AFTER_GO_LIVE = timedelta(hours=48)
@@ -128,7 +131,11 @@ def _render(db, job, fanpage, workdir: Path) -> None:
     job.video_duration_s = round(result.duration_s, 2)
 
 
-@celery_app.task(name="app.tasks.yt_clip_render.render_youtube_clip", soft_time_limit=1500, time_limit=1620)
+@celery_app.task(
+    name="app.tasks.yt_clip_render.render_youtube_clip",
+    soft_time_limit=YT_RENDER_SOFT_LIMIT_S,
+    time_limit=YT_RENDER_HARD_LIMIT_S,
+)
 def render_youtube_clip(job_id: int):
     from app.models.publish_jobs import PublishJob, PublishJobStatus
     from app.models.target_fanpages import PublishMode

@@ -286,7 +286,8 @@ def fit_clip(start: float, end: float, pauses: list[float], video_s: float, rule
     end = snapped_end if snapped_end is not None else min(max(end, lo), hi)
     if end > video_s:
         start, end = max(0.0, video_s - (end - start)), video_s
-    return (start, end) if rules.min_s - 1 <= end - start <= rules.max_s + 0.5 else None
+    start, end = round(start, 2), round(end, 2)
+    return (start, end) if rules.min_s <= round(end - start, 2) <= rules.max_s else None
 
 
 def validate(raw_clips: list[dict], words: list[Word], video_s: float, rules: ClipRules) -> list[Highlight]:
@@ -308,7 +309,7 @@ def validate(raw_clips: list[dict], words: list[Word], video_s: float, rules: Cl
             str(p).strip() for p in raw_people if isinstance(p, str) and str(p).strip()
         ] if isinstance(raw_people, list) else []
         fitted.append(Highlight(
-            start=round(span[0], 2), end=round(span[1], 2), title=title,
+            start=span[0], end=span[1], title=title,
             description=" ".join(str(c.get("description") or "").split())[:300],
             hook_text=" ".join(str(c.get("hook_text") or "").split())[:200],
             score=max(1, min(10, score)),

@@ -144,3 +144,28 @@ def test_create_brand_bad_country_422(client):
     }
     resp = client.post("/content-projects", json=payload)
     assert resp.status_code == 422
+
+
+def test_brand_can_save_three_to_ten_minute_youtube_clips(client):
+    brand_id = client.post("/content-projects", json={"name": "Long YouTube clips"}).json()["id"]
+
+    response = client.put(f"/fanpages/{brand_id}", json={"yt_clip_min_s": 180, "yt_clip_max_s": 600})
+
+    assert response.status_code == 200, response.text
+    brand = next(brand for brand in client.get("/fanpages").json() if brand["id"] == brand_id)
+    assert (brand["yt_clip_min_s"], brand["yt_clip_max_s"]) == (180, 600)
+
+
+@pytest.mark.parametrize("update", [
+    {"yt_clip_min_s": 180},
+    {"yt_clip_max_s": 601},
+    {"yt_clip_min_s": 600, "yt_clip_max_s": 599},
+])
+def test_brand_rejects_out_of_range_or_reversed_youtube_lengths(client, update):
+    brand_id = client.post("/content-projects", json={"name": "Clip validation"}).json()["id"]
+
+    response = client.put(f"/fanpages/{brand_id}", json=update)
+
+    assert response.status_code == 422
+    brand = next(brand for brand in client.get("/fanpages").json() if brand["id"] == brand_id)
+    assert (brand["yt_clip_min_s"], brand["yt_clip_max_s"]) == (60, 120)

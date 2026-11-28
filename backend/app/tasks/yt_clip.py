@@ -115,13 +115,23 @@ def _discover_all(db, fanpage) -> int:
 
 # ── [2] analysis ─────────────────────────────────────────────────────────────
 
-def _pending_idea_count(db, fanpage_id: int) -> int:
-    from sqlalchemy import func
+def _clip_duration_bounds(fanpage) -> tuple[int, int]:
+    minimum = fanpage.yt_clip_min_s or 60
+    return minimum, max(fanpage.yt_clip_max_s or 120, minimum)
+
+
+def _pending_ideas(db, fanpage):
+    from sqlalchemy import Numeric, cast, func
     from app.models.yt_clip_ideas import YtClipIdea
 
-    return db.query(func.count(YtClipIdea.id)).filter(
-        YtClipIdea.fanpage_id == fanpage_id, YtClipIdea.status == "pending",
-    ).scalar() or 0
+    minimum, maximum = _clip_duration_bounds(fanpage)
+    # Stored timestamps use centiseconds. Round the difference before comparing float columns.
+    duration = func.round(cast(YtClipIdea.end_s - YtClipIdea.start_s, Numeric), 2)
+    return db.query(YtClipIdea).filter(
+        YtClipIdea.fanpage_id == fanpage.id,
+        YtClipIdea.status == "pending",
+        duration.between(minimum, maximum),
+    )
 
 
 def _next_video_to_analyse(db, fanpage_id: int):
@@ -182,7 +192,8 @@ def _store_subtitles(video_id: str, track: str, data: bytes) -> Path:
 def _skip_reason(meta, video, fanpage) -> str | None:
     if meta.live_status in ("is_live", "is_upcoming", "post_live"):
         return f"not a finished upload ({meta.live_status})"
-    if not meta.duration_s or meta.duration_s < _MIN_VIDEO_S:
+    minimum, _ = _clip_duration_bounds(fanpage)
+    if not meta.duration_s or meta.duration_s < max(_MIN_VIDEO_S, minimum):
         return f"too short ({meta.duration_s or 0}s)"
     if meta.duration_s > _MAX_VIDEO_S:
         return f"too long ({meta.duration_s // 60} min)"
@@ -200,10 +211,11 @@ def _highlight_prompt(fanpage, video, meta, srt: str, direction: str | None,
     from app.services.yt_highlights import ClipRules, build_prompt
     from app.services.fanpage_language import fanpage_language, language_name
 
+    minimum, maximum = _clip_duration_bounds(fanpage)
     rules = ClipRules(
         count=max(1, fanpage.yt_clip_per_video or 3),
-        min_s=fanpage.yt_clip_min_s or 60,
-        max_s=max((fanpage.yt_clip_max_s or 120), (fanpage.yt_clip_min_s or 60) + 10),
+        min_s=minimum,
+        max_s=maximum,
         min_score=fanpage.yt_clip_min_score or 0,
     )
     niche = (fanpage.mode2_gallery_niches or [None])[0] or fanpage.name
@@ -386,7 +398,7 @@ def _dispatch_analysis(db, fanpage) -> bool:
 
     if blocked_until(db):
         return False
-    if _pending_idea_count(db, fanpage.id) >= 2 * max(1, fanpage.yt_clip_daily_count or 1):
+    if _pending_ideas(db, fanpage).count() >= 2 * max(1, fanpage.yt_clip_daily_count or 1):
         return False
     video = _next_video_to_analyse(db, fanpage.id)
     if not video:
@@ -438,14 +450,13 @@ def _target_by_now(quota: int, now_wib_hour: float) -> int:
     return paced(quota, now_wib_hour)
 
 
-def _next_idea(db, fanpage_id: int):
+def _next_idea(db, fanpage):
     from app.models.yt_clip_ideas import YtClipIdea
     from app.models.yt_videos import YtVideo
 
     return (
-        db.query(YtClipIdea)
+        _pending_ideas(db, fanpage)
         .join(YtVideo, YtVideo.id == YtClipIdea.yt_video_row_id)
-        .filter(YtClipIdea.fanpage_id == fanpage_id, YtClipIdea.status == "pending")
         .order_by(YtVideo.published_at.desc().nullslast(), YtClipIdea.virality_score.desc(), YtClipIdea.created_at.asc())
         .first()
     )
@@ -511,7 +522,7 @@ def _consume_one(db, fanpage) -> bool:
     from app.services.ai_caption import generate_caption
     from app.services.yt_clip_title import clean_clip_hashtags, one_line_caption, strip_source_lines
 
-    idea = _next_idea(db, fanpage.id)
+    idea = _next_idea(db, fanpage)
     if not idea:
         return False
     video = idea.yt_video

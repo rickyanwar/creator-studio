@@ -170,11 +170,21 @@ def update_fanpage(fanpage_id: int, body: FanpageUpdate, db: DB, _: CurrentUser)
     from app.models.target_fanpages import TargetFanpage
     from app.services.ig_mode import apply_ig_mode
 
-    fp = db.query(TargetFanpage).filter_by(id=fanpage_id).first()
+    dump = body.model_dump(exclude_unset=True)
+    updates_clip_duration = "yt_clip_min_s" in dump or "yt_clip_max_s" in dump
+    fanpage_query = db.query(TargetFanpage).filter_by(id=fanpage_id)
+    if updates_clip_duration:
+        fanpage_query = fanpage_query.with_for_update()
+    fp = fanpage_query.first()
     if not fp:
         raise HTTPException(status_code=404, detail="Fanpage not found")
 
-    dump = body.model_dump(exclude_unset=True)
+    if updates_clip_duration:
+        minimum = dump.get("yt_clip_min_s", fp.yt_clip_min_s)
+        maximum = dump.get("yt_clip_max_s", fp.yt_clip_max_s)
+        if minimum > maximum:
+            raise HTTPException(status_code=422, detail="Minimum YouTube clip length must be at or below the maximum.")
+
     mode = dump.pop("ig_mode", None)
     if mode is not None:
         apply_ig_mode(fp, mode)

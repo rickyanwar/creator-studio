@@ -64,8 +64,8 @@ function YtClipSettings({ form, set, onNavigateTab, lockedFields }: Pick<Props, 
     <>
       <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
         <NumberField label="Clips per day" value={num("yt_clip_daily_count", 2)} min={0} max={20} onChange={(v) => set("yt_clip_daily_count", v)} />
-        <NumberField label="Min clip length (s)" value={num("yt_clip_min_s", 60)} min={15} max={170} onChange={(v) => set("yt_clip_min_s", v)} />
-        <NumberField label="Max clip length (s)" value={num("yt_clip_max_s", 120)} min={25} max={180} onChange={(v) => set("yt_clip_max_s", v)} />
+        <NumberField label="Min clip length (s)" value={num("yt_clip_min_s", 60)} min={15} max={600} onChange={(v) => set("yt_clip_min_s", v)} />
+        <NumberField label="Max clip length (s)" value={num("yt_clip_max_s", 120)} min={25} max={600} onChange={(v) => set("yt_clip_max_s", v)} hint="Up to 600 seconds (10 minutes)." />
         <NumberField label="Max clips per video" value={num("yt_clip_per_video", 3)} min={1} max={10} onChange={(v) => set("yt_clip_per_video", v)} />
         <NumberField
           label="Min virality score"

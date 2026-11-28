@@ -584,8 +584,9 @@ export default function BrandEditPage() {
       await updateFanpage(fanpageId, payload);
       hasEdited.current = false;
       mutate(undefined, { revalidate: true });
-    } catch {
-      alert("Save failed. Please try again.");
+    } catch (error: unknown) {
+      const detail = (error as { response?: { data?: { detail?: unknown } } })?.response?.data?.detail;
+      alert(typeof detail === "string" ? detail : "Save failed. Please try again.");
     } finally {
       setSaving(false);
     }

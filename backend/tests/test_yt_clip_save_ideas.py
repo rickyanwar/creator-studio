@@ -10,6 +10,8 @@ pytest -q backend/tests/test_yt_clip_save_ideas.py
 
 from __future__ import annotations
 from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch, call
 import pytest
 
@@ -24,6 +26,81 @@ def _no_group_job(monkeypatch):
 # All tests in this module use distinct, non-overlapping time ranges per
 # highlight so the intra-batch de-dup does not interfere with pre-S11 tests.
 _PATCH_TAKEN = patch("app.tasks.yt_clip._taken_ranges", return_value=[])
+
+
+def test_youtube_idea_stock_and_selection_use_the_current_duration_range():
+    from sqlalchemy import create_engine
+    from sqlalchemy.orm import Session
+
+    from app.models.yt_clip_ideas import YtClipIdea
+    from app.models.yt_videos import YtVideo
+    from app.tasks.yt_clip import _next_idea, _pending_ideas
+
+    fanpage = SimpleNamespace(id=5, yt_clip_min_s=180, yt_clip_max_s=600)
+    engine = create_engine("sqlite:///:memory:")
+    YtVideo.__table__.create(engine)
+    YtClipIdea.__table__.create(engine)
+    with Session(engine) as db:
+        db.add(YtVideo(id=1, fanpage_id=fanpage.id, video_id="test-video"))
+        for duration, score in ((179.99, 10), (180, 7), (600, 8), (600.01, 10)):
+            db.add(YtClipIdea(
+                fanpage_id=fanpage.id, yt_video_row_id=1, video_id="test-video",
+                start_s=12.11, end_s=12.11 + duration, title=str(duration), virality_score=score,
+            ))
+        db.commit()
+
+        assert _pending_ideas(db, fanpage).count() == 2
+        assert _next_idea(db, fanpage).title == "600"
+
+
+@pytest.mark.parametrize("minimum,maximum", [(180, 600), (600, 600)])
+def test_long_youtube_highlights_use_the_saved_bounds(minimum, maximum):
+    from app.services.yt_highlights import fit_clip
+    from app.tasks.yt_clip import _highlight_prompt
+
+    fanpage = SimpleNamespace(
+        name="Long clips", mode2_gallery_niches=[], caption_language="en",
+        yt_clip_min_s=minimum, yt_clip_max_s=maximum, yt_clip_per_video=3, yt_clip_min_score=6,
+    )
+    meta = SimpleNamespace(title="Interview", channel="Channel", duration_s=900)
+    prompt, rules = _highlight_prompt(fanpage, None, meta, "Transcript", None)
+
+    assert (rules.min_s, rules.max_s) == (minimum, maximum)
+    assert f"{minimum}-{maximum} seconds" in prompt
+    span = fit_clip(12.11, 700, [], 900, rules)
+    assert span is not None and round(span[1] - span[0], 2) == 600
+    assert fit_clip(0, minimum - 0.1, [], minimum - 0.1, rules) is None
+
+
+def test_recovery_gives_youtube_renders_their_full_time_budget(monkeypatch):
+    from sqlalchemy import create_engine
+    from sqlalchemy.orm import Session
+
+    from app.models.publish_jobs import ContentType, PublishJob, PublishJobStatus
+    from app.tasks import design_renderer
+
+    engine = create_engine("sqlite:///:memory:")
+    PublishJob.__table__.create(engine)
+    now = datetime.now(timezone.utc).replace(tzinfo=None)
+    with Session(engine) as db:
+        for job_id, content_type, age in (
+            (1, ContentType.youtube_clip, 35),
+            (2, ContentType.youtube_clip, 46),
+            (3, ContentType.news_content, 35),
+        ):
+            db.add(PublishJob(
+                id=job_id, fanpage_id=5, content_type=content_type,
+                status=PublishJobStatus.rendering, updated_at=now - timedelta(minutes=age),
+            ))
+        db.commit()
+
+    monkeypatch.setattr(design_renderer, "SessionLocal", lambda: Session(engine))
+    design_renderer.recover_stuck_renders()
+
+    with Session(engine) as db:
+        assert db.get(PublishJob, 1).status == PublishJobStatus.rendering
+        assert db.get(PublishJob, 2).status == PublishJobStatus.pending_design
+        assert db.get(PublishJob, 3).status == PublishJobStatus.pending_design
 
 
 # ── Minimal Highlight stand-in (matches the real frozen dataclass shape) ──────

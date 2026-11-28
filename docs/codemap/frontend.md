@@ -143,7 +143,7 @@ The numbered groups below describe fields/components, not separate top-level tab
    - **Ideas**: `listFacebookPhotoIdeas`, `updateFacebookPhotoIdea` (edits: `design_title`, `design_subtitle`, `design_caption`), `deleteFacebookPhotoIdea`.
 
 7. **`youtube` (YouTube Clips — Mode 7)** (`YtClipSection.tsx:56-139`):
-   - **Configuration**: `yt_clip_enabled` (boolean), `yt_clip_daily_count` (int 0–20), `yt_clip_min_s` (int 15–170), `yt_clip_max_s` (int 25–180), `yt_clip_per_video` (int 1–10), `yt_clip_min_score` (int 0–10), `yt_clip_max_video_age_days` (int 1–365), `yt_clip_action_crop` (`"smart" | "fit"`), `yt_clip_captions` (boolean), `yt_clip_watermark` (boolean), `yt_clip_title_max_chars` (int 20–5000), `yt_clip_description_max_chars` (int 20–5000).
+   - **Configuration**: `yt_clip_enabled` (boolean), `yt_clip_daily_count` (int 0–20), `yt_clip_min_s` (int 15–600), `yt_clip_max_s` (int 25–600), `yt_clip_per_video` (int 1–10), `yt_clip_min_score` (int 0–10), `yt_clip_max_video_age_days` (int 1–365), `yt_clip_action_crop` (`"smart" | "fit"`), `yt_clip_captions` (boolean), `yt_clip_watermark` (boolean), `yt_clip_title_max_chars` (int 20–5000), `yt_clip_description_max_chars` (int 20–5000). Brand settings require the minimum duration to be at or below the maximum.
    - **Sources & Downloads** (`YtClipLists.tsx`): `addYtClipSource` (`POST /fanpages/{id}/yt-clip-sources`), `checkYtClipSource`, `listYtClipIdeas`, `updateYtClipIdea` (`title`, `hook_text`), `deleteYtClipIdea`, `listYtVideos`, `retryYtVideo`.
 
 8. **`aivideo` (AI Video — Mode 8)** (`AiVideoSection.tsx:13-298`):
