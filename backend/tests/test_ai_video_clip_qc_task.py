@@ -71,7 +71,7 @@ def configured_task(monkeypatch):
     mock_engine.side_effect = lambda *a, **kw: (mock_legacy.return_value, "antigravity") if mock_legacy.return_value != [] else DEFAULT
     monkeypatch.setattr(task, "logic_check_with_engine", mock_engine)
     monkeypatch.setattr(task, "logic_check", mock_legacy)
-    monkeypatch.setattr("app.services.prompt_polish.get_polish_config", lambda db: PolishConfig(base_url="http://x", token="t", model="m"))
+    monkeypatch.setattr("app.services.prompt_polish.get_polish_config", lambda db: PolishConfig())
     monkeypatch.setattr("app.services.prompt_polish.repolish_clip", MagicMock(side_effect=lambda prompt, **kwargs: prompt))
     monkeypatch.setattr("app.services.video_templates.get_template", lambda key: SimpleNamespace(name=key))
     monkeypatch.setattr("app.services.video_templates.fanpage_niche", lambda fanpage: "f1")
@@ -136,13 +136,19 @@ def _run(db, row):
     return result
 
 
-def test_pass_accepts_attempt(db, configured_task):
-    row = _row(db, _job(db))
+def test_pass_accepts_direct_chatgpt_prompt_without_a_rewrite(db, configured_task):
+    from app.services.prompt_polish import repolish_clip
+
+    initial_job = _job(db)
+    initial_job.clips = [{**clip, "prompt_author": "chatgpt"} for clip in initial_job.clips]
+    row = _row(db, initial_job)
     result, job = _run(db, row)
     assert result.verdict == "pass"
     assert result.status == "passed"
     assert job.clips[0]["prompt"] == row.prompt
+    assert job.clips[0]["prompt_author"] == "chatgpt"
     assert job.clips[0]["qc"]["accepted_best"] is False
+    repolish_clip.assert_not_called()
 
 
 def test_minor_only_passes(db, configured_task):
@@ -397,9 +403,10 @@ def test_brand_check_engine_codex_used_and_recorded(db, configured_task):
     assert rec[row.id]["check_engine"] == "codex"
 
 
-def test_repolish_uses_brand_prompt_engine_and_records(db, configured_task, monkeypatch):
+def test_failed_direct_chatgpt_clip_is_repolished_with_the_standard_route(db, configured_task, monkeypatch):
     from app.services.ai_video_engines import set_engines, qc_engines_for
     job = _job(db)
+    job.clips = [{**clip, "prompt_author": "chatgpt"} for clip in job.clips]
     set_engines(db, job.fanpage_id, check_engine="antigravity", prompt_engine="codex_chatgpt")
     db.commit()
 
@@ -418,10 +425,17 @@ def test_repolish_uses_brand_prompt_engine_and_records(db, configured_task, monk
     assert result.verdict == "retry"
     assert result.next_prompt == "P1_fixed"
     assert len(captured_config) == 1
-    assert captured_config[0].engine == "codex_chatgpt"
     rec = qc_engines_for(db, [row.id])
     assert rec[row.id]["check_engine"] == "antigravity"
-    assert rec[row.id]["prompt_engine"] == "codex_chatgpt"
+    assert rec[row.id]["prompt_engine"] == "chatgpt_codex"
+
+    task.logic_check_with_engine.return_value = ([], "antigravity")
+    fixed_row = _row(db, job, attempt=2, prompt=result.next_prompt)
+    fixed_result, updated_job = _run(db, fixed_row)
+    assert fixed_result.verdict == "pass"
+    assert updated_job.clips[0]["prompt_original"] == "P1"
+    assert updated_job.clips[0]["prompt"] == "P1_fixed"
+    assert len(captured_config) == 1
 
 
 def test_repolish_value_error_records_no_prompt_engine(db, configured_task, monkeypatch):

@@ -1,9 +1,9 @@
-"""Argon prompt polish: rewrite Mode 8 clip prompts via gemini-web-serve, with code guards and retry."""
+"""Write and polish Mode 8 prompts for Google Flow, with validation and retry."""
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from datetime import datetime, timezone
-import dataclasses
 import hashlib
 import json
 import logging
@@ -13,9 +13,6 @@ from dataclasses import dataclass, field
 
 import httpx
 
-from app.models.settings import Settings
-from app.services.ai_errors import is_account_error
-from app.services.encryption import decrypt
 from app.services.gptcli_client import (
     GptcliConfig,
     GptcliTextResponse,
@@ -23,18 +20,12 @@ from app.services.gptcli_client import (
     get_gptcli_config,
     gptcli_text_unavailable_until,
 )
-from app.services.nine_router import CODEX_FALLBACK_MODEL
+from app.services.nine_router import CODEX_FALLBACK_MODEL, get_nine_router_config
 
 logger = logging.getLogger(__name__)
 
 GENERATE_TIMEOUT_S = 900
-CODEX_POLISH_MODELS = ("cx/gpt-6.1-sol", "cx/gpt-6-sol")
-ANTIGRAVITY_POLISH_MODELS = (
-    "FlashFast",
-    "ag/gemini-3.8-flash-medium",
-    "ag/gemini-3.8-flash-low",
-    "ag/gemini-3.8-flash-high",
-)
+CODEX_POLISH_MODELS = ("cx/gpt-6.1-sol", "cx/gpt-6-sol", CODEX_FALLBACK_MODEL)
 
 PROTECTED_PHRASES = (
     "no text",
@@ -49,7 +40,7 @@ PROTECTED_PHRASES_TTS = ("no voices", "no voice-over", "no narration", "no intel
 PROTECTED_PHRASES_ASMR = (*PROTECTED_PHRASES_TTS, "no music")
 
 # Motorsport motion rules (owner 2026-10-23, after a NSR500 video "turned" upright and sideways in a corner).
-# Argon must put the sentence for the niche, word for word, in every clip; check_polished enforces it.
+# The writer must put the sentence for the niche in every clip. check_polished enforces it.
 MOTION_SENTENCES = {
     "motogp": (
         "Motion: whenever the motorcycle moves, it travels forward in one clear direction at full racing speed, "
@@ -109,7 +100,7 @@ _I2V_PREFIX = "Continue seamlessly from this exact frame"
 
 
 class PolishUnavailable(Exception):
-    """No polish engine could answer now (ChatGPT, Codex and Argon were all unavailable)."""
+    """The configured prompt engines could not answer."""
 
     def __init__(self, kind: str, detail: str = "", retry_after_s: int | None = None):
         super().__init__(detail or kind)
@@ -119,7 +110,7 @@ class PolishUnavailable(Exception):
 
 
 class PolishInterrupted(PolishUnavailable):
-    """Argon became unavailable after at least one answered attempt; carries what is needed to resume."""
+    """The prompt engines became unavailable after an answer. Carry the draft for resuming."""
 
     def __init__(self, kind: str, detail: str = "", retry_after_s: int | None = None, *,
                  answer: str, problems: list[str], attempts_used: int, account: str | None, seconds: float):
@@ -133,11 +124,7 @@ class PolishInterrupted(PolishUnavailable):
 
 @dataclass(frozen=True)
 class PolishConfig:
-    base_url: str
-    token: str
-    model: str
     chatgpt: GptcliConfig | None = None
-    engine: str = "chatgpt_codex"
 
 
 @dataclass
@@ -154,43 +141,26 @@ class PolishResult:
 
 
 def get_polish_config(db) -> PolishConfig | None:
-    """Return PolishConfig from the Settings row, or None when no token is set."""
-    row = db.query(Settings).first() if db is not None else None
-    if row is None:
-        return None
-    token_enc = getattr(row, "prompt_polish_token_encrypted", None)
-    if not token_enc:
-        return None
-    try:
-        token = decrypt(token_enc)
-    except Exception:
-        return None
-    if not token:
-        return None
-    base_url = str(getattr(row, "prompt_polish_base_url", "http://172.17.0.1:8098") or "http://172.17.0.1:8098").rstrip("/")
-    model = str(getattr(row, "prompt_polish_model", "gemini-argon") or "gemini-argon")
-
-    chatgpt_cfg = None
+    """Resolve the text providers independently of the old Argon settings."""
     try:
         gcfg = get_gptcli_config(db)
-        if gcfg and gcfg.token and gcfg.base_url:
-            chatgpt_cfg = gcfg
-    except Exception as e:
-        logger.warning("Failed to load gptcli config for prompt polish: %s", e)
-        chatgpt_cfg = None
-
-    return PolishConfig(base_url=base_url, token=token, model=model, chatgpt=chatgpt_cfg)
-
-
-def polish_config_for_fanpage(db, config, fanpage_id):
-    if config is None:
+    except Exception as exc:
+        logger.warning("Could not load ChatGPT CLI prompt config: %s", type(exc).__name__)
+        gcfg = None
+    router = get_nine_router_config()
+    chatgpt = gcfg if gcfg and gcfg.token and gcfg.base_url else None
+    if chatgpt is None and not (router.base_url and router.api_key):
         return None
-    from app.services.ai_video_engines import get_engines
-    return dataclasses.replace(config, engine=get_engines(db, fanpage_id)["prompt_engine"])
+    return PolishConfig(chatgpt=chatgpt)
+
+
+def flow_engine_name(template) -> str:
+    model = getattr(template, "model", None)
+    return f"Google Flow using model {model}" if model else "Google Flow"
 
 
 def build_instruction(clips: list[dict], *, template, niche: str | None, narration_engine: str = "flow") -> str:
-    """Build the Argon instruction prompt from clips and template."""
+    """Build the instruction for polishing the rendered Flow clips."""
     n = len(clips)
     clip_seconds = template.clip_seconds
     template_name = template.name
@@ -200,7 +170,7 @@ def build_instruction(clips: list[dict], *, template, niche: str | None, narrati
         parts.append(f"===== CLIP {c['index']} — mode {c['mode']} =====\n{c['prompt']}")
     clips_block = "\n\n".join(parts) + "\n"
     instruction = (
-        f'You are a senior prompt engineer for Google Flow (Veo 3). Below are {n} clip prompts ({clip_seconds} s each, vertical 9:16) for ONE short video made from template "{template_name}" (niche: {niche_str}). Each clip is generated separately and the clips are joined in order. A clip with mode t2v is text-to-video. A clip with mode i2v is image-to-video: it starts from the LAST FRAME of the previous clip, so it must begin by continuing that exact frame.\n'
+        f'You are a senior prompt engineer for {flow_engine_name(template)}. Below are {n} clip prompts ({clip_seconds} s each, vertical 9:16) for ONE short video made from template "{template_name}" (niche: {niche_str}). Each clip is generated separately and the clips are joined in order. A clip with mode t2v is text-to-video. A clip with mode i2v is image-to-video: it starts from the LAST FRAME of the previous clip, so it must begin by continuing that exact frame.\n'
         "\n"
         "Rewrite every clip prompt so the final video is realistic, physically and historically logical, and feels like ONE continuous video:\n"
         "1. Fix every logic problem: duplicated words or sentences, awkward machine-filled phrases, physically impossible actions, camera moves that cannot happen in one shot, anything that contradicts the story, the period or real-world engineering/anatomy. Everything real in the scene obeys real physics: gravity and momentum, a moving vehicle keeps moving the same way at a believable speed, wheels turn with the ground, parts move only the way the real mechanism lets them, and nothing appears, vanishes or changes shape without a cause. Never invent facts, mechanisms or events that are not in the original. Keep the same story, the same facts and the same order of events. Every number, year, name and claim inside the voice-over quotes comes from verified research: keep it exactly, never add, round, exaggerate or replace a fact. Show only parts that exist on the real vehicle or body, in their real place, moving only the way they really move; remove any imagined part or effect that would mislead the viewer.\n"
@@ -252,7 +222,7 @@ def build_instruction(clips: list[dict], *, template, niche: str | None, narrati
 
 
 def parse_answer(text: str) -> dict:
-    """Parse Argon's answer. Strip markdown fences, extract outermost JSON object. Raises ValueError."""
+    """Parse the prompt engine's JSON answer, allowing markdown fences."""
     cleaned = text.strip()
     # Strip markdown fences
     if cleaned.startswith("```"):
@@ -416,50 +386,14 @@ def check_polished(original: list[dict], polished: list[dict], voice: str, ambie
     return problems
 
 
-def _post_generate(config: PolishConfig, prompt: str, http_post=None):
-    if not config or not config.token:
-        raise PolishUnavailable("not_configured", "no token")
-    post_fn = http_post or httpx.post
-    url = f"{config.base_url.rstrip('/')}/v1/generate"
-    headers = {"Authorization": f"Bearer {config.token}"}
-    body = {"prompt": prompt, "model": config.model, "extended_thinking": True}
-
-    try:
-        resp = post_fn(url, headers=headers, json=body, timeout=GENERATE_TIMEOUT_S)
-    except httpx.TransportError as e:
-        raise PolishUnavailable("unreachable", str(e))
-    except OSError as e:
-        raise PolishUnavailable("unreachable", str(e))
-
-    sc = resp.status_code
-    if sc != 200:
-        try:
-            rj = resp.json()
-        except Exception:
-            raise PolishUnavailable("upstream", f"HTTP {sc}")
-        if sc == 401:
-            raise PolishUnavailable("unauthorized", rj.get("error", "unauthorized"))
-        if sc == 400:
-            raise PolishUnavailable("bad_request", rj.get("error", "bad_request"))
-        if sc == 503:
-            err = rj.get("error", "")
-            if err == "no_account_ready":
-                raise PolishUnavailable("no_account_ready", err, retry_after_s=rj.get("retry_after_s"))
-            if err == "proxy_down":
-                raise PolishUnavailable("proxy_down", err)
-            raise PolishUnavailable("upstream", err)
-        raise PolishUnavailable("upstream", str(rj.get("error", f"HTTP {sc}")))
-
-    return resp
-
-
 def _post_generate_chatgpt(gcfg: GptcliConfig, prompt: str, http_post=None):
     req_id = "polish-" + hashlib.sha1(prompt.encode("utf-8")).hexdigest()[:16]
     return generate_text(gcfg, prompt, request_id=req_id, http_post=http_post)
 
 
-def _post_generate_codex(prompt: str, http_post=None, *, models: tuple[str, ...] = CODEX_POLISH_MODELS):
-    from app.services.nine_router import get_nine_router_config
+def _post_generate_codex(
+    prompt: str, http_post=None, *, validate: Callable[[str], None] | None = None,
+) -> GptcliTextResponse:
     cfg = get_nine_router_config()
     if not cfg.base_url or not cfg.api_key:
         raise PolishUnavailable("codex_unavailable", "9Router is not configured")
@@ -486,7 +420,7 @@ def _post_generate_codex(prompt: str, http_post=None, *, models: tuple[str, ...]
     url = f"{cfg.base_url.rstrip('/')}/chat/completions"
     remembered: list[str] = []
 
-    for model in models:
+    for model in CODEX_POLISH_MODELS:
         started = time.monotonic()
         try:
             resp = post_fn(
@@ -506,106 +440,50 @@ def _post_generate_codex(prompt: str, http_post=None, *, models: tuple[str, ...]
         except (KeyError, IndexError, TypeError, ValueError):
             remembered.append(f"{model}: bad answer")
             continue
-        if not text or not text.strip():
+        if not isinstance(text, str) or not text.strip():
             remembered.append(f"{model}: empty answer")
             continue
+        if validate is not None:
+            try:
+                validate(text)
+            except ValueError:
+                remembered.append(f"{model}: invalid answer")
+                continue
         return GptcliTextResponse(text=text, account=f"codex:{model}", seconds=round(time.monotonic() - started, 1))
 
     raise PolishUnavailable("codex_unavailable", "; ".join(remembered))
 
 
-def _post_generate_antigravity(prompt: str, http_post=None):
-    from app.services.nine_router import get_nine_router_config
-    cfg = get_nine_router_config()
-    if not cfg.base_url or not cfg.api_key:
-        raise PolishUnavailable("antigravity_unavailable", "9Router is not configured")
+def _ask(
+    config: PolishConfig, prompt: str, http_post=None, attempt: int = 1,
+    *, validate: Callable[[str], None] | None = None,
+) -> GptcliTextResponse:
+    chatgpt_error = PolishUnavailable("chatgpt_disabled", "ChatGPT CLI is not configured")
+    if config.chatgpt is not None:
+        if gptcli_text_unavailable_until() is not None:
+            chatgpt_error = PolishUnavailable("chatgpt_sleeping", "ChatGPT CLI is temporarily unavailable")
+        else:
+            try:
+                response = _post_generate_chatgpt(config.chatgpt, prompt, http_post=http_post)
+                if not response.text.strip():
+                    raise PolishUnavailable("chatgpt_failed", "Empty ChatGPT CLI response")
+                if validate is not None:
+                    validate(response.text)
+                logger.info("Mode 8 prompt attempt %d: answered by ChatGPT CLI", attempt)
+                return response
+            except PolishUnavailable as exc:
+                chatgpt_error = exc
+            except ValueError as exc:
+                chatgpt_error = PolishUnavailable("chatgpt_invalid_answer", str(exc))
 
-    post_fn = http_post or httpx.post
-    url = f"{cfg.base_url.rstrip('/')}/chat/completions"
-    remembered: list[str] = []
-
-    for model in ANTIGRAVITY_POLISH_MODELS:
-        started = time.monotonic()
-        try:
-            resp = post_fn(
-                url,
-                headers={"Authorization": f"Bearer {cfg.api_key}"},
-                json={"model": model, "messages": [{"role": "user", "content": prompt}], "stream": False},
-                timeout=GENERATE_TIMEOUT_S,
-            )
-        except (httpx.TransportError, OSError):
-            remembered.append(f"{model}: unreachable")
-            continue
-        if resp.status_code != 200:
-            resp_text = getattr(resp, "text", "")
-            if is_account_error(resp_text, resp.status_code):
-                raise PolishUnavailable("antigravity_unavailable", f"{model}: HTTP {resp.status_code} (account)")
-            remembered.append(f"{model}: HTTP {resp.status_code}")
-            continue
-        try:
-            text = resp.json()["choices"][0]["message"]["content"]
-        except (KeyError, IndexError, TypeError, ValueError):
-            remembered.append(f"{model}: bad answer")
-            continue
-        if not text or not text.strip():
-            remembered.append(f"{model}: empty answer")
-            continue
-        return GptcliTextResponse(text=text, account=f"antigravity:{model}", seconds=round(time.monotonic() - started, 1))
-
-    raise PolishUnavailable("antigravity_unavailable", "; ".join(remembered))
-
-
-def _ask(config: PolishConfig, prompt: str, http_post=None, attempt: int = 1):
-    tried: list[str] = []
-
-    def _step_chatgpt():
-        if not (config.chatgpt and gptcli_text_unavailable_until() is None):
-            tried.append("chatgpt: not available")
-            return None
-        resp = _post_generate_chatgpt(config.chatgpt, prompt, http_post=http_post)
-        logger.info("prompt_polish attempt %d: answered by ChatGPT", attempt)
-        return resp
-
-    def _step_codex(models=CODEX_POLISH_MODELS):
-        resp = _post_generate_codex(prompt, http_post=http_post, models=models)
-        logger.info("prompt_polish attempt %d: answered by %s", attempt, resp.account)
-        return resp
-
-    def _step_antigravity():
-        resp = _post_generate_antigravity(prompt, http_post=http_post)
-        logger.info("prompt_polish attempt %d: answered by %s", attempt, resp.account)
-        return resp
-
-    engine = getattr(config, "engine", "chatgpt_codex")
-    if engine == "codex_chatgpt":
-        steps = [("codex", _step_codex), ("chatgpt", _step_chatgpt)]
-    elif engine == "antigravity":
-        steps = [("antigravity", _step_antigravity), ("codex", lambda: _step_codex((CODEX_FALLBACK_MODEL,)))]
-    else:
-        steps = [("chatgpt", _step_chatgpt), ("codex", _step_codex)]
-
-    for idx, (name, step_fn) in enumerate(steps):
-        try:
-            resp = step_fn()
-            if resp is not None:
-                return resp
-        except PolishUnavailable as exc:
-            tried.append(f"{name}: {exc.kind}")
-            next_name = steps[idx + 1][0].capitalize() if idx + 1 < len(steps) else "Argon"
-            name_display = "ChatGPT" if name == "chatgpt" else name.capitalize()
-            logger.info(
-                "prompt_polish attempt %d: %s unavailable (%s); asking %s",
-                attempt,
-                name_display,
-                exc.kind,
-                next_name,
-            )
-
+    logger.info("Mode 8 prompt attempt %d: ChatGPT CLI unavailable (%s), trying Codex", attempt, chatgpt_error.kind)
     try:
-        return _post_generate(config, prompt, http_post=http_post)
+        response = _post_generate_codex(prompt, http_post=http_post, validate=validate)
     except PolishUnavailable as exc:
-        detail = f"{exc.detail or exc.kind} | " + "; ".join(tried)
-        raise PolishUnavailable(exc.kind, detail, exc.retry_after_s) from exc
+        detail = f"chatgpt: {chatgpt_error.kind} | codex: {exc.kind} ({exc.detail or exc.kind})"
+        raise PolishUnavailable(exc.kind, detail, chatgpt_error.retry_after_s) from exc
+    logger.info("Mode 8 prompt attempt %d: answered by %s", attempt, response.account)
+    return response
 
 
 def parse_clip_answer(text: str) -> dict:
@@ -645,7 +523,7 @@ def repolish_clip(prompt: str, *, mode: str, clip_index: int, clips_total: int, 
     i2v = (' It is image-to-video: it starts from the last frame of the previous clip and must begin with "Continue seamlessly from this exact frame".'
            if mode != "t2v" else "")
     issue_lines = "\n".join(f"- [{item['severity']}] {item['problem']}" for item in issues)
-    instruction = f'''You are a senior prompt engineer for Google Flow (Veo 3). The prompt below made clip {clip_index} of {clips_total} ({template.clip_seconds} s, vertical 9:16) of one short video from template "{template.name}" (niche: {niche or "general"}).{i2v}
+    instruction = f'''You are a senior prompt engineer for {flow_engine_name(template)}. The prompt below made clip {clip_index} of {clips_total} ({template.clip_seconds} s, vertical 9:16) of one short video from template "{template.name}" (niche: {niche or "general"}).{i2v}
 A reviewer watched the generated clip and found these logic errors:
 {issue_lines}
 Rewrite the prompt so Flow does not make these errors again:
@@ -711,9 +589,9 @@ PROMPT:
 def polish_clips(clips: list[dict], *, template, niche: str | None, config: PolishConfig,
                  max_attempts: int = 3, resume: dict | None = None, http_post=None,
                  narration_engine: str = "flow") -> PolishResult:
-    """Rewrite clip prompts (ChatGPT first, then Codex, then Argon). Raises PolishUnavailable on infra errors."""
-    if not config or not config.token:
-        raise PolishUnavailable("not_configured", "no token")
+    """Rewrite clip prompts through ChatGPT CLI and Codex."""
+    if config is None:
+        raise PolishUnavailable("not_configured", "Configure ChatGPT CLI or 9Router Codex")
     names_allowed = bool(template.raw.get("real_names_allowed"))
 
     total_seconds = 0.0

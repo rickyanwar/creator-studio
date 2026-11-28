@@ -79,7 +79,7 @@ def test_instruction_global_rules():
         assert phrase in instruction
 
 
-def test_repolish_instruction_positive_line():
+def test_repolish_instruction_positive_line(monkeypatch):
     recorded = []
     input_prompt = 'A race car speeds forward. The narrator says: "Fast lap."'
 
@@ -92,8 +92,9 @@ def test_repolish_instruction_positive_line():
             json=lambda: {"text": json_mod.dumps(answer)},
         )
 
-    config = PolishConfig(base_url="http://fake", token="token", model="model")
-    template = SimpleNamespace(clip_seconds=10, name="Formula Tech")
+    monkeypatch.setattr("app.services.prompt_polish.gptcli_text_unavailable_until", lambda: None)
+    config = PolishConfig(chatgpt=SimpleNamespace(base_url="http://fake", token="token"))
+    template = SimpleNamespace(clip_seconds=10, name="Formula Tech", model="veo-3.1-fast")
     issues = [{"severity": "major", "problem": "unrealistic spin"}]
 
     result = repolish_clip(
@@ -110,4 +111,6 @@ def test_repolish_instruction_positive_line():
 
     assert result == input_prompt
     assert len(recorded) == 1
+    assert recorded[0]["thinking"] == "high"
+    assert "Google Flow using model veo-3.1-fast" in recorded[0]["prompt"]
     assert 'never refer back with words like "the same"' in recorded[0]["prompt"]

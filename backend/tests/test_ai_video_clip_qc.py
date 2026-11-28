@@ -99,7 +99,7 @@ def _template():
 
 
 def test_repolish_reads_text_from_response_and_preserves_quotes():
-    config = PolishConfig(base_url="http://argon", token="token", model="model")
+    config = PolishConfig()
     answer = json.dumps({"prompt": 'A car says "hello" and drives forward.', "changes": ["fixed motion"]})
     with patch("app.services.prompt_polish._ask", return_value=_Response(answer)) as ask:
         result = repolish_clip(
@@ -112,7 +112,7 @@ def test_repolish_reads_text_from_response_and_preserves_quotes():
 
 
 def test_repolish_retries_invalid_json_response():
-    config = PolishConfig(base_url="http://argon", token="token", model="model")
+    config = PolishConfig()
     with patch("app.services.prompt_polish._ask", side_effect=[_Response(error=True), _Response(error=True)]) as ask:
         with pytest.raises(ValueError, match="repolish answer invalid"):
             repolish_clip(
@@ -123,7 +123,7 @@ def test_repolish_retries_invalid_json_response():
 
 
 def test_repolish_rejects_i2v_without_prefix_and_long_prompt():
-    config = PolishConfig(base_url="http://argon", token="token", model="model")
+    config = PolishConfig()
     invalid_i2v = json.dumps({"prompt": "The car drives forward.", "changes": []})
     with patch("app.services.prompt_polish._ask", return_value=_Response(invalid_i2v)) as ask:
         with pytest.raises(ValueError):
@@ -135,7 +135,7 @@ def test_repolish_rejects_i2v_without_prefix_and_long_prompt():
 
 
 def test_repolish_propagates_unavailable():
-    config = PolishConfig(base_url="http://argon", token="token", model="model")
+    config = PolishConfig()
     unavailable = PolishUnavailable("unreachable", "offline")
     with patch("app.services.prompt_polish._ask", side_effect=unavailable):
         with pytest.raises(PolishUnavailable):

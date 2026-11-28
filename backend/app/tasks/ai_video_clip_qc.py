@@ -43,7 +43,7 @@ def check_clip(qc_id: int):
     from app.models.target_fanpages import TargetFanpage
     from app.services.ai_video_engines import get_engines, record_qc_engines
     from app.services.prompt_polish import (
-        PolishUnavailable, get_polish_config, polish_config_for_fanpage, repolish_clip,
+        PolishUnavailable, get_polish_config, repolish_clip,
     )
     from app.services.video_templates import fanpage_niche, get_template
 
@@ -96,7 +96,6 @@ def check_clip(qc_id: int):
         clip_attempt = row.attempt
         clip_index = row.clip_index
         clips_total = len(job.clips or [])
-        fanpage_id = job.fanpage_id
         job_id = job.id
         max_attempts = max_attempts_for_job(job)
         no_voice = (job.narration or {}).get("engine") in ("tts", "asmr")
@@ -146,7 +145,7 @@ def check_clip(qc_id: int):
 
         has_speech = no_voice and (row.speech or {}).get("words", 0) >= SPEECH_MIN_WORDS
         if clip_attempt < max_attempts and not (has_speech and clip_attempt >= 2):
-            config = polish_config_for_fanpage(db, get_polish_config(db), fanpage_id)
+            config = get_polish_config(db)
             db.commit()
             next_prompt = clip_prompt
             if config is not None:

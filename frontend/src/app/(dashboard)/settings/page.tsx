@@ -549,7 +549,7 @@ export default function SettingsPage() {
           {activeTab === "image" && (
             <div className="space-y-4">
               <AiImageEngineSettingsCard settings={settings} onChanged={() => mutate()} />
-              <PromptPolishSettingsCard settings={settings} onChanged={() => mutate()} />
+              <PromptPolishSettingsCard />
               <ProPosterSettingsCard settings={settings} onChanged={() => mutate()} />
               <div className="flex flex-wrap items-center justify-between gap-3 pt-2">
                 <span className="text-xs text-text2">

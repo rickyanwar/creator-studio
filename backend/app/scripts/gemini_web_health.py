@@ -39,7 +39,7 @@ def main(argv=None) -> int:
     db = None
     try:
         db = SessionLocal()
-        health = snapshot(db)
+        health = snapshot(db, legacy_argon=True)
     except Exception as exc:
         logger.warning("Gemini web health unavailable: %s", exc)
         print(json.dumps({"error": "health_unavailable"}))

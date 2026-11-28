@@ -1,4 +1,4 @@
-"""Celery task to prepare Mode 8 ideas early with Argon prompt polish."""
+"""Celery task to prepare Mode 8 prompts ahead of generation."""
 
 from __future__ import annotations
 

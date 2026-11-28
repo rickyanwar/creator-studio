@@ -1,4 +1,4 @@
-"""Watchdog task for Argon prompt polish health and owner escalation."""
+"""Watchdog for Mode 8 prompt preparation and provider availability."""
 
 from __future__ import annotations
 
@@ -14,6 +14,7 @@ from app.services.prompt_polish_health import snapshot
 from app.tasks.celery_app import celery_app
 
 logger = logging.getLogger(__name__)
+PREPARATION_MARKER = "mode8:prompt_preparation"
 
 
 def _redis():
@@ -30,13 +31,7 @@ def _to_utc_naive(dt: datetime | None) -> datetime | None:
 
 
 def _is_owner_only(p: str) -> bool:
-    return (
-        p == "not_configured"
-        or p.startswith("account_needs_login:")
-        or p.startswith("account_needs_tos:")
-        or p.startswith("account_abuse_flag:")
-        or p.startswith("polish_failed:")
-    )
+    return p == "not_configured" or p.startswith("polish_failed:")
 
 
 def _send_notification(message: str, *, dedupe_key: str, db, notifier=None) -> None:
@@ -86,7 +81,7 @@ def check_prompt_polish(db=None, now=None, notifier=None) -> None:
 
         marker = (
             db.query(OperationalNotification)
-            .filter_by(dedupe_key="gemini_web:serve")
+            .filter_by(dedupe_key=PREPARATION_MARKER)
             .first()
         )
 
@@ -108,8 +103,8 @@ def check_prompt_polish(db=None, now=None, notifier=None) -> None:
                 if alerted:
                     ts = int(now_naive.timestamp())
                     _send_notification(
-                        "Argon prompt polish is healthy again.",
-                        dedupe_key=f"gemini_web:resolved:{ts}",
+                        "Mode 8 prompt preparation is healthy again.",
+                        dedupe_key=f"{PREPARATION_MARKER}:resolved:{ts}",
                         db=db,
                         notifier=notifier,
                     )
@@ -133,8 +128,8 @@ def check_prompt_polish(db=None, now=None, notifier=None) -> None:
             marker.last_error = last_err_str
         else:
             marker = OperationalNotification(
-                dedupe_key="gemini_web:serve",
-                kind="gemini_web_serve",
+                dedupe_key=PREPARATION_MARKER,
+                kind="mode8_prompt_preparation",
                 state="open",
                 message=msg_str,
                 last_error=last_err_str,
@@ -156,27 +151,16 @@ def check_prompt_polish(db=None, now=None, notifier=None) -> None:
                 set_ok = True
 
             if set_ok:
-                if p.startswith("account_needs_login:"):
-                    name = p.split(":", 1)[1]
-                    msg = f"Gemini account {name} is logged out. Log it in again: python3 /opt/gemini-web-serve/login.py {name}"
-                elif p.startswith("account_needs_tos:"):
-                    name = p.split(":", 1)[1]
-                    msg = f"Gemini account {name} must accept the new Gemini Terms of Service. Run: python3 /opt/gemini-web-serve/login.py {name} and accept them at gemini.google.com."
-                elif p.startswith("account_abuse_flag:"):
-                    name = p.split(":", 1)[1]
-                    msg = f"Gemini account {name} is flagged by Google and resting 24 h."
-                elif p.startswith("polish_failed:"):
+                if p.startswith("polish_failed:"):
                     idea_id = p.split(":", 1)[1]
-                    msg = f"Argon could not polish AI video idea {idea_id} after 3 rounds; the idea is marked failed."
-                elif p == "not_configured":
-                    msg = "Argon prompt polish is on but no gemini-web-serve token is set in Settings."
+                    msg = f"Mode 8 could not polish video idea {idea_id} after 3 rounds. The idea is marked failed."
                 else:
-                    msg = f"Argon prompt polish issue: {p}"
+                    msg = "Mode 8 prompt polish is on. Configure ChatGPT CLI or 9Router Codex in Settings."
 
                 ts = int(now_naive.timestamp())
                 _send_notification(
                     msg,
-                    dedupe_key=f"gemini_web:{p}:{ts}",
+                    dedupe_key=f"{PREPARATION_MARKER}:{p}:{ts}",
                     db=db,
                     notifier=notifier,
                 )
@@ -201,13 +185,13 @@ def check_prompt_polish(db=None, now=None, notifier=None) -> None:
                     probs_str = ", ".join(healable)
                     n_brands = snap.get("brands_on", 0)
                     msg = (
-                        f"Argon prompt polish has been down for 90+ min: {probs_str}. "
-                        f"Hermes could not fix it. AI videos of {n_brands} brands are waiting."
+                        f"Mode 8 prompt preparation has had issues for at least 90 minutes ({probs_str}). "
+                        f"Prompt preparation is enabled for {n_brands} brands."
                     )
                     ts = int(now_naive.timestamp())
                     _send_notification(
                         msg,
-                        dedupe_key=f"gemini_web:healable:{ts}",
+                        dedupe_key=f"{PREPARATION_MARKER}:unavailable:{ts}",
                         db=db,
                         notifier=notifier,
                     )

@@ -1,8 +1,6 @@
-"""Tests for per-brand prompt engine selection (TASK-C)."""
+"""Test that Mode 8 preparation uses the standard prompt route for legacy brand settings."""
 
-import json
-from types import SimpleNamespace
-from unittest.mock import MagicMock, patch
+from unittest.mock import patch
 from uuid import uuid4
 
 import pytest
@@ -17,12 +15,7 @@ from app.models.settings import Settings
 from app.models.target_fanpages import TargetFanpage
 from app.services.ai_video_prepare import prepare_idea
 from app.services.gptcli_client import GptcliConfig
-from app.services.prompt_polish import (
-    PolishConfig,
-    PolishResult,
-    _ask,
-    polish_config_for_fanpage,
-)
+from app.services.prompt_polish import PolishConfig, PolishResult
 
 GPTCLI_CFG = GptcliConfig(
     enabled=True,
@@ -34,275 +27,9 @@ GPTCLI_CFG = GptcliConfig(
     day_start="05:30",
 )
 
-CFG_DEFAULT = PolishConfig(
-    base_url="http://argon:8098",
-    token="argon-token",
-    model="gemini-argon",
-    chatgpt=GPTCLI_CFG,
-)
+CFG_DEFAULT = PolishConfig(chatgpt=GPTCLI_CFG)
 
 
-class FakeResponse:
-    def __init__(self, status_code=200, json_data=None, text=""):
-        self.status_code = status_code
-        self._json_data = json_data or {}
-        self.text = text or json.dumps(self._json_data)
-        self.headers = {}
-
-    def json(self):
-        return self._json_data
-
-
-@pytest.fixture(autouse=True)
-def setup_mocks(monkeypatch):
-    monkeypatch.setattr(
-        "app.services.nine_router.get_nine_router_config",
-        lambda: SimpleNamespace(
-            base_url="http://router/v1",
-            api_key="k",
-            enabled=True,
-            model="auto",
-            discussion_model="FlashFast",
-        ),
-    )
-    monkeypatch.setattr(
-        "app.services.prompt_polish.gptcli_text_unavailable_until",
-        lambda: None,
-    )
-    monkeypatch.setattr(
-        "app.services.codex_budget.codex_resting",
-        lambda db, now: False,
-    )
-    mock_session = MagicMock()
-    monkeypatch.setattr("app.database.SessionLocal", lambda: mock_session)
-
-
-# 1. Default config (engine not set) -> order chatgpt, codex, argon
-def test_default_config_engine_is_chatgpt_codex():
-    assert CFG_DEFAULT.engine == "chatgpt_codex"
-
-
-def test_default_config_order_chatgpt_then_codex_then_argon():
-    called = []
-
-    def _post_chatgpt(url, headers=None, json=None, timeout=None):
-        called.append(url)
-        return FakeResponse(200, {"text": "chatgpt answer", "gptcli": {"profile": "p"}})
-
-    resp = _ask(CFG_DEFAULT, "p", http_post=_post_chatgpt)
-    assert resp.account == "chatgpt:p"
-    assert len(called) == 1
-    assert "/v1/text" in called[0]
-
-    called.clear()
-
-    def _post_codex(url, headers=None, json=None, timeout=None):
-        called.append(url)
-        if "/v1/text" in url:
-            return FakeResponse(503, {"error": "busy"})
-        if "/chat/completions" in url:
-            return FakeResponse(200, {"choices": [{"message": {"content": "codex answer"}}]})
-        return FakeResponse(500)
-
-    resp = _ask(CFG_DEFAULT, "p", http_post=_post_codex)
-    assert resp.account == "codex:cx/gpt-6.1-sol"
-    assert "/v1/text" in called[0]
-    assert "/chat/completions" in called[1]
-
-    called.clear()
-
-    def _post_argon(url, headers=None, json=None, timeout=None):
-        called.append(url)
-        if "/v1/text" in url:
-            return FakeResponse(503, {"error": "busy"})
-        if "/chat/completions" in url:
-            return FakeResponse(500, {"error": "down"})
-        if "/v1/generate" in url:
-            return FakeResponse(200, {"text": "argon answer"})
-        return FakeResponse(500)
-
-    resp = _ask(CFG_DEFAULT, "p", http_post=_post_argon)
-    assert resp.json()["text"] == "argon answer"
-    assert any("/v1/text" in u for u in called)
-    assert any("/chat/completions" in u for u in called)
-    assert any("/v1/generate" in u for u in called)
-
-
-# 2. engine="codex_chatgpt" -> codex first. When codex fails -> chatgpt. When both fail -> argon.
-def test_codex_chatgpt_engine_order():
-    cfg = PolishConfig(
-        base_url="http://argon:8098",
-        token="argon-token",
-        model="gemini-argon",
-        chatgpt=GPTCLI_CFG,
-        engine="codex_chatgpt",
-    )
-
-    # Codex answers first (ChatGPT not called)
-    called = []
-
-    def _post_codex_first(url, headers=None, json=None, timeout=None):
-        called.append(url)
-        if "/chat/completions" in url:
-            return FakeResponse(200, {"choices": [{"message": {"content": "codex answer"}}]})
-        return FakeResponse(500)
-
-    resp = _ask(cfg, "p", http_post=_post_codex_first)
-    assert resp.account == "codex:cx/gpt-6.1-sol"
-    assert len(called) == 1
-    assert "/chat/completions" in called[0]
-    assert not any("/v1/text" in u for u in called)
-
-    # When Codex fails, ChatGPT answers
-    called.clear()
-
-    def _post_codex_fails(url, headers=None, json=None, timeout=None):
-        called.append(url)
-        if "/chat/completions" in url:
-            return FakeResponse(500, {"error": "codex down"})
-        if "/v1/text" in url:
-            return FakeResponse(200, {"text": "chatgpt answer", "gptcli": {"profile": "p"}})
-        return FakeResponse(500)
-
-    resp = _ask(cfg, "p", http_post=_post_codex_fails)
-    assert resp.account == "chatgpt:p"
-    assert any("/chat/completions" in u for u in called)
-    assert any("/v1/text" in u for u in called)
-    assert not any("/v1/generate" in u for u in called)
-    codex_idx = next(i for i, u in enumerate(called) if "/chat/completions" in u)
-    chatgpt_idx = next(i for i, u in enumerate(called) if "/v1/text" in u)
-    assert codex_idx < chatgpt_idx
-
-    # When both fail, Argon is used
-    called.clear()
-
-    def _post_both_fail(url, headers=None, json=None, timeout=None):
-        called.append(url)
-        if "/chat/completions" in url:
-            return FakeResponse(500, {"error": "codex down"})
-        if "/v1/text" in url:
-            return FakeResponse(503, {"error": "chatgpt down"})
-        if "/v1/generate" in url:
-            return FakeResponse(200, {"text": "argon answer"})
-        return FakeResponse(500)
-
-    resp = _ask(cfg, "p", http_post=_post_both_fail)
-    assert resp.json()["text"] == "argon answer"
-    assert any("/v1/generate" in u for u in called)
-
-
-# 3. engine="antigravity"
-def test_antigravity_answers():
-    cfg = PolishConfig(
-        base_url="http://argon:8098",
-        token="argon-token",
-        model="gemini-argon",
-        chatgpt=GPTCLI_CFG,
-        engine="antigravity",
-    )
-    called = []
-
-    def _post(url, headers=None, json=None, timeout=None):
-        called.append((url, json.get("model") if json else None))
-        if "/chat/completions" in url:
-            return FakeResponse(200, {"choices": [{"message": {"content": "antigravity answer"}}]})
-        return FakeResponse(500)
-
-    resp = _ask(cfg, "p", http_post=_post)
-    assert resp.account.startswith("antigravity:")
-    assert resp.account == "antigravity:FlashFast"
-    assert resp.text == "antigravity answer"
-    assert len(called) == 1
-    assert called[0][1] == "FlashFast"
-
-
-@pytest.mark.parametrize("luna_available", [True, False])
-def test_antigravity_account_error_tries_luna_before_argon(luna_available):
-    cfg = PolishConfig(
-        base_url="http://argon:8098",
-        token="argon-token",
-        model="gemini-argon",
-        chatgpt=GPTCLI_CFG,
-        engine="antigravity",
-    )
-    called = []
-
-    def _post(url, headers=None, json=None, timeout=None):
-        called.append((url, json.get("model") if json else None))
-        if "/chat/completions" in url:
-            if json["model"] == "cx/gpt-6-luna" and luna_available:
-                return FakeResponse(200, {"choices": [{"message": {"content": "luna answer"}}]})
-            return FakeResponse(403, text="PERMISSION_DENIED: account blocked")
-        if "/v1/generate" in url:
-            return FakeResponse(200, {"text": "argon answer"})
-        return FakeResponse(500)
-
-    resp = _ask(cfg, "p", http_post=_post)
-    router_calls = [c for c in called if "/chat/completions" in c[0]]
-    assert [model for _, model in router_calls] == ["FlashFast", "cx/gpt-6-luna"]
-    argon_calls = [c for c in called if "/v1/generate" in c[0]]
-    if luna_available:
-        assert resp.account == "codex:cx/gpt-6-luna"
-        assert resp.text == "luna answer"
-        assert not argon_calls
-    else:
-        assert resp.json()["text"] == "argon answer"
-        assert len(argon_calls) == 1
-
-
-def test_antigravity_capacity_fallback_to_second_model():
-    cfg = PolishConfig(
-        base_url="http://argon:8098",
-        token="argon-token",
-        model="gemini-argon",
-        chatgpt=GPTCLI_CFG,
-        engine="antigravity",
-    )
-    called = []
-
-    def _post(url, headers=None, json=None, timeout=None):
-        called.append((url, json.get("model") if json else None))
-        if "/chat/completions" in url:
-            model = json.get("model")
-            if model == "FlashFast":
-                return FakeResponse(503, text="No capacity available")
-            if model == "ag/gemini-3.8-flash-medium":
-                return FakeResponse(200, {"choices": [{"message": {"content": "flash medium answer"}}]})
-        return FakeResponse(500)
-
-    resp = _ask(cfg, "p", http_post=_post)
-    assert resp.account == "antigravity:ag/gemini-3.8-flash-medium"
-    assert resp.text == "flash medium answer"
-    router_models = [c[1] for c in called if "/chat/completions" in c[0]]
-    assert router_models == ["FlashFast", "ag/gemini-3.8-flash-medium"]
-
-
-# 4. polish_config_for_fanpage
-def test_polish_config_for_fanpage_none_returns_none():
-    assert polish_config_for_fanpage(None, None, 1) is None
-
-
-def test_polish_config_for_fanpage_copies_engine_from_get_engines(monkeypatch):
-    monkeypatch.setattr(
-        "app.services.ai_video_engines.get_engines",
-        lambda db, fanpage_id: {"check_engine": "codex", "prompt_engine": "antigravity"},
-    )
-    cfg = PolishConfig(
-        base_url="http://argon:8098",
-        token="tok",
-        model="gemini-argon",
-        chatgpt=GPTCLI_CFG,
-    )
-    new_cfg = polish_config_for_fanpage(None, cfg, 42)
-    assert new_cfg is not cfg
-    assert new_cfg.engine == "antigravity"
-    assert new_cfg.base_url == "http://argon:8098"
-    assert new_cfg.token == "tok"
-    assert new_cfg.model == "gemini-argon"
-    assert new_cfg.chatgpt == GPTCLI_CFG
-
-
-# 5. prepare_idea passes the brand engine on
 try:
     @compiles(ARRAY, "sqlite")
     def _compile_array(element, compiler, **kw):
@@ -392,7 +119,7 @@ def _idea(session, fanpage, topic="explainer", **kwargs):
     return idea
 
 
-def test_prepare_idea_passes_brand_engine(db, monkeypatch):
+def test_prepare_idea_uses_the_shared_config_for_legacy_brands(db, monkeypatch):
     session, fanpage_ids = db
     fp = _fanpage(session, fanpage_ids, ai_video_prompt_polish_enabled=True)
     idea = _idea(session, fp, topic="brake cooling", clips=1)
@@ -417,4 +144,4 @@ def test_prepare_idea_passes_brand_engine(db, monkeypatch):
 
     assert outcome == "prepared"
     assert len(captured_config) == 1
-    assert captured_config[0].engine == "antigravity"
+    assert captured_config == [CFG_DEFAULT]

@@ -1,21 +1,28 @@
-"""Argon prompt polish health tracking."""
+"""Mode 8 prompt provider health and preparation progress."""
 
 from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
+from types import SimpleNamespace
 import json
 import logging
 import httpx
 import redis
+from sqlalchemy import or_
 
 from app.config import get_settings
 from app.models.ai_video import VideoIdea
+from app.models.settings import Settings
 from app.models.target_fanpages import TargetFanpage
 from app.services.ai_video_prepare import (
     MAX_PREPARE_ROUNDS,
+    POLISH_FAILURE_PREFIXES,
     candidate_ideas,
     valid_prepared,
 )
+from app.services.encryption import decrypt
+from app.services.gptcli_client import gptcli_text_unavailable_until, serve_health
+from app.services.nine_router import get_nine_router_config
 from app.services.prompt_polish import get_polish_config
 
 logger = logging.getLogger(__name__)
@@ -55,6 +62,17 @@ def _to_utc_naive(dt: datetime | None) -> datetime | None:
     if dt.tzinfo is not None:
         return dt.astimezone(timezone.utc).replace(tzinfo=None)
     return dt
+
+
+def _legacy_argon_config(db):
+    row = db.query(Settings).first() if db is not None else None
+    if row is None or not row.prompt_polish_token_encrypted:
+        return None
+    try:
+        token = decrypt(row.prompt_polish_token_encrypted)
+    except Exception:
+        return None
+    return SimpleNamespace(base_url=row.prompt_polish_base_url or "http://172.17.0.1:8098", token=token)
 
 
 def fetch_service_health(config, http_get=None) -> dict:
@@ -109,19 +127,32 @@ def fetch_service_health(config, http_get=None) -> dict:
         return {"error": "bad_response"}
 
 
-def snapshot(db, *, http_get=None, now=None) -> dict:
+def snapshot(db, *, http_get=None, now=None, legacy_argon=False) -> dict:
     """Produce a full health snapshot for prompt polish (JSON-safe, no secrets)."""
     now_dt = now or datetime.now(timezone.utc)
     now_naive = _to_utc_naive(now_dt)
     now_iso = now_dt.isoformat() if now_dt.tzinfo else now_dt.replace(tzinfo=timezone.utc).isoformat()
 
-    config = get_polish_config(db)
-    configured = config is not None
-
-    if configured:
+    if legacy_argon:
+        config = _legacy_argon_config(db)
+        configured = config is not None
         service = fetch_service_health(config, http_get=http_get)
     else:
-        service = {"error": "not_configured"}
+        config = get_polish_config(db)
+        configured = config is not None
+        router = get_nine_router_config()
+        chatgpt = "not_configured"
+        if config and config.chatgpt:
+            if gptcli_text_unavailable_until(now_dt) is not None:
+                chatgpt = "cooldown"
+            else:
+                chatgpt = "reachable" if serve_health(config.chatgpt) is not None else "unreachable"
+        service = {
+            "chatgpt": chatgpt,
+            "codex": "configured" if router.base_url and router.api_key else "not_configured",
+        }
+        if chatgpt == "unreachable" and service["codex"] == "not_configured":
+            service["error"] = "unreachable"
 
     last_run = None
     try:
@@ -183,7 +214,7 @@ def snapshot(db, *, http_get=None, now=None) -> dict:
             .filter(
                 VideoIdea.fanpage_id.in_(fp_ids),
                 VideoIdea.status == "failed",
-                VideoIdea.error.like("Argon prompt polish failed%"),
+                or_(*(VideoIdea.error.like(f"{prefix}%") for prefix in POLISH_FAILURE_PREFIXES)),
                 VideoIdea.polish_attempts >= MAX_PREPARE_ROUNDS,
                 VideoIdea.created_at >= since_24h,
             )
@@ -191,7 +222,7 @@ def snapshot(db, *, http_get=None, now=None) -> dict:
         )
         for idea in failed_ideas:
             err = getattr(idea, "error", "") or ""
-            if not err.startswith("Argon prompt polish failed"):
+            if not err.startswith(POLISH_FAILURE_PREFIXES):
                 continue
             idea_created = _to_utc_naive(idea.created_at)
             if idea_created is not None and idea_created >= since_24h:

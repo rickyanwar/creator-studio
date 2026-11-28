@@ -483,7 +483,7 @@ export const getPromptPolishHealth = () => api.get<PromptPolishHealth>("/prompt-
 export const getPromptPolishIdea = (id: number) => api.get<PromptPolishIdea>(`/prompt-polish/ideas/${id}`);
 export const getPromptPolishJob = (id: number) => api.get<PromptPolishJob>(`/prompt-polish/jobs/${id}`);
 export const getPromptPolishIdeaStates = (ids: number[]) =>
-  api.get<Record<string, "off" | "polished" | "waiting" | "failed">>("/prompt-polish/ideas-state", {
+  api.get<Record<string, PromptPolishIdea["state"]>>("/prompt-polish/ideas-state", {
     params: { ids: ids.join(",") },
   });
 export const getPromptPolishIdeaEngines = (ids: number[]) =>

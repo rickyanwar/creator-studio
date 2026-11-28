@@ -175,7 +175,7 @@ def plan_ai_videos():
             if polish_enabled(fanpage):
                 valid_ideas = [i for i in valid_ideas if _is_matching_prepared(i, fanpage)]
                 if not valid_ideas:
-                    logger.info("Mode 8: fanpage %s waits for Argon prompt polish", fanpage.id)
+                    logger.info("Mode 8: fanpage %s waits for prepared Google Flow prompts", fanpage.id)
                     continue
 
             # Rotation across templates: choose approved idea whose template was used least recently

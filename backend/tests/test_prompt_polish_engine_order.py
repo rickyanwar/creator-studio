@@ -1,4 +1,4 @@
-"""Tests for Mode 8 prompt polish engine order: ChatGPT first, then Codex, then Argon (owner 2026-11-02)."""
+"""Tests for the Mode 8 ChatGPT CLI and Codex prompt route."""
 
 import json
 from datetime import datetime, timedelta, timezone
@@ -24,12 +24,7 @@ GPTCLI_CFG = GptcliConfig(
     day_start="05:30",
 )
 
-CFG_ALL = PolishConfig(
-    base_url="http://argon:8098",
-    token="argon-token",
-    model="gemini-argon",
-    chatgpt=GPTCLI_CFG,
-)
+CFG_ALL = PolishConfig(chatgpt=GPTCLI_CFG)
 
 
 class FakeResponse:
@@ -139,7 +134,8 @@ def test_2_chatgpt_unavailable_codex_answers_with_first_model():
     assert not any("/v1/generate" in url for url, _ in called)
 
 
-def test_3_codex_model_fallback():
+@pytest.mark.parametrize("model_that_answers", ["cx/gpt-6-sol", "cx/gpt-6-luna"])
+def test_3_codex_model_fallback(model_that_answers):
     called_models = []
 
     def _post(url, headers=None, json=None, timeout=None):
@@ -148,9 +144,7 @@ def test_3_codex_model_fallback():
         if "/chat/completions" in url:
             model = json.get("model")
             called_models.append(model)
-            if model == "cx/gpt-6.1-sol":
-                return FakeResponse(500, {"error": "server error"})
-            if model == "cx/gpt-6-sol":
+            if model == model_that_answers:
                 return FakeResponse(
                     200,
                     {"choices": [{"message": {"content": "codex 6 answer"}}]},
@@ -158,12 +152,13 @@ def test_3_codex_model_fallback():
         return FakeResponse(500)
 
     resp = _ask(CFG_ALL, "test prompt", http_post=_post)
-    assert resp.account == "codex:cx/gpt-6-sol"
+    assert resp.account == f"codex:{model_that_answers}"
     assert resp.text == "codex 6 answer"
-    assert called_models == ["cx/gpt-6.1-sol", "cx/gpt-6-sol"]
+    expected_models = ["cx/gpt-6.1-sol", "cx/gpt-6-sol", "cx/gpt-6-luna"]
+    assert called_models == expected_models[:expected_models.index(model_that_answers) + 1]
 
 
-def test_4_codex_resting_skips_codex_argon_answers(monkeypatch):
+def test_4_codex_resting_leaves_polish_unavailable(monkeypatch):
     monkeypatch.setattr("app.services.codex_budget.codex_resting", lambda db, now: True)
     called_urls = []
 
@@ -175,16 +170,15 @@ def test_4_codex_resting_skips_codex_argon_answers(monkeypatch):
             return FakeResponse(200, {"text": "argon answer"})
         return FakeResponse(500)
 
-    resp = _ask(CFG_ALL, "test prompt", http_post=_post)
-    assert not any("/chat/completions" in u for u in called_urls)
-    assert any("/v1/generate" in u for u in called_urls)
-    assert resp.json().get("text") == "argon answer"
+    with pytest.raises(PolishUnavailable, match="codex_resting"):
+        _ask(CFG_ALL, "test prompt", http_post=_post)
+    assert called_urls == ["http://gpt:8099/v1/text"]
 
 
-def test_5_all_three_fail_raises_polish_unavailable():
+def test_5_both_providers_unavailable_preserve_chatgpt_retry_delay():
     def _post(url, headers=None, json=None, timeout=None):
         if "/v1/text" in url:
-            return FakeResponse(429, {"error": {"type": "quota", "message": "rate limited"}})
+            return FakeResponse(429, {"error": {"type": "quota", "message": "rate limited", "retry_after_s": 120}})
         if "/chat/completions" in url:
             return FakeResponse(500, {"error": "down"})
         if "/v1/generate" in url:
@@ -195,19 +189,14 @@ def test_5_all_three_fail_raises_polish_unavailable():
         _ask(CFG_ALL, "test prompt", http_post=_post)
 
     exc = exc_info.value
-    assert exc.kind == "no_account_ready"
+    assert exc.kind == "codex_unavailable"
     assert exc.retry_after_s == 120
     assert "chatgpt:" in exc.detail
     assert "codex:" in exc.detail
 
 
 def test_6_chatgpt_none_skips_chatgpt_codex_tried():
-    cfg_no_chatgpt = PolishConfig(
-        base_url="http://argon:8098",
-        token="argon-token",
-        model="gemini-argon",
-        chatgpt=None,
-    )
+    cfg_no_chatgpt = PolishConfig(chatgpt=None)
     called_urls = []
 
     def _post(url, headers=None, json=None, timeout=None):

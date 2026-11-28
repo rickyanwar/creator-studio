@@ -145,8 +145,7 @@ def _fake_200(answer_dict, account="acct-1", seconds=12.5):
     def _post(url, headers=None, json=None, timeout=None):
         return SimpleNamespace(
             status_code=200,
-            json=lambda: {"text": json_module.dumps(answer_dict), "account": account,
-                          "thoughts_chars": 100, "seconds": seconds},
+            json=lambda: {"text": json_module.dumps(answer_dict), "gptcli": {"profile": account, "duration_s": seconds}},
         )
     import json as json_module
     return _post
@@ -157,7 +156,7 @@ def _fake_200_text(text, account="acct-1", seconds=12.5):
     def _post(url, headers=None, json=None, timeout=None):
         return SimpleNamespace(
             status_code=200,
-            json=lambda: {"text": text, "account": account, "thoughts_chars": 100, "seconds": seconds},
+            json=lambda: {"text": text, "gptcli": {"profile": account, "duration_s": seconds}},
         )
     return _post
 
@@ -169,7 +168,27 @@ def _fake_error(status_code, body):
     return _post
 
 
-CFG = PolishConfig(base_url="http://localhost:8098", token="test-token", model="gemini-argon")
+from app.services.gptcli_client import GptcliConfig, generate_text
+
+GPTCLI_CFG = GptcliConfig(
+    enabled=True,
+    base_url="http://localhost:8099",
+    token="test-gptcli-token",
+    fanpage_ids=(),
+    thread="polish",
+    size="1080x1350",
+    day_start="05:30",
+)
+CFG = PolishConfig(chatgpt=GPTCLI_CFG)
+
+@pytest.fixture(autouse=True)
+def prompt_providers(monkeypatch):
+    monkeypatch.setattr(
+        "app.services.prompt_polish.get_nine_router_config",
+        lambda: SimpleNamespace(base_url="", api_key=""),
+    )
+    monkeypatch.setattr("app.services.prompt_polish.gptcli_text_unavailable_until", lambda: None)
+
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -352,16 +371,15 @@ class TestCase10Parsing:
         assert result.ok is False
         assert result.attempts == 3
 
-    def test_200_json_raises_value_error(self):
+    def test_invalid_cli_http_response_falls_through_to_codex(self):
         def _post(url, headers=None, json=None, timeout=None):
             def _raise():
                 raise ValueError("invalid json in body")
             return SimpleNamespace(status_code=200, json=_raise, text="<html>502 Bad Gateway</html>")
-        result = polish_clips(KNEE_CLIPS, template=KNEE_TEMPLATE, niche="health", config=CFG,
-                              http_post=_post, max_attempts=2)
-        assert result.ok is False
-        assert result.attempts == 2
-        assert "answer is not valid JSON in the required shape" in result.problems
+        with pytest.raises(PolishUnavailable) as exc_info:
+            polish_clips(KNEE_CLIPS, template=KNEE_TEMPLATE, niche="health", config=CFG, http_post=_post)
+        assert "chatgpt: chatgpt_failed" in exc_info.value.detail
+        assert exc_info.value.kind == "codex_unavailable"
 
     def test_seconds_none_defaults_to_zero(self):
         polished = _good_polished(KNEE_CLIPS)
@@ -373,41 +391,18 @@ class TestCase10Parsing:
 
 
 class TestCase11Errors:
-    def test_503_no_account_ready(self):
-        post = _fake_error(503, {"error": "no_account_ready", "retry_after_s": 60, "reasons": {}})
+    @pytest.mark.parametrize(("status", "error_type", "kind"), [
+        (503, "sleeping", "chatgpt_sleeping"),
+        (401, "unauthorized", "chatgpt_unauthorized"),
+        (502, "server_error", "chatgpt_failed"),
+    ])
+    def test_aggregate_error_preserves_primary_status(self, status, error_type, kind):
+        post = _fake_error(status, {"error": {"type": error_type, "retry_after_s": 60}})
         with pytest.raises(PolishUnavailable) as exc_info:
             polish_clips(KNEE_CLIPS, template=KNEE_TEMPLATE, niche="health", config=CFG, http_post=post)
-        assert exc_info.value.kind == "no_account_ready"
+        assert exc_info.value.kind == "codex_unavailable"
         assert exc_info.value.retry_after_s == 60
-
-    def test_503_proxy_down(self):
-        post = _fake_error(503, {"error": "proxy_down"})
-        with pytest.raises(PolishUnavailable) as exc_info:
-            polish_clips(KNEE_CLIPS, template=KNEE_TEMPLATE, niche="health", config=CFG, http_post=post)
-        assert exc_info.value.kind == "proxy_down"
-
-    def test_401_unauthorized(self):
-        post = _fake_error(401, {"error": "unauthorized"})
-        with pytest.raises(PolishUnavailable) as exc_info:
-            polish_clips(KNEE_CLIPS, template=KNEE_TEMPLATE, niche="health", config=CFG, http_post=post)
-        assert exc_info.value.kind == "unauthorized"
-
-    def test_connection_error_unreachable(self):
-        def _post(url, headers=None, json=None, timeout=None):
-            raise httpx.ConnectError("Connection refused")
-        with pytest.raises(PolishUnavailable) as exc_info:
-            polish_clips(KNEE_CLIPS, template=KNEE_TEMPLATE, niche="health", config=CFG, http_post=_post)
-        assert exc_info.value.kind == "unreachable"
-
-    def test_non_200_non_json_raises_upstream_http_status(self):
-        def _post(url, headers=None, json=None, timeout=None):
-            def _raise():
-                raise ValueError("non-json html")
-            return SimpleNamespace(status_code=502, json=_raise)
-        with pytest.raises(PolishUnavailable) as exc_info:
-            polish_clips(KNEE_CLIPS, template=KNEE_TEMPLATE, niche="health", config=CFG, http_post=_post)
-        assert exc_info.value.kind == "upstream"
-        assert "HTTP 502" in exc_info.value.detail
+        assert f"chatgpt: {kind}" in exc_info.value.detail
 
 
 class TestCase12GetPolishConfig:
@@ -450,16 +445,18 @@ class TestCase12GetPolishConfig:
         cfg = get_polish_config(test_db)
         assert cfg is None
 
-    def test_token_set_returns_config(self, test_db):
+    def test_legacy_token_does_not_configure_prompt_polish(self, test_db):
         row = test_db.query(Settings).first()
-        token = "my-secret-token"
-        row.prompt_polish_token_encrypted = encrypt(token)
+        row.prompt_polish_token_encrypted = encrypt("legacy-token")
         test_db.commit()
-        cfg = get_polish_config(test_db)
-        assert cfg is not None
-        assert cfg.token == token
-        assert cfg.base_url == "http://172.17.0.1:8098"
-        assert cfg.model == "gemini-argon"
+        assert get_polish_config(test_db) is None
+
+    def test_codex_only_config_does_not_need_legacy_token(self, test_db, monkeypatch):
+        monkeypatch.setattr(
+            "app.services.prompt_polish.get_nine_router_config",
+            lambda: SimpleNamespace(base_url="http://router/v1", api_key="test-key"),
+        )
+        assert get_polish_config(test_db) == PolishConfig()
 
 
 class TestCase13BuildInstruction:
@@ -483,21 +480,6 @@ class TestCase13BuildInstruction:
         instr = build_instruction(FAN_CAR_CLIPS, template=FAN_CAR_TEMPLATE, niche="f1")
         assert "Everything real in the scene obeys real physics" in instr
         assert "Deliberate visual styles of the template are NOT logic errors" in instr
-
-
-def test_generate_timeout_is_900_s():
-    from app.services.prompt_polish import GENERATE_TIMEOUT_S, _post_generate
-    assert GENERATE_TIMEOUT_S == 900
-
-    captured = {}
-    def mock_post(url, headers, json, timeout):
-        captured["timeout"] = timeout
-        return SimpleNamespace(status_code=200, json=lambda: {"text": "{}"})
-
-    cfg = PolishConfig(base_url="http://172.17.0.1:8098", token="tok", model="gemini-argon")
-    _post_generate(cfg, "prompt", http_post=mock_post)
-    assert captured["timeout"] == 900
-
 
 
 # ── Motorsport motion rules (owner 2026-10-23) ──────────────────────────────────────────────────────────────
@@ -590,8 +572,7 @@ class TestCase14PolishInterruptedAfterOneAttempt:
             if call_count[0] == 1:
                 return SimpleNamespace(
                     status_code=200,
-                    json=lambda: {"text": json_mod.dumps(answer_bad), "account": "a1",
-                                  "thoughts_chars": 10, "seconds": 5.0},
+                    json=lambda: {"text": json_mod.dumps(answer_bad), "gptcli": {"profile": "a1", "duration_s": 5.0}},
                 )
             # Attempt 2: account unavailable
             return SimpleNamespace(
@@ -607,9 +588,9 @@ class TestCase14PolishInterruptedAfterOneAttempt:
         assert exc.attempts_used == 1
         assert exc.answer == json_mod.dumps(answer_bad)
         assert len(exc.problems) > 0
-        assert exc.account == "a1"
+        assert exc.account == "chatgpt:a1"
         assert exc.seconds > 0
-        assert exc.kind == "no_account_ready"
+        assert exc.kind == "codex_unavailable"
 
 
 class TestCase15PlainUnavailableOnFirstAttempt:
@@ -620,7 +601,7 @@ class TestCase15PlainUnavailableOnFirstAttempt:
         with pytest.raises(PolishUnavailable) as exc_info:
             polish_clips(KNEE_CLIPS, template=KNEE_TEMPLATE, niche="health", config=CFG, http_post=post)
         assert not isinstance(exc_info.value, PolishInterrupted)
-        assert exc_info.value.kind == "no_account_ready"
+        assert exc_info.value.kind == "codex_unavailable"
 
 
 class TestCase16ResumeDict:
@@ -710,8 +691,8 @@ class TestCase19TransportErrorHandling:
 
         with pytest.raises(PolishUnavailable) as exc_info:
             polish_clips(KNEE_CLIPS, template=KNEE_TEMPLATE, niche="health", config=CFG, http_post=_post)
-        assert exc_info.value.kind == "unreachable"
-        assert "reset" in exc_info.value.detail
+        assert exc_info.value.kind == "codex_unavailable"
+        assert "chatgpt: chatgpt_unreachable" in exc_info.value.detail
 
     def test_read_error_on_attempt_2_raises_interrupted(self):
         polished_bad = _good_polished(KNEE_CLIPS)
@@ -729,141 +710,31 @@ class TestCase19TransportErrorHandling:
             if call_count[0] == 1:
                 return SimpleNamespace(
                     status_code=200,
-                    json=lambda: {"text": json_mod.dumps(answer_bad), "account": "a1",
-                                  "thoughts_chars": 10, "seconds": 5.0},
+                    json=lambda: {"text": json_mod.dumps(answer_bad), "gptcli": {"profile": "a1", "duration_s": 5.0}},
                 )
             raise httpx.ReadError("[Errno 104] Connection reset by peer")
 
         with pytest.raises(PolishInterrupted) as exc_info:
             polish_clips(KNEE_CLIPS, template=KNEE_TEMPLATE, niche="health", config=CFG, http_post=_post)
         exc = exc_info.value
-        assert exc.kind == "unreachable"
+        assert exc.kind == "codex_unavailable"
+        assert "chatgpt: chatgpt_unreachable" in exc.detail
         assert exc.attempts_used == 1
         assert exc.answer == json_mod.dumps(answer_bad)
         assert len(exc.problems) > 0
-        assert exc.account == "a1"
+        assert exc.account == "chatgpt:a1"
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
 # ChatGPT fallback tests (TASK-P)
 # ═══════════════════════════════════════════════════════════════════════════════
 
-from app.services.gptcli_client import GptcliConfig, generate_text
-
-GPTCLI_CFG = GptcliConfig(
-    enabled=True,
-    base_url="http://localhost:8099",
-    token="test-gptcli-token",
-    fanpage_ids=(),
-    thread="polish",
-    size="1080x1350",
-    day_start="05:30",
-)
-CFG_WITH_CHATGPT = PolishConfig(
-    base_url="http://localhost:8098",
-    token="test-token",
-    model="gemini-argon",
-    chatgpt=GPTCLI_CFG,
-)
+CFG_WITH_CHATGPT = CFG
 
 
 class TestCaseChatGPTFallback:
-    def test_argon_503_chatgpt_200_valid_answer(self):
-        """Argon 503 no_account_ready + ChatGPT 200 valid answer -> result.ok, result.account == 'chatgpt:utama'."""
-        polished = _good_polished(KNEE_CLIPS)
-        answer = _make_answer(polished)
-
-        def _post(url, headers=None, json=None, timeout=None):
-            if "/v1/text" in url:
-                return SimpleNamespace(
-                    status_code=200,
-                    json=lambda: {
-                        "text": json_mod.dumps(answer),
-                        "gptcli": {"profile": "utama", "duration_s": 4.5, "request_id": "polish-123"},
-                    },
-                )
-            return SimpleNamespace(
-                status_code=503,
-                json=lambda: {"error": "no_account_ready", "retry_after_s": 300},
-            )
-
-        import json as json_mod
-        result = polish_clips(KNEE_CLIPS, template=KNEE_TEMPLATE, niche="health",
-                              config=CFG_WITH_CHATGPT, http_post=_post)
-        assert result.ok is True
-        assert result.account == "chatgpt:utama"
-        assert result.seconds == 4.5
-        assert len(result.clips) == len(KNEE_CLIPS)
-
-    def test_argon_unavailable_chatgpt_429(self):
-        """Argon unavailable + ChatGPT 429 -> raises PolishUnavailable with Argon kind and 'chatgpt: chatgpt_busy' in detail."""
-        def _post(url, headers=None, json=None, timeout=None):
-            if "/v1/text" in url:
-                return SimpleNamespace(
-                    status_code=429,
-                    headers={"Retry-After": "60"},
-                    json=lambda: {"error": {"type": "quota", "message": "rate limited"}},
-                )
-            return SimpleNamespace(
-                status_code=503,
-                json=lambda: {"error": "no_account_ready", "retry_after_s": 120},
-            )
-
-        with pytest.raises(PolishUnavailable) as exc_info:
-            polish_clips(KNEE_CLIPS, template=KNEE_TEMPLATE, niche="health",
-                         config=CFG_WITH_CHATGPT, http_post=_post)
-        exc = exc_info.value
-        assert exc.kind == "no_account_ready"
-        assert "chatgpt: chatgpt_busy" in exc.detail
-
-    def test_argon_unavailable_after_attempt_1_chatgpt_answers_attempt_2(self):
-        """Argon unavailable after one answered attempt + ChatGPT answers attempt 2 validly -> ok (resume path not needed)."""
-        polished_bad = _good_polished(KNEE_CLIPS)
-        polished_bad[0] = {
-            **polished_bad[0],
-            "prompt": polished_bad[0]["prompt"].replace("masterpiece of engineering", "masterpiece of design"),
-        }
-        answer_bad = _make_answer(polished_bad)
-        answer_good = _make_answer(_good_polished(KNEE_CLIPS))
-
-        call_count = {"argon": 0, "chatgpt": 0}
-        import json as json_mod
-
-        def _post(url, headers=None, json=None, timeout=None):
-            if "/v1/text" in url:
-                call_count["chatgpt"] += 1
-                if call_count["chatgpt"] == 1:
-                    return SimpleNamespace(
-                        status_code=503,
-                        json=lambda: {"error": {"type": "unavailable", "message": "busy"}},
-                    )
-                return SimpleNamespace(
-                    status_code=200,
-                    json=lambda: {
-                        "text": json_mod.dumps(answer_good),
-                        "gptcli": {"profile": "utama", "duration_s": 3.0},
-                    },
-                )
-            call_count["argon"] += 1
-            if call_count["argon"] == 1:
-                return SimpleNamespace(
-                    status_code=200,
-                    json=lambda: {"text": json_mod.dumps(answer_bad), "account": "a1", "seconds": 2.0},
-                )
-            return SimpleNamespace(
-                status_code=503,
-                json=lambda: {"error": "no_account_ready", "retry_after_s": 60},
-            )
-
-        result = polish_clips(KNEE_CLIPS, template=KNEE_TEMPLATE, niche="health",
-                              config=CFG_WITH_CHATGPT, http_post=_post, max_attempts=3)
-        assert result.ok is True
-        assert result.attempts == 2
-        assert result.account == "chatgpt:utama"
-        assert call_count["chatgpt"] == 2
-
     def test_chatgpt_answer_fails_check_polished_not_accepted(self):
-        """ChatGPT answer that fails check_polished is NOT accepted (problems reported; same as Argon)."""
+        """ChatGPT answer that fails check_polished is NOT accepted."""
         polished_bad = _good_polished(KNEE_CLIPS)
         polished_bad[0] = {
             **polished_bad[0],
@@ -893,8 +764,8 @@ class TestCaseChatGPTFallback:
         assert len(result.problems) > 0
         assert any("original quoted text missing" in p for p in result.problems)
 
-    def test_config_chatgpt_none_behaviour_as_before(self):
-        """config.chatgpt None -> behaviour exactly as before (existing tests keep passing)."""
+    def test_config_chatgpt_none_uses_only_configured_codex(self):
+        """A missing CLI configuration falls through without a CLI call."""
         called_urls = []
 
         def _post(url, headers=None, json=None, timeout=None):
@@ -906,9 +777,9 @@ class TestCaseChatGPTFallback:
 
         with pytest.raises(PolishUnavailable) as exc_info:
             polish_clips(KNEE_CLIPS, template=KNEE_TEMPLATE, niche="health",
-                         config=CFG, http_post=_post)
-        assert exc_info.value.kind == "no_account_ready"
-        assert "chatgpt: not available" in exc_info.value.detail
+                         config=PolishConfig(), http_post=_post)
+        assert exc_info.value.kind == "codex_unavailable"
+        assert "chatgpt: chatgpt_disabled" in exc_info.value.detail
         assert not any("/v1/text" in u for u in called_urls)
 
     def test_gptcli_text_unavailable_until_set_chatgpt_not_called(self, monkeypatch):
@@ -931,16 +802,13 @@ class TestCaseChatGPTFallback:
         with pytest.raises(PolishUnavailable) as exc_info:
             polish_clips(KNEE_CLIPS, template=KNEE_TEMPLATE, niche="health",
                          config=CFG_WITH_CHATGPT, http_post=_post)
-        assert exc_info.value.kind == "no_account_ready"
+        assert exc_info.value.kind == "codex_unavailable"
         assert not any("/v1/text" in u for u in called_urls)
 
     def test_token_never_appears_in_logs_or_exception_text(self, caplog):
         """token never appears in logs/exception text (use a token like 'SECRET123' and assert not in str(exc) / caplog.text)."""
         import logging
         cfg_secret = PolishConfig(
-            base_url="http://localhost:8098",
-            token="ARGON_SECRET",
-            model="gemini-argon",
             chatgpt=GptcliConfig(
                 enabled=True,
                 base_url="http://localhost:8099",
@@ -994,7 +862,6 @@ class TestCaseChatGPTFallback:
 
             cfg = get_polish_config(db)
             assert cfg is not None
-            assert cfg.token == "argon-tok"
             assert cfg.chatgpt is not None
             assert cfg.chatgpt.token == "gpt-tok"
             assert cfg.chatgpt.base_url == "http://gpt:8099"

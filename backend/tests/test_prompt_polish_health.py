@@ -7,6 +7,7 @@ from uuid import uuid4
 
 import httpx
 import pytest
+from types import SimpleNamespace
 from fastapi.testclient import TestClient
 from sqlalchemy import create_engine
 from sqlalchemy.dialects.sqlite.base import SQLiteTypeCompiler
@@ -24,7 +25,6 @@ from app.models.target_fanpages import TargetFanpage
 from app.scripts import gemini_web_health
 from app.services.ai_video_prepare import PREPARED_VERSION, idea_fingerprint
 from app.services.encryption import encrypt
-from app.services.prompt_polish import PolishConfig
 from app.services.prompt_polish_health import (
     LAST_OK_KEY,
     LAST_RUN_KEY,
@@ -99,6 +99,13 @@ def patch_db_and_redis(monkeypatch):
     monkeypatch.setattr("app.tasks.prompt_polish_watchdog.SessionLocal", TestSessionLocal)
     monkeypatch.setattr("app.scripts.gemini_web_health.SessionLocal", TestSessionLocal)
     monkeypatch.setattr("app.database.SessionLocal", TestSessionLocal)
+    for module in ("prompt_polish", "prompt_polish_health"):
+        monkeypatch.setattr(
+            f"app.services.{module}.get_nine_router_config",
+            lambda: SimpleNamespace(base_url="", api_key=""),
+        )
+    monkeypatch.setattr("app.services.prompt_polish_health.serve_health", lambda cfg: None)
+    monkeypatch.setattr("app.services.prompt_polish_health.gptcli_text_unavailable_until", lambda now: None)
     return r
 
 
@@ -123,7 +130,7 @@ def db():
             session.query(VideoIdea).filter(VideoIdea.id.in_(idea_ids)).delete(synchronize_session=False)
         if fanpage_ids:
             session.query(TargetFanpage).filter(TargetFanpage.id.in_(fanpage_ids)).delete(synchronize_session=False)
-        session.query(OperationalNotification).filter_by(dedupe_key="gemini_web:serve").delete(synchronize_session=False)
+        session.query(OperationalNotification).filter_by(dedupe_key="mode8:prompt_preparation").delete(synchronize_session=False)
         session.query(Settings).delete(synchronize_session=False)
         session.commit()
         session.close()
@@ -185,7 +192,7 @@ def _set_valid_prepared(session, idea):
 # ── 1. fetch_service_health tests ─────────────────────────────────────────────
 
 def test_fetch_service_health_200():
-    cfg = PolishConfig(base_url="http://test-service:8098", token="tok123", model="gemini-argon")
+    cfg = SimpleNamespace(base_url="http://test-service:8098", token="tok123")
     mock_resp = MagicMock()
     mock_resp.status_code = 200
     mock_resp.json.return_value = {"ok": True, "proxy_ok": True, "ready_now": 2, "accounts": []}
@@ -198,7 +205,7 @@ def test_fetch_service_health_200():
 
 
 def test_fetch_service_health_connect_error():
-    cfg = PolishConfig(base_url="http://test-service:8098", token="tok123", model="gemini-argon")
+    cfg = SimpleNamespace(base_url="http://test-service:8098", token="tok123")
 
     def raise_connect(url, **kw):
         raise httpx.ConnectError("Connection refused")
@@ -208,7 +215,7 @@ def test_fetch_service_health_connect_error():
 
 
 def test_fetch_service_health_401():
-    cfg = PolishConfig(base_url="http://test-service:8098", token="wrongtok", model="gemini-argon")
+    cfg = SimpleNamespace(base_url="http://test-service:8098", token="wrongtok")
     mock_resp = MagicMock()
     mock_resp.status_code = 401
     mock_resp.json.return_value = {"error": "unauthorized"}
@@ -218,7 +225,7 @@ def test_fetch_service_health_401():
 
 
 def test_fetch_service_health_bad_response():
-    cfg = PolishConfig(base_url="http://test-service:8098", token="tok123", model="gemini-argon")
+    cfg = SimpleNamespace(base_url="http://test-service:8098", token="tok123")
     mock_resp = MagicMock()
     mock_resp.status_code = 500
     mock_resp.json.return_value = {"error": "internal"}
@@ -269,7 +276,7 @@ def test_snapshot_service_proxy_down(db):
         "accounts": [{"name": "acc1", "status": "ok", "available": True, "reason": None}],
     }
 
-    snap = snapshot(session, http_get=lambda u, **kw: mock_resp)
+    snap = snapshot(session, legacy_argon=True, http_get=lambda u, **kw: mock_resp)
     assert "proxy_down" in snap["problems"]
 
 
@@ -292,7 +299,7 @@ def test_snapshot_account_needs_login(db):
         ],
     }
 
-    snap = snapshot(session, http_get=lambda u, **kw: mock_resp)
+    snap = snapshot(session, legacy_argon=True, http_get=lambda u, **kw: mock_resp)
     assert "account_needs_login:acc1" in snap["problems"]
     assert "account_abuse_flag:acc2" in snap["problems"]
 
@@ -315,7 +322,7 @@ def test_snapshot_all_cooldown_vs_all_sleeping(db):
             {"name": "acc2", "status": "ok", "available": False, "reason": "daily_cap"},
         ],
     }
-    snap_cd = snapshot(session, http_get=lambda u, **kw: mock_cooldown)
+    snap_cd = snapshot(session, legacy_argon=True, http_get=lambda u, **kw: mock_cooldown)
     assert "no_account_ready" in snap_cd["problems"]
 
     mock_sleeping = MagicMock()
@@ -328,7 +335,7 @@ def test_snapshot_all_cooldown_vs_all_sleeping(db):
             {"name": "acc1", "status": "ok", "available": False, "reason": "sleeping"},
         ],
     }
-    snap_sleep = snapshot(session, http_get=lambda u, **kw: mock_sleeping)
+    snap_sleep = snapshot(session, legacy_argon=True, http_get=lambda u, **kw: mock_sleeping)
     assert "no_account_ready" not in snap_sleep["problems"]
 
 
@@ -348,14 +355,14 @@ def test_snapshot_starving_brand_after_60_min(db):
     mock_ok.status_code = 200
     mock_ok.json.return_value = {"ok": True, "proxy_ok": True, "ready_now": 1, "accounts": []}
 
-    snap1 = snapshot(session, http_get=lambda u, **kw: mock_ok, now=now)
+    snap1 = snapshot(session, legacy_argon=True, http_get=lambda u, **kw: mock_ok, now=now)
     assert snap1["starving"] == []
     assert f"brand_starving:{fp.id}" not in snap1["problems"]
 
     idea.created_at = now.replace(tzinfo=None) - timedelta(minutes=70)
     session.commit()
 
-    snap2 = snapshot(session, http_get=lambda u, **kw: mock_ok, now=now)
+    snap2 = snapshot(session, legacy_argon=True, http_get=lambda u, **kw: mock_ok, now=now)
     assert fp.id in snap2["starving"]
     assert f"brand_starving:{fp.id}" in snap2["problems"]
 
@@ -394,7 +401,7 @@ def test_snapshot_polish_failed_in_last_24h(db):
     mock_ok.status_code = 200
     mock_ok.json.return_value = {"ok": True, "proxy_ok": True, "ready_now": 1, "accounts": []}
 
-    snap = snapshot(session, http_get=lambda u, **kw: mock_ok, now=now)
+    snap = snapshot(session, legacy_argon=True, http_get=lambda u, **kw: mock_ok, now=now)
     assert snap["ideas"]["failed_24h"] == 1
     assert f"polish_failed:{idea_recent.id}" in snap["problems"]
     assert f"polish_failed:{idea_older.id}" not in snap["problems"]
@@ -405,7 +412,7 @@ def test_snapshot_polish_failed_in_last_24h(db):
 def test_watchdog_healable_flow(db):
     session, fanpage_ids, _, _ = db
     _fanpage(session, fanpage_ids, polish_on=True)
-    st = Settings(prompt_polish_base_url="http://nonexistent:8098", prompt_polish_token_encrypted=encrypt("token"))
+    st = Settings(gptcli_base_url="http://test-cli:8099", gptcli_token_encrypted=encrypt("token"))
     session.add(st)
     session.commit()
 
@@ -418,7 +425,7 @@ def test_watchdog_healable_flow(db):
 
     check_prompt_polish(db=session, now=t0, notifier=notifier)
     assert len(notified) == 0
-    marker = session.query(OperationalNotification).filter_by(dedupe_key="gemini_web:serve").first()
+    marker = session.query(OperationalNotification).filter_by(dedupe_key="mode8:prompt_preparation").first()
     assert marker is not None
     assert marker.state == "open"
     assert "service_unreachable" in marker.message
@@ -428,21 +435,17 @@ def test_watchdog_healable_flow(db):
 
     check_prompt_polish(db=session, now=t0 + timedelta(minutes=90), notifier=notifier)
     assert len(notified) == 1
-    assert "Hermes could not fix it" in notified[0]
+    assert "issues for at least 90 minutes" in notified[0]
 
     check_prompt_polish(db=session, now=t0 + timedelta(minutes=100), notifier=notifier)
     assert len(notified) == 1
 
-    mock_resp = MagicMock()
-    mock_resp.status_code = 200
-    mock_resp.json.return_value = {"ok": True, "proxy_ok": True, "ready_now": 1, "accounts": []}
-
-    with patch("app.services.prompt_polish_health.httpx.get", return_value=mock_resp):
+    with patch("app.services.prompt_polish_health.serve_health", return_value={"ok": True}):
         check_prompt_polish(db=session, now=t0 + timedelta(minutes=110), notifier=notifier)
 
     assert len(notified) == 2
-    assert "Argon prompt polish is healthy again." in notified[1]
-    marker = session.query(OperationalNotification).filter_by(dedupe_key="gemini_web:serve").first()
+    assert "Mode 8 prompt preparation is healthy again." in notified[1]
+    marker = session.query(OperationalNotification).filter_by(dedupe_key="mode8:prompt_preparation").first()
     assert marker.state == "resolved"
 
 
@@ -455,7 +458,7 @@ def test_watchdog_owner_only_notifies_immediately_once_per_24h(db):
 
     check_prompt_polish(db=session, now=t0, notifier=lambda m: notified.append(m))
     assert len(notified) == 1
-    assert "no gemini-web-serve token is set" in notified[0]
+    assert "Configure ChatGPT CLI or 9Router Codex" in notified[0]
 
     check_prompt_polish(db=session, now=t0 + timedelta(minutes=10), notifier=lambda m: notified.append(m))
     assert len(notified) == 1
@@ -464,7 +467,7 @@ def test_watchdog_owner_only_notifies_immediately_once_per_24h(db):
 def test_watchdog_recovery_silent_if_no_alert_was_sent(db):
     session, fanpage_ids, _, _ = db
     _fanpage(session, fanpage_ids, polish_on=True)
-    st = Settings(prompt_polish_base_url="http://nonexistent:8098", prompt_polish_token_encrypted=encrypt("token"))
+    st = Settings(gptcli_base_url="http://test-cli:8099", gptcli_token_encrypted=encrypt("token"))
     session.add(st)
     session.commit()
 
@@ -474,15 +477,11 @@ def test_watchdog_recovery_silent_if_no_alert_was_sent(db):
     check_prompt_polish(db=session, now=t0, notifier=lambda m: notified.append(m))
     assert len(notified) == 0
 
-    mock_resp = MagicMock()
-    mock_resp.status_code = 200
-    mock_resp.json.return_value = {"ok": True, "proxy_ok": True, "ready_now": 1, "accounts": []}
-
-    with patch("app.services.prompt_polish_health.httpx.get", return_value=mock_resp):
+    with patch("app.services.prompt_polish_health.serve_health", return_value={"ok": True}):
         check_prompt_polish(db=session, now=t0 + timedelta(minutes=20), notifier=lambda m: notified.append(m))
 
     assert len(notified) == 0
-    marker = session.query(OperationalNotification).filter_by(dedupe_key="gemini_web:serve").first()
+    marker = session.query(OperationalNotification).filter_by(dedupe_key="mode8:prompt_preparation").first()
     assert marker.state == "resolved"
 
 
@@ -495,7 +494,7 @@ def test_watchdog_hermes_fail_calls_telegram_fallback(db):
             check_prompt_polish(db=session, now=datetime.now(timezone.utc))
             mock_tg.assert_called_once()
             msg = mock_tg.call_args[0][0]
-            assert "no gemini-web-serve token is set" in msg
+            assert "Configure ChatGPT CLI or 9Router Codex" in msg
 
 
 # ── 4. API tests ──────────────────────────────────────────────────────────────
@@ -666,9 +665,8 @@ def _make_job(session, fanpage, idea, job_ids, *, polished=True):
     return job
 
 
-def test_api_queued_idea_with_polished_job_shows_polished(client):
-    """Queued idea whose VideoJob has prompt_original → 'polished' in both endpoints,
-    even when idea.variables was mutated after prepare (fingerprint changed)."""
+@pytest.mark.parametrize("direct", [False, True])
+def test_api_queued_idea_keeps_the_job_prompt_state_after_fingerprint_change(client, direct):
     c, session = client
     fanpage_ids, idea_ids, job_ids = [], [], []
 
@@ -680,16 +678,20 @@ def test_api_queued_idea_with_polished_job_shows_polished(client):
     idea.variables = {"injected": "by_plan"}
     session.commit()
 
-    _make_job(session, fp, idea, job_ids, polished=True)
+    job = _make_job(session, fp, idea, job_ids, polished=not direct)
+    if direct:
+        job.clips = [{**clip, "prompt_author": "chatgpt"} for clip in job.clips]
+        session.commit()
 
     # Single-idea endpoint
     res = c.get(f"/prompt-polish/ideas/{idea.id}").json()
-    assert res["state"] == "polished", f"expected polished, got {res['state']}"
-    assert any(cl.get("prompt_original") for cl in res["clips"])
+    expected_state = "written" if direct else "polished"
+    assert res["state"] == expected_state
+    assert any(cl.get("prompt_original") for cl in res["clips"]) is (not direct)
 
     # Batch endpoint
     batch = c.get(f"/prompt-polish/ideas-state?ids={idea.id}").json()
-    assert batch[str(idea.id)] == "polished"
+    assert batch[str(idea.id)] == expected_state
 
     # Cleanup
     session.query(VideoJob).filter(VideoJob.id.in_(job_ids)).delete(synchronize_session=False)
@@ -817,36 +819,27 @@ def test_snapshot_account_needs_tos(db):
         ],
     }
 
-    snap = snapshot(session, http_get=lambda u, **kw: mock_resp)
+    snap = snapshot(session, legacy_argon=True, http_get=lambda u, **kw: mock_resp)
     assert "account_needs_tos:gem1" in snap["problems"]
     # needs_tos is not a temporary reason like sleeping, so all unavail triggers no_account_ready
     assert "no_account_ready" in snap["problems"]
 
 
-def test_watchdog_account_needs_tos_message(db):
+def test_mode8_health_ignores_legacy_argon_and_accepts_codex_only(db, monkeypatch):
     session, fanpage_ids, _, _ = db
     _fanpage(session, fanpage_ids, polish_on=True)
-    st = Settings(prompt_polish_token_encrypted=encrypt("secret"))
-    session.add(st)
+    session.add(Settings(prompt_polish_token_encrypted=encrypt("legacy-token")))
     session.commit()
+    for module in ("prompt_polish", "prompt_polish_health"):
+        monkeypatch.setattr(
+            f"app.services.{module}.get_nine_router_config",
+            lambda: SimpleNamespace(base_url="http://router/v1", api_key="test-key"),
+        )
 
-    mock_resp = MagicMock()
-    mock_resp.status_code = 200
-    mock_resp.json.return_value = {
-        "ok": False,
-        "proxy_ok": True,
-        "ready_now": 0,
-        "accounts": [
-            {"name": "gem1", "status": "needs_tos", "available": False, "reason": "needs_tos"},
-        ],
-    }
+    with patch("app.services.prompt_polish_health.fetch_service_health") as legacy_health:
+        snap = snapshot(session)
+        legacy_health.assert_not_called()
 
-    notified = []
-    with patch("app.services.prompt_polish_health.httpx.get", return_value=mock_resp):
-        check_prompt_polish(db=session, notifier=lambda m: notified.append(m))
-
-    assert any(
-        "Gemini account gem1 must accept the new Gemini Terms of Service. Run: python3 /opt/gemini-web-serve/login.py gem1 and accept them at gemini.google.com." in msg
-        for msg in notified
-    )
-
+    assert snap["configured"] is True
+    assert "not_configured" not in snap["problems"]
+    assert snap["service"] == {"chatgpt": "not_configured", "codex": "configured"}

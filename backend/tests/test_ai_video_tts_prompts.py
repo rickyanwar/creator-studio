@@ -12,7 +12,7 @@ from app.services import video_templates as templates
 
 TTS_CASES = [(t.key, count) for t in templates.list_templates()
              if max(t.clip_options) >= 2 for count in t.clip_options]
-CONFIG = polish.PolishConfig(base_url="http://unused", token="stub", model="stub")
+CONFIG = polish.PolishConfig()
 
 
 def variables_for(template, count):

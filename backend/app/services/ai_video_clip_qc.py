@@ -296,6 +296,8 @@ def accept_attempt(db, job, row, *, accepted_best: bool):
     for clip in job.clips or []:
         value = dict(clip)
         if value.get("index") == row.clip_index:
+            if value.get("prompt_author") == "chatgpt" and value.get("prompt") != row.prompt:
+                value.setdefault("prompt_original", value["prompt"])
             value["prompt"] = row.prompt
             value["qc"] = {"attempt": row.attempt, "issues": row.issues or [], "accepted_best": accepted_best}
         clips.append(value)

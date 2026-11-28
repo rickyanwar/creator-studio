@@ -10,6 +10,7 @@ from app.services import news_copywriter
 from app.services.ai_video_narration import prompt_engine_for
 from app.services.fanpage_caption import caption_settings
 from app.services.fanpage_language import fanpage_language, language_name
+from app.services.prompt_polish import PolishConfig, _ask, flow_engine_name
 from app.services.video_templates import (
     _TEMPLATE_DIR,
     clip_templates_for,
@@ -114,14 +115,15 @@ def build_fill_prompt(t, idea, fanpage, clips) -> str:
         never_name = "Real makers, models, teams and sponsors ARE allowed in this template: name the motorcycle's maker and model in narration_1 and in the title; describe its real livery with its real team and sponsor lettering. Never name or show official series logos (MotoGP, FIM, Dorna, WSBK)."
     else:
         never_name = NEVER_NAME[kind]
-    prompt = f"""Fill this video template as strict JSON with keys variables, title, caption.
+    prompt = f"""Write production-ready clip prompt inputs for {flow_engine_name(t)}. Return strict JSON with keys variables, title, caption.
+Google Flow generates each {t.clip_seconds}-second vertical clip separately. Use consistent visible subjects, anatomy or mechanics, lighting, voice and ambience where the clips need to match. A text-to-video clip starts a scene. An image-to-video clip continues from the previous clip's actual last frame. Give each shot physically plausible motion and clear staging. The inputs will be rendered into the template's final Google Flow prompts.
 Template rules: {json.dumps(t.raw.get('rules', t.raw.get('description', '')))}
 Format example variables: {json.dumps(example)}
 Required variables: {json.dumps(required_variables(t, clips))}; narration word budgets: {json.dumps(budgets)}{plan_line}
 {look_line}Narration must be in {lang_display}.
 Title and caption must be in {lang}; title <= {title_max} chars, caption <= {desc_max} chars and <= {cs.hashtag_count} hashtags.
 The FIRST sentence is the hook a reader sees before 'See more' on Facebook mobile: at most 125 characters, concrete and specific (who + what), no generic opener.
-{accuracy}{ref_line}Use research_notes as the ONLY source of specific facts and numbers. {NO_NOTES_RULE[kind]}
+{accuracy}{ref_line}Use research_notes as the ONLY source of specific facts and numbers. Preserve source quotations verbatim. {NO_NOTES_RULE[kind]}
 {never_name} Research notes: {idea.research_notes or '(none)'}
     Topic: {idea.topic}; angle: {idea.angle or '(none)'}
     """
@@ -273,7 +275,7 @@ def fill_from_research(db, idea, fanpage, clips):
     return variables, idea.title, idea.caption, rendered, "research_desk"
 
 
-def fill_idea(db, idea, fanpage, clips):
+def fill_idea(db, idea, fanpage, clips, *, polish_config: PolishConfig | None = None):
     template = get_template(idea.template_key)
     engine = prompt_engine_for(fanpage, template, clips)
     prompt = build_fill_prompt(template, idea, fanpage, clips)
@@ -285,22 +287,36 @@ def fill_idea(db, idea, fanpage, clips):
     title_max = getattr(fanpage, "ai_video_title_max_chars", None) or 100
     desc_max = getattr(fanpage, "ai_video_description_max_chars", None) or 600
     cs = caption_settings(fanpage)
+    supplied_vars = dict(idea.variables) if isinstance(idea.variables, dict) else {}
+
     def parse(raw):
         result = _parse(raw, title_max=title_max, desc_max=desc_max, hashtag_max=cs.hashtag_count)
         merged_vars = dict(result["variables"])
-        if isinstance(idea.variables, dict):
-            merged_vars.update(idea.variables)
+        merged_vars.update(supplied_vars)
         variables = apply_look(merged_vars)
-        render_clips(template, variables, clips, lang_code=lang, narration_engine=engine)
+        result["rendered"] = render_clips(template, variables, clips, lang_code=lang, narration_engine=engine)
         result["variables"] = variables
         return result
+
+    if polish_config is not None:
+        parsed = {}
+
+        def validate(raw):
+            try:
+                parsed.update(parse(raw))
+            except ValueError:
+                db.rollback()
+                raise
+
+        db.commit()  # ChatGPT can take minutes. Release the read transaction before the request.
+        response = _ask(polish_config, prompt, validate=validate)
+        return parsed["variables"], parsed["title"], parsed["caption"], parsed["rendered"], response.account
 
     result, provider = news_copywriter._generate_with_fallback(
         prompt, parse, context="ai_video_fill", fanpage_id=fanpage.id
     )
     merged_vars = dict(result["variables"])
-    if isinstance(idea.variables, dict):
-        merged_vars.update(idea.variables)
+    merged_vars.update(supplied_vars)
     result["variables"] = apply_look(merged_vars)
     rendered = render_clips(template, result["variables"], clips, lang_code=lang, narration_engine=engine)
     return result["variables"], result["title"], result["caption"], rendered, provider

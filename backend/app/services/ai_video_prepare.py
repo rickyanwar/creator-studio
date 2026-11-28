@@ -1,4 +1,4 @@
-"""Prepare Mode 8 video ideas early with Argon prompt polish."""
+"""Prepare Mode 8 Google Flow prompts early and retain their authorship."""
 
 from __future__ import annotations
 
@@ -17,12 +17,13 @@ from app.services.ai_video_fill import (
     fill_idea,
     research_ready,
 )
-from app.services.prompt_polish import PolishConfig, PolishInterrupted, polish_clips, polish_config_for_fanpage
+from app.services.prompt_polish import PolishConfig, PolishInterrupted, PolishUnavailable, polish_clips
 from app.services.video_templates import (
     allowed_video_templates,
     fit_clips_to_credits,
     get_template,
     pick_clips,
+    required_variables,
 )
 from app.tasks.publisher import _fanpage_tz
 
@@ -34,6 +35,8 @@ MAX_PREPARE_ROUNDS = 3  # rounds of polish_clips before the idea fails
 MAX_IDEAS_PER_RUN = 3
 PREPARED_AHEAD_MIN = 2
 RETRY_AFTER_FAILED_MIN = 60
+POLISH_FAILURE_PREFIX = "Prompt polish failed"
+POLISH_FAILURE_PREFIXES = (POLISH_FAILURE_PREFIX, "Argon prompt polish failed")
 
 
 def polish_enabled(fanpage) -> bool:
@@ -84,7 +87,7 @@ def valid_prepared(idea, engine=None) -> dict | None:
         return None
     if prep.get("template_key") != getattr(idea, "template_key", None):
         return None
-    if not (prep.get("polished") is True or prep.get("render_fallback") is True):
+    if not (prep.get("polished") is True or prep.get("render_fallback") is True or prep.get("prompt_author") == "chatgpt"):
         return None
     clips = prep.get("clips")
     if not isinstance(clips, list) or len(clips) == 0:
@@ -193,7 +196,6 @@ def candidate_ideas(db, fanpage) -> list[VideoIdea]:
 
 def prepare_idea(db, idea, fanpage, config: PolishConfig) -> str:
     """Fill and polish one idea. Returns 'prepared' | 'failed' | 'skipped'."""
-    config = polish_config_for_fanpage(db, config, getattr(fanpage, "id", None))
     template = get_template(idea.template_key)
     clips = planned_clip_count(idea, fanpage, template)
     if clips is None:
@@ -214,9 +216,13 @@ def prepare_idea(db, idea, fanpage, config: PolishConfig) -> str:
         }
     else:
         resume = None
-        filler = fill_from_research if research_ready(idea, template, clips) else fill_idea
         try:
-            variables, title, caption, rendered, provider = filler(db, idea, fanpage, clips)
+            if research_ready(idea, template, clips):
+                variables, title, caption, rendered, provider = fill_from_research(db, idea, fanpage, clips)
+            else:
+                variables, title, caption, rendered, provider = fill_idea(db, idea, fanpage, clips, polish_config=config)
+        except PolishUnavailable:
+            raise
         except ValueError as exc:
             idea.status = "failed"
             idea.error = str(exc)[:2000]
@@ -226,6 +232,29 @@ def prepare_idea(db, idea, fanpage, config: PolishConfig) -> str:
             logger.warning("Filler failed for idea %s: %s", getattr(idea, "id", None), exc)
             db.rollback()
             return "skipped"
+
+    supplied_slots = set(idea.variables) if isinstance(idea.variables, dict) else set()
+    if resume is None and provider.startswith("chatgpt:") and not supplied_slots.intersection(required_variables(template, clips)):
+        idea.prepared = {
+            "narration_engine": engine,
+            "version": PREPARED_VERSION,
+            "fingerprint": idea_fingerprint(idea),
+            "template_key": idea.template_key,
+            "clips_count": clips,
+            "variables": variables,
+            "title": title,
+            "caption": caption,
+            "provider": provider,
+            "account": provider,
+            "prompt_author": "chatgpt",
+            "polished": False,
+            "clips": [{**clip, "prompt_author": "chatgpt"} for clip in rendered],
+        }
+        idea.prepared_at = datetime.now(timezone.utc).replace(tzinfo=None)
+        idea.polish_error = None
+        db.commit()
+        logger.info("prepare: idea %s -> ready with direct ChatGPT CLI prompts", idea.id)
+        return "prepared"
 
     logger.info("prepare: idea %s fanpage %s %s (resume=%s)", getattr(idea, "id", None), getattr(fanpage, "id", None), idea.template_key, bool(resume))
 
@@ -366,7 +395,7 @@ def prepare_idea(db, idea, fanpage, config: PolishConfig) -> str:
         idea.polish_error = ("; ".join(result.problems))[:2000]
         if idea.polish_attempts >= MAX_PREPARE_ROUNDS:
             idea.status = "failed"
-            idea.error = f"Argon prompt polish failed after {idea.polish_attempts} rounds: {idea.polish_error}"[:2000]
+            idea.error = f"{POLISH_FAILURE_PREFIX} after {idea.polish_attempts} rounds: {idea.polish_error}"[:2000]
             db.commit()
             outcome = "failed"
         else:

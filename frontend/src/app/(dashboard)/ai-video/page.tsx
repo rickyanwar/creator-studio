@@ -787,6 +787,9 @@ export default function AiVideoPage() {
                             {polishEngineName(polishEngines[idea.id]) ? `Polished (${polishEngineName(polishEngines[idea.id])})` : "Polished"}
                           </span>
                         )}
+                        {polishState === "written" && (
+                          <span className="text-[10px] font-semibold text-pri-text">Written by ChatGPT CLI</span>
+                        )}
                         {polishState === "waiting" && (
                           <span className="text-xs px-2.5 py-0.5 rounded-full font-semibold whitespace-nowrap bg-warn-soft text-warn">
                             Waiting for polish
@@ -820,7 +823,7 @@ export default function AiVideoPage() {
 
                     {idea.source === "muse" && <ResearchIdeaDetails idea={idea} />}
 
-                    {(polishState === "polished" || polishState === "failed") && (
+                    {(polishState === "polished" || polishState === "written" || polishState === "failed") && (
                       <IdeaPolishSection ideaId={idea.id} state={polishState} engine={polishEngines[idea.id]} />
                     )}
 

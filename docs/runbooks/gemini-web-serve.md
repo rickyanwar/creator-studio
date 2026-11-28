@@ -11,25 +11,10 @@ through the home STB proxy `socks5h://100.77.191.71:1080` (Tailscale node `stb-p
 Dante SOCKS5, home internet IP; it replaced the phone's hev-socks5 proxy on 2026-11-05) —
 the VPS IP is never used.
 
-The app side has two scheduled tasks that depend on this service:
-
-- Beat task `prepare_ai_video_ideas` (every 5 min, queue `gallery`): prepares Mode 8 ideas by
-  calling the service to rewrite clip prompts with Argon. Routed to `gallery` queue because
-  one prepare call can take several minutes (the phone proxy can make one Argon call take
-  several minutes, e.g. 400+ s vs 41–105 s direct) and `video` is single-slot.
-- Watchdog task `check_prompt_polish` (every 10 min): monitors health and escalates.
+Mode 8 prompt preparation now uses ChatGPT CLI and 9Router Codex. See the [Mode 8 codemap](../codemap/mode8-ai-video.md#35-prompt-writing-and-polish). This runbook covers the legacy Gemini service and its own health check.
 
 The service uses a default request timeout of **600 s** (`GWS_REQUEST_TIMEOUT_S = 600`)
 and stream watchdog timeout of **45 s** (`GWS_WATCHDOG_TIMEOUT_S = 45`) to recover stalled streams.
-
-Polish is **fail-closed**: every brand with the "Polish prompts with Gemini Argon" switch
-on will produce no AI video at all while this service is down or unhealthy.
-
-### ChatGPT Fallback
-When Argon is unavailable (`no_account_ready`, 502, proxy down), prompt polish automatically falls back to ChatGPT (`POST /v1/text` on `gpt serve` at `http://172.17.0.1:8099`, account label `chatgpt:<profile>`).
-Kill switch on the VPS: set `GPT_SERVE_TEXT_DAILY_CAP=0` in `/etc/gpt-serve.env` and restart `gpt-serve`.
-
----
 
 ## 2. Health check
 
@@ -110,7 +95,7 @@ Run every 15 min via cron (see §6 for the cron command). Keep incident state in
    tail -n 5 /var/log/phone-proxy-watchdog.log
    ```
    - STB is offline or not in Tailscale → message the owner: *"STB proxy offline
-     (`stb-proxy`, `100.77.191.71`). Argon prompt polish is down. Check the STB power and
+     (`stb-proxy`, `100.77.191.71`). The Gemini web service is down. Check the STB power and
      home internet, then `systemctl status danted tailscaled` on the STB."* Stop.
    - STB appears online but proxy still fails → restart the service once (step 3 path)
      and re-check.
@@ -126,17 +111,8 @@ Run every 15 min via cron (see §6 for the cron command). Keep incident state in
      curl -s -X POST -H "Authorization: Bearer <token>" http://172.17.0.1:8098/v1/reload
      ```
 
-6. **`account_needs_login:<name>` / `account_needs_tos:<name>` / `account_abuse_flag:<name>`
-   / `polish_failed:<idea_id>` / `not_configured`** → owner-only problems. The app watchdog
-   (`check_prompt_polish`) already sends the owner a Telegram message for each. Hermes
-   **records the problem in the notepad** but does **not** send a duplicate message.
-
-7. **`brand_starving:<fanpage_id>`** with a healthy service →
-   ```bash
-   journalctl -u gemini-web-serve -n 100 --no-pager
-   ```
-   Also look for the app log line `"waits for Argon prompt polish"`. If starvation persists
-   for ≥ 2 h continuously, report to the owner with the last health JSON summary (no secrets).
+6. **`account_needs_login:<name>` / `account_needs_tos:<name>` / `account_abuse_flag:<name>`**
+   → Follow the existing Gemini account recovery instructions below.
 
 ### Restart cap and escalation
 

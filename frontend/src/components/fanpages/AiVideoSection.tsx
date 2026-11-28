@@ -4,7 +4,7 @@ import { useEffect, useRef, useState } from "react";
 import { Icon } from "@iconify/react";
 import useSWR from "swr";
 import useSWRImmutable from "swr/immutable";
-import type { FanpageDetail, AiVideoTemplate, TtsVoice, AiVideoEngines } from "@/lib/types";
+import type { FanpageDetail, AiVideoTemplate, TtsVoice, AiVideoEngines, AiVideoCheckEngine } from "@/lib/types";
 import { listTtsVoices, previewAiVideoOverlay, getAiVideoEngines, putAiVideoEngines } from "@/lib/api";
 import { LockedField, isLocked } from "@/components/brand/group-share/laneLock";
 
@@ -57,7 +57,6 @@ export function AiVideoSection({ form, set, templates = [], onNavigateTab, locke
 
   const [previewUrl, setPreviewUrl] = useState<string | null>(null);
   const [previewing, setPreviewing] = useState(false);
-  const [savingField, setSavingField] = useState<"check_engine" | "prompt_engine" | null>(null);
   const [engineSaveStatus, setEngineSaveStatus] = useState<"idle" | "saving" | "saved" | "error">("idle");
   const engineSaveTimerRef = useRef<NodeJS.Timeout | null>(null);
   const voiceAudio = useRef<HTMLAudioElement | null>(null);
@@ -75,15 +74,13 @@ export function AiVideoSection({ form, set, templates = [], onNavigateTab, locke
     if (engineSaveTimerRef.current) clearTimeout(engineSaveTimerRef.current);
   }, []);
 
-  const handleEngineChange = async (field: "check_engine" | "prompt_engine", value: string) => {
+  const handleEngineChange = async (checkEngine: AiVideoCheckEngine) => {
     if (!form.id) return;
-    setSavingField(field);
     setEngineSaveStatus("saving");
     const next: AiVideoEngines = {
-      check_engine: engineValues?.check_engine ?? "antigravity",
-      prompt_engine: engineValues?.prompt_engine ?? "chatgpt_codex",
-      [field]: value,
-    } as AiVideoEngines;
+      check_engine: checkEngine,
+      prompt_engine: "chatgpt_codex",
+    };
     setEngineValues(next);
     try {
       await putAiVideoEngines(form.id, next);
@@ -92,7 +89,6 @@ export function AiVideoSection({ form, set, templates = [], onNavigateTab, locke
       if (engineSaveTimerRef.current) clearTimeout(engineSaveTimerRef.current);
       engineSaveTimerRef.current = setTimeout(() => {
         setEngineSaveStatus("idle");
-        setSavingField(null);
       }, 2500);
     } catch {
       setEngineValues(engines ?? null);
@@ -100,8 +96,7 @@ export function AiVideoSection({ form, set, templates = [], onNavigateTab, locke
     }
   };
 
-  const renderEngineStatus = (field: "check_engine" | "prompt_engine") => {
-    if (savingField !== field) return null;
+  const renderEngineStatus = () => {
     if (engineSaveStatus === "saving") {
       return <span className="text-[11px] text-text-secondary">Saving…</span>;
     }
@@ -235,8 +230,7 @@ export function AiVideoSection({ form, set, templates = [], onNavigateTab, locke
                   Prompt polish
                 </label>
                 <p className="text-[11px] text-text-secondary mt-0.5">
-                  Rewrites every clip prompt before the video is made (logic, continuity, same voice and sound). ChatGPT first, then Codex, then Gemini Argon when both are resting.
-                  {" "}On: videos wait until the prompts are polished. Off: the template prompts are used as they are.
+                  Prepares Google Flow prompts before generation. Prompts written directly by ChatGPT CLI go straight to Flow. A failed clip check can trigger a rewrite.
                 </p>
               </div>
               <input
@@ -295,34 +289,22 @@ export function AiVideoSection({ form, set, templates = [], onNavigateTab, locke
                         id="clip-check-engine-ai-video"
                         className="input w-full sm:w-64"
                         value={engineValues?.check_engine ?? "antigravity"}
-                        onChange={(e) => handleEngineChange("check_engine", e.target.value)}
+                        onChange={(e) => handleEngineChange(e.target.value as AiVideoCheckEngine)}
                       >
                         <option value="antigravity">Antigravity (Gemini Flash)</option>
                         <option value="codex">Codex (GPT)</option>
                       </select>
-                      {renderEngineStatus("check_engine")}
+                      {renderEngineStatus()}
                     </div>
                     <p className="text-[11px] text-text-secondary mt-1">
                       Looks at the frames of every clip. If this engine is blocked or out of quota, the other one checks the clip.
                     </p>
                   </div>
                   <div>
-                    <label htmlFor="prompt-engine-ai-video" className="label">Prompt engine</label>
-                    <div className="flex items-center gap-2 flex-wrap">
-                      <select
-                        id="prompt-engine-ai-video"
-                        className="input w-full sm:w-64"
-                        value={engineValues?.prompt_engine ?? "chatgpt_codex"}
-                        onChange={(e) => handleEngineChange("prompt_engine", e.target.value)}
-                      >
-                        <option value="antigravity">Antigravity (Gemini Flash)</option>
-                        <option value="chatgpt_codex">ChatGPT CLI, then Codex</option>
-                        <option value="codex_chatgpt">Codex, then ChatGPT CLI</option>
-                      </select>
-                      {renderEngineStatus("prompt_engine")}
-                    </div>
+                    <div className="label">Prompt engine</div>
+                    <p className="text-xs text-text-primary">ChatGPT CLI (high reasoning), then Codex</p>
                     <p className="text-[11px] text-text-secondary mt-1">
-                      Writes the clip prompts and rewrites a prompt after a failed check. Argon is always the last fallback.
+                      Prepares prompts for Google Flow and rewrites them after a failed clip check.
                     </p>
                   </div>
                 </div>

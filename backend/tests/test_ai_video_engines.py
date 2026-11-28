@@ -82,24 +82,24 @@ def test_set_and_get_engines(db_session):
     updated = set_engines(db_session, 1, "codex", "codex_chatgpt")
     assert updated == {
         "check_engine": "codex",
-        "prompt_engine": "codex_chatgpt",
+        "prompt_engine": DEFAULT_PROMPT_ENGINE,
     }
 
     stored = get_engines(db_session, 1)
     assert stored == {
         "check_engine": "codex",
-        "prompt_engine": "codex_chatgpt",
+        "prompt_engine": DEFAULT_PROMPT_ENGINE,
     }
 
     # Updating existing row
     updated_again = set_engines(db_session, 1, "antigravity", "antigravity")
     assert updated_again == {
         "check_engine": "antigravity",
-        "prompt_engine": "antigravity",
+        "prompt_engine": DEFAULT_PROMPT_ENGINE,
     }
     assert get_engines(db_session, 1) == {
         "check_engine": "antigravity",
-        "prompt_engine": "antigravity",
+        "prompt_engine": DEFAULT_PROMPT_ENGINE,
     }
 
 

@@ -124,7 +124,60 @@ def _idea(session, fanpage, topic="explainer", **kwargs):
     return idea
 
 
-CFG = PolishConfig(base_url="http://localhost:8098", token="tok", model="gemini-argon")
+CFG = PolishConfig()
+
+
+def test_prepare_accepts_direct_chatgpt_prompts_without_polishing(db):
+    session, fanpage_ids = db
+    fanpage = _fanpage(session, fanpage_ids, ai_video_prompt_polish_enabled=True)
+    idea = _idea(session, fanpage)
+    clips = [
+        {"index": 1, "mode": "t2v", "prompt": "ChatGPT wrote the first clip."},
+        {"index": 2, "mode": "i2v", "prompt": "ChatGPT wrote the second clip."},
+    ]
+    with patch("app.services.ai_video_prepare.fill_idea", return_value=({}, "Title", "Caption", clips, "chatgpt:main")), \
+         patch("app.services.ai_video_prepare.polish_clips") as polish:
+        assert prepare_idea(session, idea, fanpage, CFG) == "prepared"
+
+    polish.assert_not_called()
+    assert not idea.polish_attempts
+    assert valid_prepared(idea)["clips"][0]["prompt_author"] == "chatgpt"
+    assert "prompt_original" not in valid_prepared(idea)["clips"][0]
+
+
+@pytest.mark.parametrize("chatgpt_available", [True, False])
+def test_prepare_uses_flow_model_and_high_reasoning_for_clip_authoring(db, monkeypatch, chatgpt_available):
+    session, fanpage_ids = db
+    fanpage = _fanpage(session, fanpage_ids, ai_video_prompt_polish_enabled=True)
+    idea = _idea(session, fanpage, template_key="health_3d_explainer", clips=2)
+    template = get_template(idea.template_key)
+    config = PolishConfig(chatgpt=SimpleNamespace(base_url="http://cli:8099", token="test"))
+    answer = json.dumps({"variables": template.raw["example"]["variables"], "title": "Title", "caption": "Caption"})
+    requests = []
+
+    def post(url, *, json, headers, timeout):
+        requests.append((url, json))
+        if url.endswith("/v1/text"):
+            text = answer if chatgpt_available else "invalid JSON"
+            return SimpleNamespace(status_code=200, json=lambda: {"text": text, "gptcli": {"profile": "main"}})
+        return SimpleNamespace(status_code=200, json=lambda: {"choices": [{"message": {"content": answer}}]})
+
+    monkeypatch.setattr("app.services.prompt_polish.gptcli_text_unavailable_until", lambda: None)
+    monkeypatch.setattr("app.services.prompt_polish.get_nine_router_config", lambda: SimpleNamespace(base_url="http://router/v1", api_key="test"))
+    monkeypatch.setattr("app.services.codex_budget.codex_resting", lambda *_: False)
+    monkeypatch.setattr("app.services.prompt_polish.httpx.post", post)
+    monkeypatch.setattr("app.database.SessionLocal", TestSessionLocal)
+    with patch("app.services.ai_video_prepare.polish_clips", side_effect=lambda clips, **_: PolishResult(ok=True, clips=clips)) as polish:
+        assert prepare_idea(session, idea, fanpage, config) == "prepared"
+
+    assert requests[0][1]["thinking"] == "high"
+    assert f"Google Flow using model {template.model}" in requests[0][1]["prompt"]
+    assert len(requests) == (1 if chatgpt_available else 2)
+    assert polish.call_count == (0 if chatgpt_available else 1)
+    if chatgpt_available:
+        assert valid_prepared(idea)["account"] == "chatgpt:main"
+    else:
+        assert requests[1][1]["model"].startswith("cx/")
 
 
 # ── Tests ──────────────────────────────────────────────────────────────────────
@@ -219,7 +272,7 @@ def test_2_polish_not_ok_retries_and_fails(db):
         assert idea.polish_attempts == 3
         assert idea.prepared_at is not None
         assert idea.status == "failed"
-        assert idea.error.startswith("Argon prompt polish failed after 3 rounds:")
+        assert idea.error.startswith("Prompt polish failed after 3 rounds:")
         assert "bad logic; extra quote" in idea.error
 
 
@@ -1146,7 +1199,7 @@ def test_prepare_idea_ends_the_read_transaction_before_the_polish_call(db):
 
     rendered = [{"index": 1, "mode": "t2v", "prompt": "Prompt 1"}]
 
-    def filler(db_, *_args):
+    def filler(db_, *_args, **_kwargs):
         db_.query(VideoIdea).count()  # the filler reads, which opens a transaction
         return {"part": "brakes"}, "Title", "Caption", rendered, "gemini"
 

@@ -11,7 +11,7 @@ from sqlalchemy import desc
 from app.api.deps import CurrentUser, DB
 from app.models.ai_video import VideoIdea, VideoJob
 from app.models.target_fanpages import TargetFanpage
-from app.services.ai_video_prepare import valid_prepared
+from app.services.ai_video_prepare import POLISH_FAILURE_PREFIXES, valid_prepared
 from app.services.prompt_polish_health import snapshot
 
 router = APIRouter(prefix="/prompt-polish", tags=["prompt-polish"])
@@ -59,6 +59,14 @@ def _job_is_polished(job: VideoJob) -> bool:
     )
 
 
+def _job_has_chatgpt_prompts(job: VideoJob) -> bool:
+    return any(
+        c.get("prompt_author") == "chatgpt"
+        for c in _job_clips_list(job)
+        if isinstance(c, dict)
+    )
+
+
 def _idea_state(idea, fanpage, newest_job: VideoJob | None) -> str:
     """
     Compute the polish state for an idea given its fanpage and its newest VideoJob.
@@ -70,10 +78,13 @@ def _idea_state(idea, fanpage, newest_job: VideoJob | None) -> str:
     # Job-based check: a VideoJob with polished clips overrides fingerprint validation.
     if newest_job is not None and _job_is_polished(newest_job):
         return "polished"
+    if newest_job is not None and _job_has_chatgpt_prompts(newest_job):
+        return "written"
     # Fingerprint-valid prepared payload (ideas not yet turned into a job).
-    if valid_prepared(idea) is not None:
-        return "polished"
-    if getattr(idea, "status", None) == "failed" and (getattr(idea, "error", "") or "").startswith("Argon prompt polish failed"):
+    prepared = valid_prepared(idea)
+    if prepared is not None:
+        return "written" if prepared.get("prompt_author") == "chatgpt" else "polished"
+    if getattr(idea, "status", None) == "failed" and (getattr(idea, "error", "") or "").startswith(POLISH_FAILURE_PREFIXES):
         return "failed"
     return "waiting"
 
@@ -94,7 +105,7 @@ def get_prompt_polish_idea(idea_id: int, db: DB, _: CurrentUser):
     state = _idea_state(idea, fanpage, newest_job)
 
     # Clips: prefer job clips when the job is the reason we're polished.
-    if newest_job is not None and _job_is_polished(newest_job):
+    if newest_job is not None and (_job_is_polished(newest_job) or _job_has_chatgpt_prompts(newest_job)):
         raw_clips = _job_clips_list(newest_job)
     else:
         prep = valid_prepared(idea) or {}

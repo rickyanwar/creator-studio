@@ -861,7 +861,7 @@ export interface PromptPolishClip {
 export interface PromptPolishIdea {
   engine?: "chatgpt" | "codex" | "argon" | "antigravity" | null;
   idea_id: number;
-  state: "off" | "polished" | "waiting" | "failed" | string;
+  state: "off" | "written" | "polished" | "waiting" | "failed";
   prepared_at: string | null;
   polish_attempts: number;
   polish_error: string | null;
@@ -879,26 +879,9 @@ export interface PromptPolishJob {
   changes: string[];
 }
 
-export interface PromptPolishAccount {
-  name: string;
-  status: string;
-  available: boolean;
-  reason?: string | null;
-  used_today?: number;
-  cap_today?: number;
-  next_ok_at?: number | null;
-  cooldown_until?: number | null;
-  sleep_start?: number | string | null;
-  sleep_end?: number | string | null;
-  last_error_type?: string | null;
-  last_used_at?: number | null;
-}
-
 export interface PromptPolishServiceHealth {
-  ok?: boolean;
-  proxy_ok?: boolean;
-  ready_now?: number;
-  accounts?: PromptPolishAccount[];
+  chatgpt?: string;
+  codex?: string;
   error?: string;
 }
 

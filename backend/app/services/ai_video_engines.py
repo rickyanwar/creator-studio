@@ -26,8 +26,7 @@ def get_engines(db: Session, fanpage_id: int | None) -> dict:
         return {"check_engine": DEFAULT_CHECK_ENGINE, "prompt_engine": DEFAULT_PROMPT_ENGINE}
 
     check = row.check_engine if row.check_engine in CHECK_ENGINES else DEFAULT_CHECK_ENGINE
-    prompt = row.prompt_engine if row.prompt_engine in PROMPT_ENGINES else DEFAULT_PROMPT_ENGINE
-    return {"check_engine": check, "prompt_engine": prompt}
+    return {"check_engine": check, "prompt_engine": DEFAULT_PROMPT_ENGINE}
 
 
 def set_engines(db: Session, fanpage_id: int, check_engine: str, prompt_engine: str) -> dict:
@@ -41,12 +40,12 @@ def set_engines(db: Session, fanpage_id: int, check_engine: str, prompt_engine: 
         row = AiVideoEngineSettings(
             fanpage_id=fanpage_id,
             check_engine=check_engine,
-            prompt_engine=prompt_engine,
+            prompt_engine=DEFAULT_PROMPT_ENGINE,
         )
         db.add(row)
     else:
         row.check_engine = check_engine
-        row.prompt_engine = prompt_engine
+        row.prompt_engine = DEFAULT_PROMPT_ENGINE
     db.flush()
     return get_engines(db, fanpage_id)
 
