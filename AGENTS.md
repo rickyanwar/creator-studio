@@ -117,7 +117,7 @@ Breaking these has caused real incidents.
   - All AI goes through 9Router.
   - Only use model ids listed on the live `/v1/models`. Never guess ids.
   - Use long fallback chains.
-  - `cx/*` (Codex) models are for image generation only.
+  - Use Codex for image generation, approved Mode 8 routes, and `cx/gpt-6-luna` as a 9Router text and vision fallback after Gemini.
 - **Renderer:** keep the Chrome renderer (not Pillow) for cards.
 - **Publishing pacing:**
   - Per-destination timezone + sleep window.

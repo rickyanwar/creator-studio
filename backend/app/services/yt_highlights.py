@@ -27,6 +27,7 @@ import logging
 import time
 from dataclasses import dataclass
 
+from app.services.nine_router import CODEX_FALLBACK_MODEL
 from app.services.yt_transcript import Word, nearest_pause, parse_timestamp, pause_points, text_between, _ts
 
 logger = logging.getLogger(__name__)
@@ -35,7 +36,6 @@ logger = logging.getLogger(__name__)
 # opus-4-6-thinking 24s; the configured default (My-Combo) and
 # gpt-oss-120b both timed out at 240s — so this chain never starts at the
 # default model, and skips the one that can't handle long prompts.
-# 2026-10-17 (owner, FINAL): only the FlashFast combo (gemini-3.8-flash) for text.
 _PREFERRED_MODELS = ("FlashFast",)
 _SKIPPED_MODELS = {"ag/gpt-oss-120b-medium"}
 _MODEL_TIMEOUT_S = 180.0
@@ -343,13 +343,19 @@ def find_highlights(prompt: str, words: list[Word], video_s: float, rules: ClipR
     started = time.monotonic()
     tried: list[str] = []
     last_error = "no model tried"
-    for model in _model_chain():
-        if time.monotonic() - started > _TOTAL_BUDGET_S:
+    models = _model_chain()
+    for model in models:
+        remaining = _TOTAL_BUDGET_S - (time.monotonic() - started)
+        if remaining <= 0:
             last_error = f"time budget ({_TOTAL_BUDGET_S:.0f}s) exhausted; last error: {last_error}"
             break
+        if model != CODEX_FALLBACK_MODEL and CODEX_FALLBACK_MODEL in models:
+            remaining -= _MODEL_TIMEOUT_S  # Leave enough time for Luna during a Gemini outage.
+            if remaining <= 0:
+                continue
         tried.append(model)
         try:
-            raw = call_router_model(prompt, model, timeout=_MODEL_TIMEOUT_S, temperature=_TEMPERATURE)
+            raw = call_router_model(prompt, model, timeout=min(remaining, _MODEL_TIMEOUT_S), temperature=_TEMPERATURE)
             highlights = validate(parse_highlights_json(raw), words, video_s, rules)
         except Exception as exc:
             last_error = f"{model}: {exc}"

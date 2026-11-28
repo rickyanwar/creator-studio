@@ -17,6 +17,8 @@ from app.config import get_settings as _env_settings
 
 logger = logging.getLogger(__name__)
 
+CODEX_FALLBACK_MODEL = "cx/gpt-6-luna"
+
 _TTL = 30.0
 _cache: dict = {"cfg": None, "at": 0.0}
 
@@ -25,7 +27,7 @@ _cache: dict = {"cfg": None, "at": 0.0}
 # copy (2026-08-20, user request), kept separate from the general `model` (used
 # by news copy and everything else) so it can be dialed back from the Settings
 # UI without touching the rest of the pipeline if it misbehaves.
-_DEFAULT_DISCUSSION_MODEL = "FlashFast"  # owner rule 2026-10-17: FlashFast combo only
+_DEFAULT_DISCUSSION_MODEL = "FlashFast"
 
 
 @dataclass

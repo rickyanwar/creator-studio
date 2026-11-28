@@ -120,9 +120,9 @@ Big modules: `services/design_images.py` (3,914 lines), `tasks/design_renderer.p
 ## 4. AI routing
 
 - Config: `services/nine_router.py` (Settings row id=1 first, then `NINE_ROUTER_*` env, 30 s cache).
-- Text (owner rule 2026-10-17): configured default `FlashFast` (9Router combo = gemini-3.8-flash high/low/medium/plain), then `ai_caption.ROUTER_MODEL_FALLBACKS` = FlashFast, `ag/gemini-3.8-flash-medium`, `-low`, `-high` (deduplicated, dead models skipped). No Claude / GPT-OSS / other Gemini.
-- Vision: `design_images._vision_chat`: `NINE_ROUTER_VISION_MODEL=FlashFast`, then `_VISION_MODEL_FALLBACKS` = FlashFast + the same three gemini-3.8-flash ids. Never My-Combo (it contains Claude, which drops images).
-- Images: `services/visual_engine.py` → 9Router `/images/generations` with `cx/*` (the only allowed use of Codex).
+- Text uses the configured default (normally `FlashFast`), then `ai_caption.ROUTER_MODEL_FALLBACKS` in order. The list contains `FlashFast`, `ag/gemini-3.8-flash-medium`, `-low`, `-high`, and `cx/gpt-6-luna`. The shared text path deduplicates models and skips known-dead models.
+- Vision uses `NINE_ROUTER_VISION_MODEL` (default `FlashFast`), then Gemini Flash low, medium, high, `FlashFast`, and `cx/gpt-6-luna` through `design_images._vision_chat`. A Gemini account error skips the remaining Gemini attempts and goes directly to Luna. The scheduled model health sweep excludes Codex.
+- Image generation uses `services/visual_engine.py` and the 9Router `/images/generations` endpoint with `cx/*`.
   - 2026-10: optional gpt-cli engine (`gptcli_enabled`). ChatGPT web via gpt serve goes first and Codex shares/falls back (`engine_router`, `gptcli_client`, `codex_budget`); ChatGPT images get the double face check `identity_check`. Switch off = the old path, untouched. See `docs/runbooks/gptcli-engine.md`.
 
 ## 5. API surface

@@ -462,6 +462,9 @@ class TestHermesModelHealthEndpoint:
         assert "dead" in data
         assert "live_router_models" in data
         assert "unused_live_models" in data
+        for chain in ("text", "vision"):
+            assert data["chains"][chain][-1]["model"] == "cx/gpt-6-luna"
+            assert data["chains"][chain][-1]["status"] == "unknown"
         # cx/* must not appear in live_router_models
         for m in data["live_router_models"]:
             assert not m.startswith("cx/")

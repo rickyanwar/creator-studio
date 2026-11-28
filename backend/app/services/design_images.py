@@ -13,6 +13,8 @@ import os
 import re
 import threading
 
+from app.services.nine_router import CODEX_FALLBACK_MODEL
+
 logger = logging.getLogger(__name__)
 
 # The renderer outputs at DESIGN_SCALE× the design size (crisper, ~2K). Composited
@@ -60,41 +62,25 @@ def _vision_datauri(image_bytes: bytes, max_dim: int = 768, quality: int = 78) -
         return "data:image/jpeg;base64," + base64.b64encode(image_bytes).decode()
 
 
-# Vision-capable 9Router models, in fallback order. The configured
-# nine_router_vision_model is tried first; these are the backups if it errors
-# or comes back empty. Deliberately long (user preference, 2026-08-16: use as
-# many 9Router fallbacks as possible — these are background Celery tasks, so
-# trading worst-case latency for reliability is the right call) — but NOT a
-# free-for-all: see config.py's nine_router_vision_model comment for models
-# confirmed broken for vision on this router and deliberately excluded here —
-# "ag/claude-*" silently ignores the image ("no photo attached"), plain
-# "ag/gemini-3-flash" (not the "-agent" variant) replies empty,
-# "ag/gemini-3.1-flash-image" hallucinates a description instead of reading
-# the photo. Everything below is either verified (the first four) or the same
-# Gemini-flash family/architecture as the verified ones.
-#
-# 2026-10-11: removed retired ag/gemini-3.6/3.7-flash-* and 3.5-flash-high IDs.
-# Owner rule 2026-10-20: vision tries gemini-3.8-flash low first (fastest), then medium, then high,
-# then the FlashFast combo. Never My-Combo (it can route to Claude, which ignores images).
+# Verified image-capable fallbacks after the configured vision model. Keep
+# Gemini ahead of Luna. My-Combo may route to models that ignore image inputs.
 _VISION_MODEL_FALLBACKS = [
     "ag/gemini-3.8-flash-low",
     "ag/gemini-3.8-flash-medium",
     "ag/gemini-3.8-flash-high",
     "FlashFast",
+    CODEX_FALLBACK_MODEL,
 ]
 
 
-def _vision_models() -> list[str]:
+def _vision_models(*, allow_codex_fallback: bool = True) -> list[str]:
     from app.config import get_settings
     from app.services.model_health import is_dead as _is_dead
 
     primary = get_settings().nine_router_vision_model
-    ordered = [primary] + [m for m in _VISION_MODEL_FALLBACKS if m != primary]
-    seen = set()
-    full_list = [
-        m for m in ordered
-        if m and not m.startswith("cx/") and not (m in seen or seen.add(m))
-    ]
+    full_list = [m for m in _VISION_MODEL_FALLBACKS if allow_codex_fallback or m != CODEX_FALLBACK_MODEL]
+    if primary and not primary.startswith("cx/"):
+        full_list = list(dict.fromkeys([primary, *full_list]))
 
     # Skip known-dead models; if all would be dead, keep the full original list.
     live = [m for m in full_list if not _is_dead(m)]
@@ -108,7 +94,10 @@ def _is_location_error(exc: Exception | None) -> bool:
     return exc is not None and "location is not supported" in str(exc).lower()
 
 
-def _vision_chat(content: list, max_tokens: int = 1500, temperature: float = 0, context: str = "vision") -> str:
+def _vision_chat(
+    content: list, max_tokens: int = 1500, temperature: float = 0, context: str = "vision",
+    *, allow_codex_fallback: bool = True,
+) -> str:
     """Chat-completion call against 9Router, trying each vision model in
     `_vision_models()` in turn until one returns a non-empty response — a
     single flaky/overloaded/image-blind model shouldn't take down image
@@ -150,7 +139,7 @@ def _vision_chat(content: list, max_tokens: int = 1500, temperature: float = 0, 
     t0 = time.monotonic()
     models_tried: list[str] = []
     last_exc: Exception | None = None
-    account_error: bool = False
+    account_error: Exception | None = None
     # The 9Router relay sometimes answers "User location is not supported" for a moment and then works
     # again (owner 2026-10-24). Those 400s come back at once, so a short wait and another pass is cheap;
     # no other error is retried, so a slow or dead model never makes a card slower.
@@ -160,7 +149,9 @@ def _vision_chat(content: list, max_tokens: int = 1500, temperature: float = 0, 
                 break
             logger.info("vision: relay location error, retry %d in %.0f s", attempt, wait_s)
             time.sleep(wait_s)
-        for model in _vision_models():
+        for model in _vision_models(allow_codex_fallback=allow_codex_fallback):
+            if account_error is not None and model != CODEX_FALLBACK_MODEL:
+                continue  # An account failure skips the rest of the Gemini models.
             models_tried.append(model)
             try:
                 c = client.chat.completions.create(
@@ -186,9 +177,8 @@ def _vision_chat(content: list, max_tokens: int = 1500, temperature: float = 0, 
                 last_exc = exc
                 logger.debug("vision model %s failed: %s", model, exc)
                 if is_account_error(exc):
-                    account_error = True
-                    break
-        if account_error:
+                    account_error = account_error or exc
+        if account_error is not None:
             break
 
     log_ai_copy_event(
@@ -198,8 +188,8 @@ def _vision_chat(content: list, max_tokens: int = 1500, temperature: float = 0, 
         latency_ms=int((time.monotonic() - t0) * 1000),
     )
     vision_breaker.record_failure()
-    if account_error:
-        raise VisionAccountError(str(last_exc)) from last_exc
+    if account_error is not None:
+        raise VisionAccountError(str(account_error)) from account_error
     raise last_exc or RuntimeError("no vision models configured")
 
 

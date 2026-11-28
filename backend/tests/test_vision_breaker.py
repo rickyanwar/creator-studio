@@ -66,7 +66,7 @@ def transport(monkeypatch):
     client = MagicMock()
     monkeypatch.setattr("openai.OpenAI", client)
     monkeypatch.setattr("app.services.nine_router.get_nine_router_config", lambda: SimpleNamespace(base_url="http://unused", api_key="test"))
-    monkeypatch.setattr(design_images, "_vision_models", lambda: ["first", "second"])
+    monkeypatch.setattr(design_images, "_vision_models", lambda **kwargs: ["first", "second"])
     event = MagicMock()
     monkeypatch.setattr("app.services.ai_caption.log_ai_copy_event", event)
     return client, success, failure, event

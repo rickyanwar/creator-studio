@@ -14,6 +14,7 @@ from sqlalchemy.orm.attributes import flag_modified
 
 from app.config import get_settings
 from app.services.ai_video_qc import _duration, contact_sheet, contact_sheet_times
+from app.services.nine_router import CODEX_FALLBACK_MODEL
 from app.services.vision_retry import run_vision_check
 
 logger = logging.getLogger(__name__)
@@ -145,7 +146,9 @@ def _logic_content(clip_path: str, clip_prompt: str, previous_clip_path: str | N
     return content
 
 
-def _codex_vision_chat(content: list, max_tokens: int = 1500, http_post=None) -> str:
+def _codex_vision_chat(
+    content: list, max_tokens: int = 1500, http_post=None, *, models: tuple[str, ...] = CODEX_CHECK_MODELS,
+) -> str:
     import time
     from datetime import datetime, timezone
     import httpx
@@ -183,7 +186,7 @@ def _codex_vision_chat(content: list, max_tokens: int = 1500, http_post=None) ->
     account_error: VisionAccountError | None = None
     t0 = time.monotonic()
 
-    for model in CODEX_CHECK_MODELS:
+    for model in models:
         models_tried.append(model)
         try:
             resp = post_fn(
@@ -257,17 +260,20 @@ def logic_check_with_engine(
     content = _logic_content(clip_path, clip_prompt, previous_clip_path)
     primary = engine if engine in CHECK_ENGINES else "antigravity"
     order = [primary, "codex" if primary == "antigravity" else "antigravity"]
+    codex_models = (CODEX_FALLBACK_MODEL, *CODEX_CHECK_MODELS) if primary == "antigravity" else CODEX_CHECK_MODELS
     last_exc: Exception | None = None
     for eng in order:
         try:
             if eng == "antigravity":
                 issues = run_vision_check(
-                    lambda: parse_logic_answer(_vision_chat(content, max_tokens=1500, context="ai_video_clip_qc")),
+                    lambda: parse_logic_answer(_vision_chat(
+                        content, max_tokens=1500, context="ai_video_clip_qc", allow_codex_fallback=False,
+                    )),
                     label="ai_video_clip_qc",
                 )
                 return issues, eng
             elif eng == "codex":
-                return parse_logic_answer(_codex_vision_chat(content, http_post=http_post)), eng
+                return parse_logic_answer(_codex_vision_chat(content, http_post=http_post, models=codex_models)), eng
         except Exception as exc:
             last_exc = exc
             logger.warning("logic_check_with_engine %s failed: %s", eng, exc)

@@ -22,7 +22,7 @@ def _patch(monkeypatch, script, models=("m1",)):
     client = SimpleNamespace(chat=SimpleNamespace(completions=fake))
     import openai
     monkeypatch.setattr(openai, "OpenAI", lambda **kw: client)
-    monkeypatch.setattr(di, "_vision_models", lambda: list(models))
+    monkeypatch.setattr(di, "_vision_models", lambda **kwargs: list(models))
     monkeypatch.setattr("app.services.nine_router.get_nine_router_config", lambda: SimpleNamespace(base_url="http://x", api_key="k"))
     monkeypatch.setattr("app.services.ai_caption.log_ai_copy_event", lambda **kw: None)
     sleeps = []

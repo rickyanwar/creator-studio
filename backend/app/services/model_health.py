@@ -254,19 +254,17 @@ def get_health_snapshot(
     vision_primary = s.nine_router_vision_model
     if vision_primary and vision_primary.startswith("cx/"):
         vision_primary = None
-    text_fallbacks = [m for m in ROUTER_MODEL_FALLBACKS if not m.startswith("cx/")]
-    vision_fallbacks = [m for m in _VISION_MODEL_FALLBACKS if not m.startswith("cx/")]
 
     text_chain_models: list[str] = []
     seen: set[str] = set()
-    for m in text_primaries + text_fallbacks:
+    for m in text_primaries + ROUTER_MODEL_FALLBACKS:
         if m and m not in seen:
             seen.add(m)
             text_chain_models.append(m)
 
     vision_chain_models: list[str] = []
     seen2: set[str] = set()
-    for m in [vision_primary] + vision_fallbacks:
+    for m in [vision_primary, *_VISION_MODEL_FALLBACKS]:
         if m and m not in seen2:
             seen2.add(m)
             vision_chain_models.append(m)

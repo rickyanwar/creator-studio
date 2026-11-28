@@ -14,8 +14,8 @@ Map of image sourcing, gallery labeling, crop geometry, vision gating, split/ins
 - **Vision Transport & Payloads** (`design_images.py:40`): `_vision_datauri(image_bytes, max_dim=768, quality=78)` rescales images to <=768px JPEG quality 78 before sending to 9Router. Prevents HTTP 413 Payload Too Large when bundling up to 8 candidate data-URIs. Callers keep original uncompressed bytes for final rendering.
 - **Model Fallback Chain & Circuit Breaking** (`design_images.py:77-105`):
   - Primary: `settings.nine_router_vision_model`.
-  - Ordered fallbacks (`_VISION_MODEL_FALLBACKS`): `ag/gemini-3.8-flash-low`, `ag/gemini-3.8-flash-medium`, `ag/gemini-3.8-flash-high`, `FlashFast` (combo), after the configured primary, with duplicates removed.
-  - `_vision_models` excludes `cx/*`; it does not otherwise validate the configured primary against this fallback list.
+  - After the configured primary, `_VISION_MODEL_FALLBACKS` tries `ag/gemini-3.8-flash-low`, `ag/gemini-3.8-flash-medium`, `ag/gemini-3.8-flash-high`, `FlashFast`, and `cx/gpt-6-luna`. The chain deduplicates the configured primary and excludes manually configured `cx/*` vision primaries.
+  - An account error such as Gemini quota exhaustion skips the rest of the Gemini pass and tries Luna immediately. Callers with their own Codex engine routing can pass `allow_codex_fallback=False`.
   - Active dead-model filtering: `model_health.is_dead(model)` prunes known broken endpoints; retains full list if all are flagged dead.
 - **Low-Level Vision Execution** (`design_images.py:108-174`): `_vision_chat` sets `OpenAI(timeout=30.0, max_retries=0)` to prevent SDK exponential backoff from compounding across model fallback attempts. Emits telemetry via `ai_caption.log_ai_copy_event` (tracks `latency_ms`, `models_tried`, `outcome="success"|"recovered"|"failed"`).
 - **Vision traffic guards**:

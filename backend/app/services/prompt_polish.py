@@ -23,11 +23,11 @@ from app.services.gptcli_client import (
     get_gptcli_config,
     gptcli_text_unavailable_until,
 )
+from app.services.nine_router import CODEX_FALLBACK_MODEL
 
 logger = logging.getLogger(__name__)
 
 GENERATE_TIMEOUT_S = 900
-# Owner 2026-11-02: Codex is allowed for prompt polish only, as the 2nd engine.
 CODEX_POLISH_MODELS = ("cx/gpt-6.1-sol", "cx/gpt-6-sol")
 ANTIGRAVITY_POLISH_MODELS = (
     "FlashFast",
@@ -458,7 +458,7 @@ def _post_generate_chatgpt(gcfg: GptcliConfig, prompt: str, http_post=None):
     return generate_text(gcfg, prompt, request_id=req_id, http_post=http_post)
 
 
-def _post_generate_codex(prompt: str, http_post=None):
+def _post_generate_codex(prompt: str, http_post=None, *, models: tuple[str, ...] = CODEX_POLISH_MODELS):
     from app.services.nine_router import get_nine_router_config
     cfg = get_nine_router_config()
     if not cfg.base_url or not cfg.api_key:
@@ -486,7 +486,7 @@ def _post_generate_codex(prompt: str, http_post=None):
     url = f"{cfg.base_url.rstrip('/')}/chat/completions"
     remembered: list[str] = []
 
-    for model in CODEX_POLISH_MODELS:
+    for model in models:
         started = time.monotonic()
         try:
             resp = post_fn(
@@ -566,8 +566,8 @@ def _ask(config: PolishConfig, prompt: str, http_post=None, attempt: int = 1):
         logger.info("prompt_polish attempt %d: answered by ChatGPT", attempt)
         return resp
 
-    def _step_codex():
-        resp = _post_generate_codex(prompt, http_post=http_post)
+    def _step_codex(models=CODEX_POLISH_MODELS):
+        resp = _post_generate_codex(prompt, http_post=http_post, models=models)
         logger.info("prompt_polish attempt %d: answered by %s", attempt, resp.account)
         return resp
 
@@ -580,7 +580,7 @@ def _ask(config: PolishConfig, prompt: str, http_post=None, attempt: int = 1):
     if engine == "codex_chatgpt":
         steps = [("codex", _step_codex), ("chatgpt", _step_chatgpt)]
     elif engine == "antigravity":
-        steps = [("antigravity", _step_antigravity)]
+        steps = [("antigravity", _step_antigravity), ("codex", lambda: _step_codex((CODEX_FALLBACK_MODEL,)))]
     else:
         steps = [("chatgpt", _step_chatgpt), ("codex", _step_codex)]
 

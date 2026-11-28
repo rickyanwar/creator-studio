@@ -33,7 +33,7 @@ def _patch_vision_chat(monkeypatch, script, models=("m1", "m2")):
     client = SimpleNamespace(chat=SimpleNamespace(completions=fake))
     import openai
     monkeypatch.setattr(openai, "OpenAI", lambda **kw: client)
-    monkeypatch.setattr(di, "_vision_models", lambda: list(models))
+    monkeypatch.setattr(di, "_vision_models", lambda **kwargs: list(models))
     monkeypatch.setattr("app.services.nine_router.get_nine_router_config", lambda: SimpleNamespace(base_url="http://x", api_key="k"))
     monkeypatch.setattr("app.services.ai_caption.log_ai_copy_event", lambda **kw: None)
     monkeypatch.setattr("app.services.vision_breaker.is_open", lambda: False)
@@ -124,6 +124,7 @@ def test_logic_check_with_engine_antigravity_account_error_falls_back_to_codex(m
     monkeypatch.setattr("app.services.ai_caption.log_ai_copy_event", lambda **kw: None)
 
     def failing_vision(*a, **k):
+        assert k["allow_codex_fallback"] is False
         raise VisionAccountError("antigravity account banned")
 
     monkeypatch.setattr("app.services.design_images._vision_chat", failing_vision)
@@ -137,6 +138,7 @@ def test_logic_check_with_engine_antigravity_account_error_falls_back_to_codex(m
     assert issues == reported_issues
     assert engine_used == "codex"
     assert http_post.call_count == 1
+    assert http_post.call_args.kwargs["json"]["model"] == "cx/gpt-6-luna"
 
 
 # 7. Both engines fail -> raises last exception

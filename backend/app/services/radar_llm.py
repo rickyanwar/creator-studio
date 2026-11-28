@@ -103,16 +103,13 @@ class RadarLlm:
         else:
             from app.services import ai_caption
             from app.services import model_health
+            from app.services.nine_router import CODEX_FALLBACK_MODEL
 
-            seen = set()
-            deduped = []
-            # Shared chain: FlashFast combo first, then the gemini-3.8-flash ids (owner rule 2026-10-17).
-            for m in ai_caption.ROUTER_MODEL_FALLBACKS:
-                if m not in seen:
-                    seen.add(m)
-                    deduped.append(m)
+            deduped = list(dict.fromkeys(ai_caption.ROUTER_MODEL_FALLBACKS))
             alive = [m for m in deduped if not model_health.is_dead(m)]
-            self.models = alive if alive else deduped
+            self.models = alive or deduped
+            if CODEX_FALLBACK_MODEL in self.models and len(self.models) > MAX_MODELS_PER_CALL:
+                self.models = self.models[:MAX_MODELS_PER_CALL - 1] + [CODEX_FALLBACK_MODEL]
 
     def _ask(self, prompt: str) -> dict | None:
         from app.services import nine_router

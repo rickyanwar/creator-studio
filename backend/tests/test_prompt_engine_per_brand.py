@@ -216,7 +216,8 @@ def test_antigravity_answers():
     assert called[0][1] == "FlashFast"
 
 
-def test_antigravity_account_error_stops_and_uses_argon():
+@pytest.mark.parametrize("luna_available", [True, False])
+def test_antigravity_account_error_tries_luna_before_argon(luna_available):
     cfg = PolishConfig(
         base_url="http://argon:8098",
         token="argon-token",
@@ -229,18 +230,24 @@ def test_antigravity_account_error_stops_and_uses_argon():
     def _post(url, headers=None, json=None, timeout=None):
         called.append((url, json.get("model") if json else None))
         if "/chat/completions" in url:
+            if json["model"] == "cx/gpt-6-luna" and luna_available:
+                return FakeResponse(200, {"choices": [{"message": {"content": "luna answer"}}]})
             return FakeResponse(403, text="PERMISSION_DENIED: account blocked")
         if "/v1/generate" in url:
             return FakeResponse(200, {"text": "argon answer"})
         return FakeResponse(500)
 
     resp = _ask(cfg, "p", http_post=_post)
-    assert resp.json()["text"] == "argon answer"
     router_calls = [c for c in called if "/chat/completions" in c[0]]
-    assert len(router_calls) == 1
-    assert router_calls[0][1] == "FlashFast"
+    assert [model for _, model in router_calls] == ["FlashFast", "cx/gpt-6-luna"]
     argon_calls = [c for c in called if "/v1/generate" in c[0]]
-    assert len(argon_calls) == 1
+    if luna_available:
+        assert resp.account == "codex:cx/gpt-6-luna"
+        assert resp.text == "luna answer"
+        assert not argon_calls
+    else:
+        assert resp.json()["text"] == "argon answer"
+        assert len(argon_calls) == 1
 
 
 def test_antigravity_capacity_fallback_to_second_model():

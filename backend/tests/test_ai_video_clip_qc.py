@@ -190,7 +190,8 @@ def test_logic_check_sends_the_frame_times(monkeypatch, tmp_path):
     monkeypatch.setattr(qc, "_duration", lambda path: 10.0)
     monkeypatch.setattr("app.services.design_images._vision_datauri", lambda data, max_dim=1024: "data:x")
 
-    def fake_chat(content, max_tokens, context):
+    def fake_chat(content, max_tokens, context, *, allow_codex_fallback):
+        assert not allow_codex_fallback
         sent["text"] = content[0]["text"]
         return '{"issues": []}'
 

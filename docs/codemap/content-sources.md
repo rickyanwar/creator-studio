@@ -18,7 +18,7 @@ Comprehensive architecture and implementation map covering content discovery, de
 
 ### 1.2 Multi-Tier AI Provider & Fallback Chains
 - **Caption Generation Fallback** (`backend/app/services/ai_caption.py:330`):
-   1. **Primary**: 9Router (`ai_caption.py:_call_router`) with timeout 75.0s, temperature 0.7, max_tokens 8192, `max_retries=0`. Order: preferred model, configured default, then `ROUTER_MODEL_FALLBACKS`: `FlashFast`, `ag/gemini-3.8-flash-medium`, `ag/gemini-3.8-flash-low`, `ag/gemini-3.8-flash-high`. Effective model IDs are deduplicated. Health filtering excludes dead models; if all are dead it restores the chain, excluding explicit `cx/*` IDs.
+   1. **Primary 9Router** (`ai_caption.py:_call_router`) uses a 75 s timeout, temperature 0.7, `max_tokens=8192`, and `max_retries=0`. It tries the preferred model, the configured default, and then `ROUTER_MODEL_FALLBACKS` in order. The list contains `FlashFast`, `ag/gemini-3.8-flash-medium`, `ag/gemini-3.8-flash-low`, `ag/gemini-3.8-flash-high`, and `cx/gpt-6-luna`. Empty replies trigger fallback. Effective IDs are deduplicated. Health filtering skips known-dead models and restores the configured chain if the filtered list is empty.
   2. **Failover to Gemini**: (`_call_gemini`, `ai_caption.py:281`) using `settings.gemini_model`. Consecutive errors increment Redis key `ai:gemini_consecutive_failures` (`ai_caption.py:70`).
   3. **Failover to Groq**: If consecutive Gemini failures $\ge$ `settings.ai_fallback_after_failures`, sets Redis key `ai:switched_to_groq_until` with TTL `ai_fallback_reset_after_minutes * 60` (`ai_caption.py:84`). Groq uses `settings.groq_model` (gpt-oss-120b) with `max_tokens=5000` (`ai_caption.py:318`) to allow hidden reasoning budget while staying below 8000 TPM limit.
 - **JSON Recovery Engine** (`backend/app/services/news_copywriter.py:549` `_generate_with_fallback`):
@@ -28,6 +28,7 @@ Comprehensive architecture and implementation map covering content discovery, de
     2. If provider was 9Router and output fails to parse: iterates through live `ROUTER_MODEL_FALLBACKS` (`news_copywriter.py:657`).
     3. If all 9Router fallbacks fail to produce parseable JSON: retries once via Gemini (`news_copywriter.py:676`).
   - Logs every attempt to `AICopyEvent` table via `log_ai_copy_event` (`ai_caption.py:23`) with latency, models tried, and outcome (`success`, `recovered`, `failed`).
+- Viral Radar reserves the final slot of its three-attempt limit for Luna. YouTube highlight extraction reserves up to one 180 s attempt for Luna within its existing 720 s budget.
 
 ---
 
@@ -349,7 +350,7 @@ Cleanup keeps media while an active `viral_only` link still waits for Radar with
 
 ## Verified claims
 
-1. `backend/app/services/nine_router.py:_DEFAULT_DISCUSSION_MODEL` - Default discussion model is "FlashFast"; `ai_caption.py:ROUTER_MODEL_FALLBACKS` contains FlashFast plus the three gemini-3.8-flash IDs. Direct Gemini/Groq legacy failover remains implemented.
+1. `backend/app/services/nine_router.py:_DEFAULT_DISCUSSION_MODEL` defaults to `FlashFast`. `ai_caption.py:ROUTER_MODEL_FALLBACKS` contains FlashFast, three Gemini 3.8 Flash IDs, and Luna. Direct Gemini/Groq remains the last failover after 9Router.
 2. `backend/app/services/model_health.py:128` - Model health probing strictly asserts that model names starting with "cx/" are never probed.
 3. `backend/app/services/ai_caption.py:253` - OpenAI SDK max_retries is set to 0 to prevent internal retries from stacking on top of ROUTER_MODEL_FALLBACKS.
 4. `backend/app/services/news_copywriter.py:623` - If Groq output fails JSON parsing, it retries once via Gemini before failing.

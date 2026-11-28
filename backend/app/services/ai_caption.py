@@ -13,6 +13,7 @@ import redis as _redis
 from app.config import get_settings
 from app.services.fanpage_caption import caption_settings
 from app.services.fanpage_language import fanpage_language, language_name
+from app.services.nine_router import CODEX_FALLBACK_MODEL
 
 logger = logging.getLogger(__name__)
 settings = get_settings()
@@ -225,31 +226,13 @@ def _router_enabled() -> bool:
     return get_nine_router_config().enabled
 
 
-# Tried, in order, when the configured router model (typically My-Combo) either
-# errors or — more commonly — comes back HTTP 200 with truncated/unparseable
-# content because it silently routed to a reasoning model that burned its token
-# budget on hidden thinking. Deliberately long and spans multiple underlying
-# families (Gemini, Claude, GPT-OSS), not just Gemini variants — a
-# family-wide 9Router outage shouldn't be able to exhaust the whole chain.
-# Ordered roughly by how much they cost/how slow they tend to be, with
-# ag/gemini-pro-agent (reasoning disabled entirely, so it never burns its
-# token budget on hidden thinking) still mid-chain as a reliable middle
-# option. This list being long is deliberate (user preference, 2026-08-16):
-# these are background Celery tasks, not user-facing requests, so trading
-# worst-case latency for a much higher chance of landing a post is the right
-# tradeoff — see the 98.9%-failure incident this whole retry chain exists to
-# prevent. Gemini/Groq (outside 9Router entirely) is still the final
-# fallback after every model here is exhausted.
-#
-# 2026-10-11: removed retired 3.6/3.7-flash-* and 3.5-flash-high model IDs.
-# 2026-10-17 (owner, FINAL): text copywriting uses ONLY the FlashFast combo (= gemini-3.8-flash
-# medium/low/high; 9Router does the fallback inside the combo), then those three ids directly.
-# No Claude / GPT-OSS / other Gemini ids: the owner is dropping them.
+# Keep the FlashFast combo and its Gemini variants ahead of the Codex fallback.
 ROUTER_MODEL_FALLBACKS = [
     "FlashFast",
     "ag/gemini-3.8-flash-medium",
     "ag/gemini-3.8-flash-low",
     "ag/gemini-3.8-flash-high",
+    CODEX_FALLBACK_MODEL,
 ]
 
 
@@ -302,7 +285,10 @@ def _call_router(
         temperature=temperature,
         timeout=timeout,
     )
-    return completion.choices[0].message.content.strip()
+    text = (completion.choices[0].message.content or "").strip()
+    if not text:
+        raise RuntimeError("empty response from 9Router")
+    return text
 
 
 def call_router_model(
@@ -398,44 +384,33 @@ def generate_caption(
     # model doesn't mean the whole provider is down.
     if _router_enabled():
         last_router_exc: Exception | None = None
-        models_to_try = ([preferred_router_model] if preferred_router_model else []) + [None, *ROUTER_MODEL_FALLBACKS]
         from app.services.model_health import is_dead
         from app.services.nine_router import get_nine_router_config
 
         default_model = get_nine_router_config().model
+        models_to_try = [None, *ROUTER_MODEL_FALLBACKS]
+        if preferred_router_model and not preferred_router_model.startswith("cx/"):
+            models_to_try.insert(0, preferred_router_model)
 
         # Health is advisory and fail-open. Keep the original chain as a
         # safety net when every configured model is marked dead.
-        original_models_to_try = list(models_to_try)
-        models_to_try = [
-            model for model in models_to_try
-            if (
-                (model is None and not is_dead(default_model))
-                or (model is not None and not model.startswith("cx/") and not is_dead(model))
-            )
-        ]
-        if not models_to_try:
-            models_to_try = [m for m in original_models_to_try if not (m and m.startswith("cx/"))]
+        live_models = [model for model in models_to_try if not is_dead(model or default_model)]
         # Never call the same model/combo twice in one chain: the configured default (None) is
         # FlashFast now, which is also the first fallback — a timeout used to be paid twice.
         seen_models: set[str] = set()
-        unique_models = []
-        for model in models_to_try:
-            effective = default_model if model is None else model
+        for model in live_models or models_to_try:
+            effective = model or default_model
             if effective in seen_models:
                 continue
             seen_models.add(effective)
-            unique_models.append(model)
-        models_to_try = unique_models
-        for model in models_to_try:
-            if model and model.startswith("cx/"):
-                continue
             try:
                 text = _call_router(prompt, model=model)
+                if effective == CODEX_FALLBACK_MODEL:
+                    logger.info("9Router text fallback recovered with %s", effective)
                 return text, "router"
             except Exception as router_exc:
                 last_router_exc = router_exc
-                logger.warning("9Router model %s failed: %s", model or "(default)", router_exc)
+                logger.warning("9Router model %s failed: %s", effective, router_exc)
         logger.warning("All 9Router models failed: %s — falling back to Gemini/Groq", last_router_exc)
 
     # Auto failover logic
