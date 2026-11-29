@@ -36,6 +36,9 @@ _MAX_CATCHUP_PER_TICK = 3
 _MIN_VIDEO_S = 180
 _MAX_VIDEO_S = 3 * 3600
 _MAX_ANALYSIS_ATTEMPTS = 3
+_UPSTREAM_RETRY_DELAY = timedelta(hours=6)
+_UPSTREAM_RETRY_MAX_AGE = timedelta(days=7)
+_TEMPORARY_HIGHLIGHT_STATUS = (429, 500, 502, 503, 504)
 _STALE_ANALYZING = timedelta(minutes=45)
 _RENDER_DISPATCH_PER_TICK = 3
 
@@ -134,13 +137,39 @@ def _pending_ideas(db, fanpage):
     )
 
 
+def _analysis_ready():
+    from sqlalchemy import and_, or_
+    from app.models.yt_videos import YtVideo
+
+    now = _now()
+    # Keep this tied to the highlight error format so downloader/auth errors
+    # and invalid answers do not enter the upstream recovery path.
+    upstream_error = or_(*(
+        YtVideo.last_error.ilike(f"highlight search failed:%Error code: {status}%")
+        for status in _TEMPORARY_HIGHLIGHT_STATUS
+    ))
+    return or_(
+        YtVideo.status == "discovered",
+        and_(
+            YtVideo.status == "failed",
+            YtVideo.attempt_count == _MAX_ANALYSIS_ATTEMPTS,
+            YtVideo.updated_at.between(now - _UPSTREAM_RETRY_MAX_AGE, now - _UPSTREAM_RETRY_DELAY),
+            upstream_error,
+        ),
+    )
+
+
 def _next_video_to_analyse(db, fanpage_id: int):
     from app.models.yt_videos import YtVideo
 
     return (
         db.query(YtVideo)
-        .filter(YtVideo.fanpage_id == fanpage_id, YtVideo.status == "discovered")
-        .order_by(YtVideo.published_at.desc().nullslast(), YtVideo.created_at.desc())
+        .filter(YtVideo.fanpage_id == fanpage_id, _analysis_ready())
+        .order_by(
+            (YtVideo.status == "failed").asc(),
+            YtVideo.published_at.desc().nullslast(),
+            YtVideo.created_at.desc(),
+        )
         .first()
     )
 
@@ -333,7 +362,7 @@ def _claim_video(db, video_row_id: int) -> bool:
 
     claimed = (
         db.query(YtVideo)
-        .filter(YtVideo.id == video_row_id, YtVideo.status == "discovered")
+        .filter(YtVideo.id == video_row_id, _analysis_ready())
         .update({"status": "analyzing"}, synchronize_session=False)
     )
     db.commit()

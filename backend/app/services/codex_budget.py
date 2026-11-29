@@ -33,7 +33,7 @@ class CodexUsage:
     window_pct: float                 # 0-100
     weekly_pct: float | None
     resets_at: datetime | None        # aware UTC
-    source: Literal["9router", "estimate"]
+    source: Literal["9router", "openai-direct", "estimate"]
 
 
 def _settings(db) -> Settings | None:
@@ -260,19 +260,23 @@ def mark_codex_rest(until: datetime) -> None:
 
 
 def codex_resting(db, now: datetime) -> bool:
-    now_epoch = now.timestamp() if now.tzinfo is not None else now.replace(tzinfo=timezone.utc).timestamp()
+    now_utc = now if now.tzinfo is not None else now.replace(tzinfo=timezone.utc)
+    now_epoch = now_utc.timestamp()
+    rest_epoch = None
     try:
         r = _redis()
         if r is not None:
             val = r.get(REST_KEY)
             if val is not None:
                 try:
-                    if float(val) > now_epoch:
-                        return True
+                    rest_epoch = float(val)
                 except (ValueError, TypeError):
                     pass
     except Exception as exc:
         logger.warning("codex_budget: redis error in codex_resting: %s", exc)
+
+    if rest_epoch is not None and now_epoch < rest_epoch <= now_epoch + WINDOW_HOURS * 3600:
+        return True
 
     usage = get_codex_usage(db, now)
     row = _settings(db)
@@ -281,6 +285,18 @@ def codex_resting(db, now: datetime) -> bool:
         rest_pct = float(raw_rest_pct) if raw_rest_pct is not None else 95.0
     except (ValueError, TypeError):
         rest_pct = 95.0
+
+    if rest_epoch is not None and rest_epoch > now_epoch:
+        # An old account's long reset can survive recovery or account rotation.
+        # Only fresh provider measurements of both windows can supersede it.
+        return not (
+            usage.source in ("9router", "openai-direct")
+            and usage.resets_at is not None
+            and now_epoch < usage.resets_at.timestamp() < rest_epoch
+            and usage.window_pct < rest_pct
+            and usage.weekly_pct is not None
+            and usage.weekly_pct < rest_pct
+        )
 
     if usage.window_pct >= rest_pct:
         rest_until = usage.resets_at or (now + timedelta(hours=1))

@@ -372,6 +372,22 @@ def test_3_filler_value_error_fails_and_runtime_error_skips(db):
         assert idea_run.polish_attempts == 0
 
 
+def test_prepare_lease_renews_only_for_the_current_owner():
+    stop = MagicMock()
+    stop.wait.side_effect = [False, False]
+    redis = MagicMock()
+    redis.eval.side_effect = [1, 0]
+
+    ai_video_prepare._renew_lock(redis, "worker-token", stop)
+
+    for request in redis.eval.call_args_list:
+        assert request.args == (
+            ai_video_prepare.RENEW_LUA, 1, ai_video_prepare.LOCK_KEY,
+            "worker-token", ai_video_prepare.LOCK_EXPIRE_S,
+        )
+    assert redis.eval.call_count == 2
+
+
 def test_4_polish_unavailable_propagates_and_stops_task(db):
     session, fanpage_ids = db
     fp = _fanpage(session, fanpage_ids, ai_video_prompt_polish_enabled=True)

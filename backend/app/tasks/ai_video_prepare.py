@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import uuid
+from threading import Event, Thread
 
 import redis
 
@@ -19,7 +20,15 @@ from app.tasks.celery_app import celery_app
 logger = logging.getLogger(__name__)
 
 LOCK_KEY = "ai_video_prepare:lock"
-LOCK_EXPIRE_S = 3600
+LOCK_EXPIRE_S = 300
+LOCK_REFRESH_S = 60
+
+RENEW_LUA = """
+if redis.call("get", KEYS[1]) == ARGV[1] then
+    return redis.call("expire", KEYS[1], ARGV[2])
+end
+return 0
+"""
 
 RELEASE_LUA = """
 if redis.call("get", KEYS[1]) == ARGV[1] then
@@ -33,6 +42,15 @@ end
 def _redis():
     settings = get_settings()
     return redis.from_url(settings.redis_url, decode_responses=True)
+
+
+def _renew_lock(client, token, stop):
+    while not stop.wait(LOCK_REFRESH_S):
+        try:
+            if not client.eval(RENEW_LUA, 1, LOCK_KEY, token, LOCK_EXPIRE_S):
+                return
+        except redis.RedisError as exc:
+            logger.warning("Failed to renew lock %s: %s", LOCK_KEY, exc)
 
 
 @celery_app.task(name="app.tasks.ai_video_prepare.prepare_ai_video_ideas")
@@ -50,10 +68,17 @@ def prepare_ai_video_ideas():
         logger.warning("Redis unreachable for %s lock: %s; running anyway", LOCK_KEY, exc)
         acquired = False
 
-    db = SessionLocal()
+    stop_renewal = Event()
+    if acquired:
+        # Provider calls can take several minutes. A short renewable lease lets
+        # the next worker recover quickly if this process is killed in a deploy.
+        Thread(target=_renew_lock, args=(r, lock_val, stop_renewal), daemon=True).start()
+
     prepared_count = 0
     failed_count = 0
+    db = None
     try:
+        db = SessionLocal()
         config = get_polish_config(db)
         if config is None:
             record_run(prepared=0, failed=0, unavailable="not_configured")
@@ -90,9 +115,11 @@ def prepare_ai_video_ideas():
 
         record_run(prepared=prepared_count, failed=failed_count)
     finally:
-        db.close()
+        stop_renewal.set()
         if r is not None and acquired:
             try:
                 r.eval(RELEASE_LUA, 1, LOCK_KEY, lock_val)
             except Exception as exc:
                 logger.warning("Failed to release lock %s: %s", LOCK_KEY, exc)
+        if db is not None:
+            db.close()

@@ -388,8 +388,9 @@ Prevents race conditions between Celery beat sweeps, manual UI triggers, and ret
 ### Recovery Sweeps & Guards
 1. **`recover_stuck_renders`** (`design_renderer.py:1388`):
    - Periodic Celery task.
-   - Finds `PublishJob.status == 'rendering'` and `updated_at < now - 30 minutes` (`_STALE_RENDERING_MINUTES = 30`).
+   - Finds non-deleted jobs in `rendering` older than 30 minutes, or 45 minutes for YouTube Clips, which can legitimately render longer.
    - Resets status to `pending_design` with `last_error = "Recovered from a stuck 'rendering' state (likely an interrupted worker) — retried automatically."`.
+   - The IG Recreate sweep dispatches jobs with that recovery marker even when no deferred date was set. IG jobs waiting for a suitable photo still require review.
 2. **Missing Image Cooldown** (`design_renderer.py:1270, 1292`):
    - `_NEEDS_MANUAL_IMAGE_RETRY_COOLDOWN_HOURS = 6`.
    - Jobs whose `last_error` matches `needs manual image%` are excluded from the `render_pending_designs` sweep until 6 hours have elapsed, preventing continuous paid Getty/vision API burns.

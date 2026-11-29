@@ -217,6 +217,7 @@ def reconcile_delivery_repliz(
     Fails closed if both scheduled_for and published_at are absent.
     Fails closed if destination has no verified facebook_actor_id.
     """
+    was_uncertain = delivery.state == "uncertain"
     if delivery.facebook_post_id:
         return ReconciliationResult(
             matched=True,
@@ -314,12 +315,37 @@ def reconcile_delivery_repliz(
     now_naive = datetime.now(timezone.utc).replace(tzinfo=None)
 
     if res.matched and res.content_id:
+        if was_uncertain:
+            confirmed = (
+                db.query(PublishDelivery)
+                .filter(PublishDelivery.id == delivery.id)
+                .populate_existing()
+                .with_for_update()
+                .first()
+            )
+            if (
+                confirmed is None or confirmed.state != "uncertain" or confirmed.facebook_post_id
+                or normalize_caption(confirmed.caption_snapshot) != normalize_caption(expected_caption)
+                or (confirmed.scheduled_for or confirmed.published_at) != expected_time
+            ):
+                db.rollback()
+                return ReconciliationResult(matched=False, status="no_match", detail="Delivery changed during verification")
+            delivery = confirmed
         delivery.facebook_post_id = res.content_id
         delivery.facebook_permalink = res.permalink
-        if delivery.state in ("repliz_scheduled", "publishing"):
+        if delivery.state in ("repliz_scheduled", "publishing", "uncertain"):
             delivery.state = "published"
             if not delivery.published_at:
                 delivery.published_at = now_naive
+
+        if was_uncertain:
+            from app.services.job_status_sync import apply_job_status
+
+            delivery.uncertain_since = None
+            delivery.last_error = None
+            parent = delivery.publish_job
+            if parent:
+                apply_job_status(parent, parent.deliveries, now_naive)
 
         db.add(
             DeliveryEvent(

@@ -28,6 +28,45 @@ def _no_group_job(monkeypatch):
 _PATCH_TAKEN = patch("app.tasks.yt_clip._taken_ranges", return_value=[])
 
 
+def test_failed_youtube_highlight_outage_gets_one_delayed_retry(monkeypatch):
+    from sqlalchemy import create_engine
+    from sqlalchemy.orm import Session
+
+    from app.models.yt_videos import YtVideo
+    from app.tasks import yt_clip
+
+    now = datetime(2026, 11, 28, 20)
+    monkeypatch.setattr(yt_clip, "_now", lambda: now)
+    engine = create_engine("sqlite:///:memory:")
+    YtVideo.__table__.create(engine)
+    failed = "highlight search failed: FlashFast: Error code: 503 - upstream unavailable"
+    with Session(engine) as db:
+        for row_id, brand_id, error, attempts, age in (
+            (1, 5, failed, 3, timedelta(hours=7)),
+            (2, 5, failed, 3, timedelta(hours=1)),
+            (3, 5, failed, 3, timedelta(days=8)),
+            (4, 5, failed, 4, timedelta(hours=7)),
+            (5, 5, "highlight search failed: invalid output JSON", 3, timedelta(hours=7)),
+            (6, 3, failed, 3, timedelta(hours=7)),
+        ):
+            db.add(YtVideo(
+                id=row_id, fanpage_id=brand_id, video_id=str(row_id), status="failed",
+                last_error=error, attempt_count=attempts, updated_at=now - age,
+            ))
+        db.add(YtVideo(id=7, fanpage_id=5, video_id="7", status="discovered"))
+        db.commit()
+
+        assert yt_clip._next_video_to_analyse(db, 5).id == 7
+        assert yt_clip._claim_video(db, 7)
+        assert yt_clip._next_video_to_analyse(db, 5).id == 1
+        assert yt_clip._claim_video(db, 1)
+        assert not yt_clip._claim_video(db, 1)
+        yt_clip._retry_or_fail(db, db.get(YtVideo, 1), failed)
+        assert db.get(YtVideo, 1).attempt_count == 4
+        assert yt_clip._next_video_to_analyse(db, 5) is None
+        assert not any(yt_clip._claim_video(db, row_id) for row_id in (2, 3, 4, 5))
+
+
 def test_youtube_idea_stock_and_selection_use_the_current_duration_range():
     from sqlalchemy import create_engine
     from sqlalchemy.orm import Session
@@ -90,6 +129,7 @@ def test_recovery_gives_youtube_renders_their_full_time_budget(monkeypatch):
         ):
             db.add(PublishJob(
                 id=job_id, fanpage_id=5, content_type=content_type,
+                is_deleted=False,
                 status=PublishJobStatus.rendering, updated_at=now - timedelta(minutes=age),
             ))
         db.commit()

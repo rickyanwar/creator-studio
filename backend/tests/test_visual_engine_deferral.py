@@ -283,16 +283,41 @@ def test_render_pending_designs_deferral_filters_and_dispatches_visual():
         content_type=ContentType.ig_recreate,
         design_not_before=None,
     )
+    job_ig_recovered = PublishJob(
+        id=7, fanpage_id=1, status=PublishJobStatus.pending_design,
+        content_type=ContentType.ig_recreate,
+        last_error="Recovered from a stuck 'rendering' state (likely an interrupted worker) — retried automatically.",
+    )
+    job_ig_interrupted = PublishJob(
+        id=8, fanpage_id=1, status=PublishJobStatus.rendering,
+        content_type=ContentType.ig_recreate, updated_at=now - timedelta(hours=1),
+    )
+    job_ig_missing_photo = PublishJob(
+        id=9, fanpage_id=1, status=PublishJobStatus.pending_design,
+        content_type=ContentType.ig_recreate, last_error="no distinct photo found",
+    )
+    job_ig_deleted = PublishJob(
+        id=10, fanpage_id=1, status=PublishJobStatus.pending_design,
+        content_type=ContentType.ig_recreate, is_deleted=True,
+        last_error=job_ig_recovered.last_error,
+    )
 
     session.add_all([
         job_news_future, job_news_past, job_news_none,
-        job_ig_future, job_ig_past, job_ig_none,
+        job_ig_future, job_ig_past, job_ig_none, job_ig_recovered,
+        job_ig_interrupted, job_ig_missing_photo, job_ig_deleted,
     ])
+    for job in (job_ig_future, job_ig_past, job_ig_none, job_ig_recovered,
+                job_ig_interrupted, job_ig_missing_photo):
+        job.is_deleted = False
     session.commit()
 
     with patch("app.tasks.design_renderer.SessionLocal", return_value=session), \
          patch("app.tasks.design_renderer.render_design.delay") as mock_news_delay, \
          patch("app.tasks.ig_recreate.render_ig_recreate.apply_async") as mock_ig_async:
+        from app.tasks.design_renderer import recover_stuck_renders
+
+        recover_stuck_renders()
         render_pending_designs()
 
     news_dispatched = [c.args[0] for c in mock_news_delay.call_args_list]
@@ -306,7 +331,11 @@ def test_render_pending_designs_deferral_filters_and_dispatches_visual():
     assert 4 not in ig_dispatched, "Future IG recreate job should not be dispatched"
     assert 5 in ig_dispatched, "Past IG recreate job should be dispatched"
     assert 6 not in ig_dispatched, "Non-deferred IG recreate job should not be dispatched by this sweep"
-    assert ig_queues == ["visual"], "IG recreate jobs must be dispatched to queue='visual'"
+    assert 7 in ig_dispatched
+    assert 8 in ig_dispatched
+    assert 9 not in ig_dispatched
+    assert 10 not in ig_dispatched
+    assert ig_queues == ["visual"] * 3
 
 
 def test_successful_claim_clears_design_not_before():

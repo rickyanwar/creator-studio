@@ -518,6 +518,58 @@ class TestReconcileDeliveryReplizDB:
 
 
 class TestLedgerStatusSync:
+    @pytest.mark.parametrize("match_count", [0, 1, 2])
+    def test_uncertain_repliz_submission_uses_only_read_back_evidence(self, db_session, monkeypatch, match_count):
+        project = TargetFanpage(name="Page")
+        db_session.add(project)
+        db_session.flush()
+        dest = SocialDestination(
+            content_project_id=project.id, kind="facebook_page", name="Page",
+            facebook_actor_id="actor_page", repliz_account_id="repliz_page", mode="repliz",
+        )
+        job = PublishJob(fanpage_id=project.id, status=PublishJobStatus.pending_publish)
+        db_session.add_all([dest, job])
+        db_session.flush()
+        before = datetime(2026, 11, 28, 16)
+        now = before + timedelta(hours=1)
+        delivery = PublishDelivery(
+            publish_job_id=job.id, destination_id=dest.id, state="uncertain",
+            actual_method="repliz", scheduled_for=before, uncertain_since=before,
+            caption_snapshot="Race results", last_error="Provider timed out",
+        )
+        db_session.add(delivery)
+        db_session.commit()
+
+        class Client:
+            reads = 0
+
+            def get_content(self, **kwargs):
+                self.reads += 1
+                assert kwargs["account_id"] == "repliz_page"
+                return {"docs": [{
+                    "id": f"post-{index}", "owner": {"id": "actor_page"},
+                    "description": "Race results", "createdAt": before.isoformat(),
+                } for index in range(match_count)]}
+
+        client = Client()
+        monkeypatch.setattr("app.tasks.status_sync.get_repliz_client_from_db", lambda db: client)
+
+        sync_pending_deliveries(db=db_session, now=now)
+        sync_pending_deliveries(db=db_session, now=now + timedelta(minutes=5))
+        db_session.refresh(delivery)
+        db_session.refresh(job)
+        assert client.reads == 1
+        if match_count == 1:
+            assert delivery.state == "published"
+            assert delivery.facebook_post_id == "post-0"
+            assert delivery.uncertain_since is None
+            assert delivery.last_error is None
+            assert job.status == PublishJobStatus.published
+        else:
+            assert delivery.state == "uncertain"
+            assert delivery.facebook_post_id is None
+            assert job.status == PublishJobStatus.pending_publish
+
     def test_sync_pending_deliveries_success_with_schedule_post_id(self, db_session):
         project = TargetFanpage(name="P1", timezone="Europe/London")
         db_session.add(project)

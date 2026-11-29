@@ -43,6 +43,7 @@ _REPLIZ_PENDING_STATUSES = {"pending", "processing", "queued", "scheduled"}
 # to process) and don't keep polling jobs older than 3 days.
 _POLL_MIN_AGE = timedelta(minutes=2)
 _POLL_MAX_AGE = timedelta(days=3)
+_UNCERTAIN_REPLIZ_CHECK = "uncertain_repliz_check"
 
 
 def _best_error_message(data: dict) -> str:
@@ -257,12 +258,12 @@ def _sync_one_delivery(db: Session, client, deliv, now_naive: datetime) -> bool:
 
 @celery_app.task(name="app.tasks.status_sync.sync_pending_deliveries")
 def sync_pending_deliveries(db: Session | None = None, now: datetime | None = None):
-    """Poll Repliz for deliveries in repliz_scheduled state."""
+    """Poll accepted Repliz schedules and verify one recent uncertain submission."""
     own_session = db is None
     if own_session:
         db = SessionLocal()
     try:
-        from app.models.social_publishing import PublishDelivery
+        from app.models.social_publishing import DeliveryEvent, PublishDelivery, SocialDestination
 
         if now is None:
             now_naive = datetime.now(timezone.utc).replace(tzinfo=None)
@@ -298,14 +299,46 @@ def sync_pending_deliveries(db: Session | None = None, now: datetime | None = No
             .all()
         )
 
-        if not deliveries and not stale_deliveries:
+        checked_before = db.query(DeliveryEvent.id).filter(
+            DeliveryEvent.delivery_id == PublishDelivery.id,
+            DeliveryEvent.event_type == _UNCERTAIN_REPLIZ_CHECK,
+        ).exists()
+        uncertain = (
+            db.query(PublishDelivery)
+            .join(SocialDestination, SocialDestination.id == PublishDelivery.destination_id)
+            .filter(
+                PublishDelivery.state == "uncertain",
+                func.coalesce(PublishDelivery.actual_method, PublishDelivery.intended_method) == "repliz",
+                PublishDelivery.facebook_post_id.is_(None),
+                PublishDelivery.uncertain_since >= now_naive - _POLL_MAX_AGE,
+                PublishDelivery.scheduled_for <= now_naive - timedelta(minutes=20),
+                func.trim(PublishDelivery.caption_snapshot) != "",
+                func.trim(SocialDestination.repliz_account_id) != "",
+                func.trim(SocialDestination.facebook_actor_id) != "",
+                ~checked_before,
+            )
+            .order_by(PublishDelivery.uncertain_since.asc(), PublishDelivery.id)
+            .with_for_update(of=PublishDelivery, skip_locked=True)
+            .first()
+        )
+        if not deliveries and not stale_deliveries and uncertain is None:
             return 0
 
         try:
             client = get_repliz_client_from_db(db)
         except RuntimeError:
             logger.warning("Repliz credentials not set — skipping delivery status sync")
+            if uncertain is not None:
+                db.rollback()
             return 0
+
+        if uncertain is not None:
+            # Record the check before using the provider so another tick won't
+            # issue the same lookup. This operation never creates a schedule.
+            db.add(DeliveryEvent(
+                delivery_id=uncertain.id, event_type=_UNCERTAIN_REPLIZ_CHECK, created_at=now_naive,
+            ))
+            db.commit()
 
         synced = 0
         for deliv in deliveries:
@@ -315,6 +348,10 @@ def sync_pending_deliveries(db: Session | None = None, now: datetime | None = No
         for deliv in stale_deliveries:
             if _sync_one_delivery(db, client, deliv, now_naive):
                 synced += 1
+
+        if uncertain is not None and uncertain.state == "uncertain":
+            result = reconcile_delivery_repliz(db, uncertain, client=client)
+            synced += int(result.matched)
 
         db.commit()
         logger.info("Delivery status sync: checked %d delivery(s)", synced)

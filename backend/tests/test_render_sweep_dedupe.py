@@ -89,6 +89,7 @@ def test_consecutive_sweeps_enqueue_each_job_once(db_session, fake_redis):
         status=PublishJobStatus.pending_design,
         content_type=ContentType.news_content,
         design_title="Test News Title",
+        created_at=datetime.now(timezone.utc).replace(tzinfo=None),
     )
     disc_job = PublishJob(
         id=202,
@@ -111,12 +112,14 @@ def test_consecutive_sweeps_enqueue_each_job_once(db_session, fake_redis):
         content_type=ContentType.ig_recreate,
         design_title="Test IG Title",
         design_not_before=datetime(2020, 1, 1),
+        is_deleted=False,
     )
     db_session.add_all([fp, news_job, disc_job, fb_job, ig_job])
     db_session.commit()
 
     with patch("app.tasks.design_renderer.SessionLocal", return_value=db_session), \
          patch("app.tasks.design_renderer._redis", return_value=fake_redis), \
+         patch("app.services.visual_fair_queue.visual_news_fanpage_ids", return_value=set()), \
          patch("app.services.engine_router.render_queue_for", return_value="visual"), \
          patch("app.tasks.design_renderer.render_design.apply_async") as mock_news_async, \
          patch("app.tasks.design_renderer.render_discussion.delay") as mock_disc_delay, \
@@ -292,6 +295,7 @@ def test_redis_down_still_enqueues(db_session, caplog):
         fanpage_id=1,
         status=PublishJobStatus.pending_design,
         content_type=ContentType.news_content,
+        created_at=datetime.now(timezone.utc).replace(tzinfo=None),
     )
     db_session.add_all([fp, job])
     db_session.commit()
@@ -301,6 +305,8 @@ def test_redis_down_still_enqueues(db_session, caplog):
 
     with patch("app.tasks.design_renderer.SessionLocal", return_value=db_session), \
          patch("app.tasks.design_renderer._redis", side_effect=unreachable), \
+         patch("app.services.visual_fair_queue.visual_news_fanpage_ids", return_value=set()), \
+         patch("app.services.engine_router.render_queue_for", return_value=None), \
          patch("app.tasks.design_renderer.render_design.delay") as mock_news_delay:
 
         # Sweep runs without raising

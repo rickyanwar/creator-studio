@@ -1702,6 +1702,9 @@ def _defer_job(db, job, exc) -> None:
     db.commit()
 
 
+_INTERRUPTED_RENDER_ERROR = "Recovered from a stuck 'rendering' state (likely an interrupted worker) — retried automatically."
+
+
 @celery_app.task(name="app.tasks.design_renderer.render_pending_designs")
 def render_pending_designs():
     """Sweep: auto-render pending_design jobs for fanpages in auto mode."""
@@ -1709,7 +1712,7 @@ def render_pending_designs():
     try:
         from datetime import datetime, timedelta, timezone
 
-        from sqlalchemy import or_
+        from sqlalchemy import and_, or_
 
         from app.models.publish_jobs import PublishJob, PublishJobStatus, ContentType
         from app.models.target_fanpages import TargetFanpage, PublishMode
@@ -1886,9 +1889,16 @@ def render_pending_designs():
             .filter(
                 PublishJob.status == PublishJobStatus.pending_design,
                 PublishJob.content_type == ContentType.ig_recreate,
-                PublishJob.design_not_before.isnot(None),
-                PublishJob.design_not_before <= now_naive,
+                PublishJob.is_deleted.is_(False),
+                or_(
+                    PublishJob.design_not_before <= now_naive,
+                    and_(
+                        PublishJob.design_not_before.is_(None),
+                        PublishJob.last_error == _INTERRUPTED_RENDER_ERROR,
+                    ),
+                ),
             )
+            .order_by(PublishJob.updated_at, PublishJob.id)
             .limit(10)
             .all()
         )
@@ -1987,22 +1997,23 @@ def recover_stuck_renders():
         now = datetime.now(timezone.utc).replace(tzinfo=None)
         cutoff = now - timedelta(minutes=_STALE_RENDERING_MINUTES)
         yt_cutoff = now - YT_RENDER_RECOVERY_AGE
-        stuck = (
+        recovered = (
             db.query(PublishJob)
             .filter(
                 PublishJob.status == PublishJobStatus.rendering,
+                PublishJob.is_deleted.is_(False),
                 or_(
                     and_(PublishJob.content_type != ContentType.youtube_clip, PublishJob.updated_at < cutoff),
                     and_(PublishJob.content_type == ContentType.youtube_clip, PublishJob.updated_at < yt_cutoff),
                 ),
             )
-            .all()
+            .update({
+                PublishJob.status: PublishJobStatus.pending_design,
+                PublishJob.last_error: _INTERRUPTED_RENDER_ERROR,
+            }, synchronize_session=False)
         )
-        for job in stuck:
-            job.status = PublishJobStatus.pending_design
-            job.last_error = "Recovered from a stuck 'rendering' state (likely an interrupted worker) — retried automatically."
-        if stuck:
+        if recovered:
             db.commit()
-            logger.info("Recovery: reset %d stale rendering job(s) back to pending_design", len(stuck))
+            logger.info("Recovery: reset %d stale rendering job(s) back to pending_design", recovered)
     finally:
         db.close()

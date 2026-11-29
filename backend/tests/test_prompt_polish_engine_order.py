@@ -41,7 +41,7 @@ class FakeResponse:
 @pytest.fixture(autouse=True)
 def setup_mocks(monkeypatch):
     monkeypatch.setattr(
-        "app.services.nine_router.get_nine_router_config",
+        "app.services.prompt_polish.get_nine_router_config",
         lambda: SimpleNamespace(
             base_url="http://router/v1",
             api_key="k",

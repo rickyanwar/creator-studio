@@ -324,6 +324,24 @@ def test_codex_resting():
         assert fake_redis.get("codex:rest_until") is None
 
 
+@pytest.mark.parametrize(("source", "weekly_pct", "resting"), [
+    ("openai-direct", 5.0, False),
+    ("9router", 100.0, True),
+    ("9router", None, True),
+    ("estimate", 5.0, True),
+])
+def test_extended_codex_rest_rechecks_verified_quota(source, weekly_pct, resting):
+    now = datetime(2026, 11, 28, 20, 45, tzinfo=timezone.utc)
+    fake_redis = FakeRedis()
+    fake_redis.set("codex:rest_until", str((now + timedelta(days=16)).timestamp()))
+    usage = CodexUsage(
+        window_pct=35.0, weekly_pct=weekly_pct, resets_at=now + timedelta(hours=3), source=source,
+    )
+    with patch("app.services.codex_budget._redis", return_value=fake_redis), \
+         patch("app.services.codex_budget.get_codex_usage", return_value=usage):
+        assert codex_resting(_make_db(_make_settings()), now) is resting
+
+
 # ── Test 7: wait_night_gap ───────────────────────────────────────────────────
 
 def test_wait_night_gap():

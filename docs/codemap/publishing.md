@@ -72,6 +72,8 @@ Defined in `backend/app/models/social_publishing.py:215-219` (`ck_publish_delive
 
 > **IMPORTANT Gotcha (`published_at`)**: For Repliz deliveries, `published_at` is the HAND-OFF time to Repliz (`social_delivery_dispatch.py` ~L642), not the live time. The live time is `scheduled_for`. For phone deliveries, `published_at` is the real live time (~L1565).
 
+The Repliz status sweep makes one read-only verification per recent `uncertain` Repliz delivery, at least 20 minutes after its expected publication time. It requires a Facebook actor ID, a Repliz account and the original caption. A unique exact match on actor, caption and time closes the delivery and synchronizes the parent. Missing or ambiguous evidence leaves it waiting for manual verification.
+
 ---
 
 ## 3. Claim, Lease, and Locking Protocol

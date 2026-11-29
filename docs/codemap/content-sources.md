@@ -220,6 +220,7 @@ Comprehensive architecture and implementation map covering content discovery, de
 - **On-Demand Analysis Trigger** (`yt_clip.py:384` `_dispatch_analysis`):
   - Counts pending ideas that fit the brand's current clip duration range. A queue below twice the daily count triggers analysis.
   - Gated by `blocked_until(db)`: halts if YouTube rate limit/ban detected (`yt_clip.py:387`).
+  - Prioritizes new videos. Recent highlight searches that exhausted their three attempts on a transient 9Router HTTP 429 or 5xx get one additional attempt after six hours, up to seven days after failure. The worker uses the same eligibility condition when claiming the row.
   - Enqueues `analyze_video.delay(video.id)` on Celery `video` queue (`yt_clip.py:394`).
 
 ### 7.2 Subtitle Extraction & Highlight Search
