@@ -142,6 +142,10 @@ def get_settings(db: DB, _: CurrentUser):
         gptcli_fanpage_ids=list(getattr(row, "gptcli_fanpage_ids", None) or []),
         gptcli_thread=getattr(row, "gptcli_thread", "studio") or "studio",
         gptcli_size=getattr(row, "gptcli_size", "1080x1350") or "1080x1350",
+        news_copy_chatgpt_enabled=getattr(row, "news_copy_chatgpt_enabled", False) is True,
+        news_copy_chatgpt_base_url=getattr(row, "news_copy_chatgpt_base_url", None) or "http://172.17.0.1:8101",
+        news_copy_chatgpt_profile=getattr(row, "news_copy_chatgpt_profile", None) or "kedua",
+        has_news_copy_chatgpt_token=bool(getattr(row, "news_copy_chatgpt_token_encrypted", None)),
         ai_day_start=getattr(row, "ai_day_start", "05:30") or "05:30",
         ai_night_start=getattr(row, "ai_night_start", "00:00") or "00:00",
         codex_share_percent=getattr(row, "codex_share_percent", 35) if getattr(row, "codex_share_percent", None) is not None else 35,
@@ -188,6 +192,30 @@ def update_settings(body: SettingsUpdate, db: DB, _: CurrentUser):
     if "gptcli_token" in data:
         token = (data.pop("gptcli_token") or "").strip()
         row.gptcli_token_encrypted = encrypt(token) if token else None
+    if "news_copy_chatgpt_token" in data:
+        token = (data.pop("news_copy_chatgpt_token") or "").strip()
+        row.news_copy_chatgpt_token_encrypted = encrypt(token) if token else None
+    if "news_copy_chatgpt_enabled" in data:
+        data["news_copy_chatgpt_enabled"] = data["news_copy_chatgpt_enabled"] is True
+    if "news_copy_chatgpt_profile" in data and data["news_copy_chatgpt_profile"] in (None, "utama", "default"):
+        raise HTTPException(status_code=400, detail="Choose the designated secondary ChatGPT profile")
+    if "news_copy_chatgpt_base_url" in data:
+        from urllib.parse import urlsplit
+
+        base_url = (data["news_copy_chatgpt_base_url"] or "").strip().rstrip("/")
+        primary_url = (data.get("gptcli_base_url") or row.gptcli_base_url or "").strip().rstrip("/")
+        try:
+            url = urlsplit(base_url)
+            valid = bool(
+                url.scheme in ("http", "https") and url.hostname and url.username is None
+                and not (url.path or url.query or url.fragment) and url.port != 0
+                and base_url != primary_url and not any(c.isspace() for c in base_url)
+            )
+        except ValueError:
+            valid = False
+        if not valid:
+            raise HTTPException(status_code=400, detail="Enter the origin of the dedicated secondary ChatGPT service")
+        data["news_copy_chatgpt_base_url"] = base_url
     if "prompt_polish_token" in data:
         token = (data.pop("prompt_polish_token") or "").strip()
         row.prompt_polish_token_encrypted = encrypt(token) if token else None

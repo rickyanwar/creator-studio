@@ -54,6 +54,39 @@ def test_get_settings_gptcli_defaults(client):
     assert data["codex_share_percent"] == 35
     assert data["has_gptcli_token"] is False
     assert data["gptcli_fanpage_ids"] == []
+    assert data["news_copy_chatgpt_enabled"] is False
+    assert data["has_news_copy_chatgpt_token"] is False
+
+
+def test_news_copy_gptcli_settings_use_separate_credentials(client, test_db):
+    response = client.put("/settings", json={
+        "news_copy_chatgpt_enabled": True,
+        "news_copy_chatgpt_base_url": "http://172.17.0.1:8101/",
+        "news_copy_chatgpt_profile": "ketiga",
+        "news_copy_chatgpt_token": "secondary-credential",
+    })
+    assert response.status_code == 200
+    assert response.json()["news_copy_chatgpt_enabled"] is True
+    assert response.json()["news_copy_chatgpt_base_url"] == "http://172.17.0.1:8101"
+    assert response.json()["news_copy_chatgpt_profile"] == "ketiga"
+    assert response.json()["has_news_copy_chatgpt_token"] is True
+    assert response.json()["has_gptcli_token"] is False
+    assert "secondary-credential" not in response.text
+    test_db.expire_all()
+    assert test_db.get(Settings, 1).news_copy_chatgpt_token_encrypted != "secondary-credential"
+
+
+@pytest.mark.parametrize("url", [
+    "http://172.17.0.1:8099",
+    "https://user:password@host.internal",
+    "https://host.internal/path",
+])
+def test_news_copy_gptcli_rejects_incompatible_endpoint(client, url):
+    assert client.put("/settings", json={"news_copy_chatgpt_base_url": url}).status_code == 400
+
+
+def test_news_copy_gptcli_rejects_main_profile(client):
+    assert client.put("/settings", json={"news_copy_chatgpt_profile": "utama"}).status_code == 400
 
 
 def test_put_gptcli_token_encryption(client, test_db):

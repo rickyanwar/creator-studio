@@ -69,6 +69,29 @@ class GptcliConfig:
     lane_fanpage_ids: tuple[int, ...] = ()
 
 
+@dataclass(frozen=True)
+class GptcliTextEndpoint:
+    base_url: str
+    token: str
+    profile: str = "kedua"
+
+
+def get_news_copy_endpoint(db) -> GptcliTextEndpoint | None:
+    row = db.query(Settings).first()
+    if not row or not row.news_copy_chatgpt_enabled or not row.news_copy_chatgpt_token_encrypted:
+        return None
+    base_url = (row.news_copy_chatgpt_base_url or "").rstrip("/")
+    profile = row.news_copy_chatgpt_profile
+    if not base_url or not profile or profile in {"utama", "default"} or base_url == (row.gptcli_base_url or "").rstrip("/"):
+        return None
+    try:
+        token = decrypt(row.news_copy_chatgpt_token_encrypted)
+    except Exception:
+        logger.warning("Could not decrypt the secondary ChatGPT token for news copy")
+        return None
+    return GptcliTextEndpoint(base_url, token, profile) if token else None
+
+
 class GptcliError(Exception):
     def __init__(
         self,
@@ -213,7 +236,7 @@ def job_timeout_s(n_images: int) -> int:
     return 600
 
 
-def job_status(cfg: GptcliConfig, request_id: str) -> dict | None:
+def job_status(cfg: GptcliConfig | GptcliTextEndpoint, request_id: str) -> dict | None:
     url = f"{cfg.base_url.rstrip('/')}/v1/jobs/{request_id}"
     headers = {
         "Authorization": f"Bearer {cfg.token}",
@@ -538,27 +561,36 @@ def generate_image(
 
 
 def generate_text(
-    cfg: GptcliConfig,
+    cfg: GptcliConfig | GptcliTextEndpoint,
     prompt: str,
     *,
     request_id: str | None = None,
     http_post=None,
     max_wait_s: float | None = None,
+    news_thread: str | None = None,
 ) -> GptcliTextResponse:
     from app.services.prompt_polish import PolishUnavailable
 
     if not cfg or not cfg.token or not cfg.base_url:
         raise PolishUnavailable("chatgpt_disabled", "ChatGPT is not configured")
+    if news_thread is not None and (not isinstance(cfg, GptcliTextEndpoint) or cfg.profile in {"utama", "default"}):
+        raise PolishUnavailable("chatgpt_disabled", "A designated secondary ChatGPT profile is required")
 
     if not request_id:
-        request_id = "polish-" + hashlib.sha1(prompt.encode("utf-8")).hexdigest()[:16]
+        if news_thread is not None:
+            request_id = "news-copy-" + hashlib.sha256(f"{cfg.profile}\n{news_thread}\n{prompt}".encode()).hexdigest()[:24]
+        else:
+            request_id = "polish-" + hashlib.sha1(prompt.encode("utf-8")).hexdigest()[:16]
 
-    url = f"{cfg.base_url.rstrip('/')}/v1/text"
+    path = "news-copy" if news_thread is not None else "text"
+    url = f"{cfg.base_url.rstrip('/')}/v1/{path}"
     payload = {
         "prompt": prompt,
-        "thread": "polish",
+        "thread": "polish" if news_thread is None else news_thread,
         "thinking": TEXT_THINKING,
     }
+    if news_thread is not None:
+        payload["profile"] = cfg.profile
     headers = {
         "Authorization": f"Bearer {cfg.token}",
         "Content-Type": "application/json",
@@ -594,6 +626,8 @@ def generate_text(
             answer = str(body.get("text") or "")
             meta = body.get("gptcli") if isinstance(body.get("gptcli"), dict) else {}
             profile = meta.get("profile", "")
+            if news_thread is not None and (profile != cfg.profile or meta.get("thread") != news_thread):
+                _fail_text("chatgpt_failed", "The secondary ChatGPT service returned an unexpected profile or niche")
             duration_s = float(meta.get("duration_s") or 0.0)
             account = f"chatgpt:{profile}"
             return GptcliTextResponse(text=answer, account=account, seconds=duration_s)

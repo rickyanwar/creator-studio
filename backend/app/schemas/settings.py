@@ -66,6 +66,10 @@ class SettingsUpdate(BaseModel):
     gptcli_fanpage_ids: Optional[list[int]] = None
     gptcli_thread: Optional[str] = Field(None, pattern=r"^[A-Za-z0-9_-]{1,64}$")
     gptcli_size: Optional[str] = Field(None, pattern=r"^\d{3,4}x\d{3,4}$")
+    news_copy_chatgpt_enabled: Optional[bool] = None
+    news_copy_chatgpt_base_url: Optional[str] = Field(None, max_length=256)
+    news_copy_chatgpt_profile: Optional[str] = Field(None, pattern=r"^[a-z][a-z0-9_-]{0,63}$")
+    news_copy_chatgpt_token: Optional[str] = Field(None, max_length=256)
     pro_poster_enabled: Optional[bool] = None
     pro_poster_fanpage_ids: Optional[list[int]] = None
     ai_day_start: Optional[str] = Field(None, pattern=r"^([01]\d|2[0-3]):[0-5]\d$")
@@ -165,6 +169,10 @@ class SettingsOut(BaseModel):
     gptcli_fanpage_ids: list[int] = []
     gptcli_thread: str = "studio"
     gptcli_size: str = "1080x1350"
+    news_copy_chatgpt_enabled: bool = False
+    news_copy_chatgpt_base_url: str = "http://172.17.0.1:8101"
+    news_copy_chatgpt_profile: str = "kedua"
+    has_news_copy_chatgpt_token: bool = False
     pro_poster_enabled: bool = False
     pro_poster_fanpage_ids: list[int] = []
     ai_day_start: str = "05:30"

@@ -45,6 +45,22 @@ from app.services.gptcli_client import (
 )
 
 
+def test_news_copy_text_requires_the_secondary_account():
+    from app.services.gptcli_client import GptcliTextEndpoint, generate_text
+    from app.services.prompt_polish import PolishUnavailable
+
+    endpoint = GptcliTextEndpoint("http://localhost:8101", "test-credential", "ketiga")
+
+    def post(url, **kwargs):
+        assert url == "http://localhost:8101/v1/news-copy"
+        assert kwargs["json"]["thread"] == "news-copy-nfl"
+        assert kwargs["json"]["profile"] == "ketiga"
+        return httpx.Response(200, json={"text": "unexpected", "gptcli": {"profile": "utama"}})
+
+    with pytest.raises(PolishUnavailable, match="secondary"):
+        generate_text(endpoint, "article", news_thread="news-copy-nfl", http_post=post)
+
+
 class _FakeRedis:
     """Minimal Redis in-memory stub for testing."""
 

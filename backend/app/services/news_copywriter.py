@@ -22,6 +22,7 @@ import re
 from dataclasses import dataclass
 
 from app.services.ai_caption import AIProviderName, generate_caption
+from app.services.gptcli_client import GptcliTextEndpoint
 from app.services.ai_caption import log_ai_copy_event as _log_ai_copy_event
 from app.services.fanpage_caption import caption_settings
 from app.services.fanpage_language import fanpage_language, language_name
@@ -81,7 +82,7 @@ def _sync_caption_quote(caption: str, title: str) -> str:
 class NewsCopy:
     title: str      # short headline placed on the image design (may carry **red** markers)
     caption: str    # FB post text
-    provider: AIProviderName
+    provider: AIProviderName | None
     subtitle: str = ""  # short sub-headline for the design (may carry **red** markers)
     category: str = "news"  # "news" | "quote" — which template pool to render on
     is_breaking: bool = False  # significant enough to skip the normal publish pacing queue
@@ -747,6 +748,60 @@ def generate_discussion_copy(
     )
 
 
+def news_copy_thread(fanpage) -> str | None:
+    from hashlib import sha256
+
+    aliases = {
+        "formula 1": "f1", "formula one": "f1", "formula1": "f1",
+        "moto gp": "motogp", "national football league": "nfl",
+    }
+    labels = {" ".join(niche.casefold().split()) for niche in (getattr(fanpage, "mode2_gallery_niches", None) or [])}
+    niches = {aliases.get(label, label) for label in labels if label}
+    if len(niches) != 1:
+        return None
+    niche = niches.pop()
+    if niche not in {"f1", "motogp", "nfl"}:
+        niche = sha256(niche.encode()).hexdigest()[:24]
+    return f"news-copy-{niche}"
+
+
+def _generate_news_with_fallback(
+    prompt: str, force_provider: AIProviderName | None, *, fanpage, article, context: str,
+    endpoint: GptcliTextEndpoint | None, thread: str | None,
+) -> tuple[tuple[str, bool, str, str, str], AIProviderName | None]:
+    if endpoint is not None and thread is not None and force_provider is None:
+        import time
+        from app.services.gptcli_client import generate_text
+        from app.services.prompt_polish import PolishUnavailable
+
+        start = time.monotonic()
+        event = {
+            "context": f"{context}_chatgpt", "fanpage_id": fanpage.id, "article_id": article.id,
+            "models_tried": [f"gptcli:{endpoint.profile}"],
+        }
+        new_story = "Write only about the current article using its current brand instructions. Ignore earlier stories and outputs.\n\n"
+        try:
+            reply = generate_text(endpoint, new_story + prompt, news_thread=thread, max_wait_s=240)
+            result = _parse_news_copy(reply.text)
+        except (PolishUnavailable, ValueError, TypeError, AttributeError) as exc:
+            reason = exc.kind if isinstance(exc, PolishUnavailable) else "invalid_news_copy"
+            _log_ai_copy_event(
+                **event, outcome="failed", final_provider=None, error_message=reason,
+                latency_ms=int((time.monotonic() - start) * 1000),
+            )
+        else:
+            _log_ai_copy_event(
+                **event, outcome="success", final_provider="gptcli", error_message=None,
+                latency_ms=int((time.monotonic() - start) * 1000),
+            )
+            # PublishJob.ai_provider_used is a legacy enum. The event stores the actual engine.
+            return result, None
+    return _generate_with_fallback(
+        prompt, _parse_news_copy, force_provider, context=context,
+        fanpage_id=fanpage.id, article_id=article.id,
+    )
+
+
 def generate_news_copy(fanpage, article, force_provider: AIProviderName | None = None) -> NewsCopy:
     """Generate headline + caption for one (fanpage, article) pair, classifying
     it as a "news" or "quote" design in the same call (see build_news_copy_prompt).
@@ -756,21 +811,27 @@ def generate_news_copy(fanpage, article, force_provider: AIProviderName | None =
     """
     fit_chars = None
     quote_fit_chars = None
+    endpoint = None
+    thread = news_copy_thread(fanpage) if force_provider is None else None
     try:
         from app.database import SessionLocal
         db = SessionLocal()
         try:
             fit_chars = template_title_fit_chars(db, fanpage, "news")
             quote_fit_chars = template_title_fit_chars(db, fanpage, "quote")
+            if thread is not None:
+                from app.services.gptcli_client import get_news_copy_endpoint
+
+                endpoint = get_news_copy_endpoint(db)
         finally:
             db.close()
     except Exception:
         pass
 
     prompt = build_news_copy_prompt(fanpage, article, fit_chars=fit_chars, quote_fit_chars=quote_fit_chars)
-    (category, is_breaking, title, subtitle, caption), provider = _generate_with_fallback(
-        prompt, _parse_news_copy, force_provider,
-        context="news_copy", fanpage_id=fanpage.id, article_id=article.id,
+    (category, is_breaking, title, subtitle, caption), provider = _generate_news_with_fallback(
+        prompt, force_provider, fanpage=fanpage, article=article, context="news_copy",
+        endpoint=endpoint, thread=thread,
     )
 
     quote_shorten = getattr(fanpage, "quote_shorten_enabled", False)
@@ -790,9 +851,9 @@ def generate_news_copy(fanpage, article, force_provider: AIProviderName | None =
             correction_line = f"\n\nIMPORTANT CORRECTION: Your title was {title_len} characters; rewrite ONLY the title to at most {budget} characters, same facts, same highlight rule."
             retry_prompt = prompt + correction_line
             try:
-                (retry_cat, retry_breaking, retry_title, _retry_sub, _retry_cap), retry_provider = _generate_with_fallback(
-                    retry_prompt, _parse_news_copy, force_provider,
-                    context="news_copy_retry", fanpage_id=fanpage.id, article_id=article.id,
+                (retry_cat, retry_breaking, retry_title, _retry_sub, _retry_cap), retry_provider = _generate_news_with_fallback(
+                    retry_prompt, force_provider, fanpage=fanpage, article=article, context="news_copy_retry",
+                    endpoint=endpoint, thread=thread,
                 )
                 title = retry_title
                 provider = retry_provider

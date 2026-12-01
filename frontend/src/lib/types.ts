@@ -602,6 +602,10 @@ export interface AppSettings {
   gptcli_fanpage_ids?: number[];
   gptcli_thread?: string;
   gptcli_size?: string;
+  news_copy_chatgpt_enabled?: boolean;
+  news_copy_chatgpt_base_url?: string;
+  news_copy_chatgpt_profile?: string;
+  has_news_copy_chatgpt_token?: boolean;
   ai_day_start?: string;
   ai_night_start?: string;
   codex_share_percent?: number;

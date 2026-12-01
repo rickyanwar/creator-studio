@@ -119,6 +119,10 @@ export default function SettingsPage() {
         nine_router_base_url: settings.nine_router_base_url ?? "",
         nine_router_model: settings.nine_router_model ?? "",
         nine_router_discussion_model: settings.nine_router_discussion_model ?? "",
+        news_copy_chatgpt_enabled: settings.news_copy_chatgpt_enabled ?? false,
+        news_copy_chatgpt_base_url: settings.news_copy_chatgpt_base_url ?? "http://172.17.0.1:8101",
+        news_copy_chatgpt_profile: settings.news_copy_chatgpt_profile ?? "kedua",
+        news_copy_chatgpt_token: "",
 
         radar_sleep_start_wib: settings.radar_sleep_start_wib ?? "",
         radar_sleep_end_wib: settings.radar_sleep_end_wib ?? "",
@@ -427,6 +431,51 @@ export default function SettingsPage() {
           {/* ────────────────── PANE: AI MODELS ────────────────── */}
           {activeTab === "ai" && (
             <div className="space-y-4">
+              <section className="rounded-[14px] border border-line bg-surface p-5 space-y-4">
+                <h2 className="text-base font-semibold text-text">News Copywriter</h2>
+                <label className="flex items-center gap-2 text-sm font-semibold text-text">
+                  <input
+                    type="checkbox"
+                    checked={form.news_copy_chatgpt_enabled === true}
+                    onChange={(e) => set("news_copy_chatgpt_enabled", e.target.checked)}
+                  />
+                  Use the secondary ChatGPT account first
+                </label>
+                <p className="text-xs text-text2">
+                  Mode 2 reuses one conversation per brand niche. 9Router handles brands without a
+                  single configured niche and requests the secondary service cannot complete.
+                </p>
+                <div className="grid gap-3 md:grid-cols-2">
+                  <label className="flex flex-col gap-1.5 text-[13px] font-semibold text-text">
+                    Copywriter profile in gpt serve
+                    <input
+                      className="h-10 px-3 rounded-[10px] border border-line bg-surface text-text text-sm font-normal"
+                      value={(form.news_copy_chatgpt_profile as string) ?? ""}
+                      onChange={(e) => set("news_copy_chatgpt_profile", e.target.value)}
+                    />
+                  </label>
+                  <label className="flex flex-col gap-1.5 text-[13px] font-semibold text-text">
+                    Secondary service URL
+                    <input
+                      className="h-10 px-3 rounded-[10px] border border-line bg-surface text-text text-sm font-normal"
+                      type="url"
+                      value={(form.news_copy_chatgpt_base_url as string) ?? ""}
+                      onChange={(e) => set("news_copy_chatgpt_base_url", e.target.value)}
+                    />
+                  </label>
+                  <label className="flex flex-col gap-1.5 text-[13px] font-semibold text-text">
+                    Secondary service token
+                    <input
+                      className="h-10 px-3 rounded-[10px] border border-line bg-surface text-text text-sm font-normal"
+                      type="password"
+                      autoComplete="new-password"
+                      placeholder={settings?.has_news_copy_chatgpt_token ? "Token saved" : "Enter token"}
+                      value={(form.news_copy_chatgpt_token as string) ?? ""}
+                      onChange={(e) => set("news_copy_chatgpt_token", e.target.value)}
+                    />
+                  </label>
+                </div>
+              </section>
               {/* 9Router Card */}
               <section className="bg-surface border border-line rounded-[14px] p-5 flex flex-col gap-3.5">
                 <div className="flex flex-wrap items-center justify-between gap-2.5">

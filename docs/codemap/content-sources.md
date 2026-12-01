@@ -17,6 +17,8 @@ Comprehensive architecture and implementation map covering content discovery, de
   3. `is_dead(model)` (`model_health.py:190`) is fail-open: returns `False` on any Redis error so fallback chain is not silently starved.
 
 ### 1.2 Multi-Tier AI Provider & Fallback Chains
+
+- **Mode 2 secondary ChatGPT**: Settings → AI → News Copywriter can opt in a dedicated gpt serve endpoint, encrypted token and matching secondary browser profile. `news_copy_thread` resolves a single configured Mode 2 gallery niche and shares that niche's conversation across brands. The service reuses the tab until ChatGPT Web displays the conversation limit. Missing or ambiguous niches, disabled settings, provider failures, malformed output and account mismatches use the existing copy chain. `ai_copy_events` logs the engine as `gptcli` under `news_copy_chatgpt` or `news_copy_retry_chatgpt`. The legacy publish-job provider enum continues to describe the 9Router/Gemini/Groq chain.
 - **Caption Generation Fallback** (`backend/app/services/ai_caption.py:330`):
    1. **Primary 9Router** (`ai_caption.py:_call_router`) uses a 75 s timeout, temperature 0.7, `max_tokens=8192`, and `max_retries=0`. It tries the preferred model, the configured default, and then `ROUTER_MODEL_FALLBACKS` in order. The list contains `FlashFast`, `ag/gemini-3.8-flash-medium`, `ag/gemini-3.8-flash-low`, `ag/gemini-3.8-flash-high`, and `cx/gpt-6-luna`. Empty replies trigger fallback. Effective IDs are deduplicated. Health filtering skips known-dead models and restores the configured chain if the filtered list is empty.
   2. **Failover to Gemini**: (`_call_gemini`, `ai_caption.py:281`) using `settings.gemini_model`. Consecutive errors increment Redis key `ai:gemini_consecutive_failures` (`ai_caption.py:70`).

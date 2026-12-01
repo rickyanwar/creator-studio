@@ -127,6 +127,11 @@ class Settings(Base):
     gptcli_fanpage_ids = Column(JSON, default=list, nullable=False, server_default="[]")
     gptcli_thread = Column(String(64), default="studio", nullable=False, server_default="studio")
     gptcli_size = Column(String(16), default="1080x1350", nullable=False, server_default="1080x1350")
+
+    news_copy_chatgpt_enabled = Column(Boolean, nullable=False, default=False, server_default="false")
+    news_copy_chatgpt_base_url = Column(String(256), nullable=False, server_default="http://172.17.0.1:8101")
+    news_copy_chatgpt_profile = Column(String(64), nullable=False, server_default="kedua")
+    news_copy_chatgpt_token_encrypted = Column(String(512), nullable=True)
     pro_poster_enabled = Column(Boolean, default=False, nullable=False, server_default="false")
     pro_poster_fanpage_ids = Column(JSON, default=list, nullable=False, server_default="[]")
     # Argon prompt polish (Mode 8): gemini-web-serve on the VPS host (Gemini web cookie client via the phone proxy).
