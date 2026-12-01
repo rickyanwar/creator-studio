@@ -6,23 +6,23 @@ Vision extracts each photo's text and decides the card type
 (news/quote/discussion). Accepted originals are retained for source-card
 rendering; rejected downloads are deleted.
 
-Facebook blocks like-counts/timestamps/captions for anyone not logged in
-(tested live, see memory feature-facebook-trending-source) — the ONLY route
-that works without an authenticated session is the `/photos` grid, which
-returns just the photo + Facebook's own AI-generated alt-text + a permalink
-containing the photo's fbid. No growth/like gating in this version (v1) —
-"new to us" (fbid not already evaluated) is the only filter.
+The public grid embeds a signed viewer image, photo ID and accessibility
+caption for each photo. Facebook keeps post captions and engagement data
+behind login.
 """
 
 import io
+import json
 import logging
 import re
 import uuid
+from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
 import httpx
+from bs4 import BeautifulSoup
 from PIL import Image
 from sqlalchemy.exc import IntegrityError
 
@@ -36,32 +36,8 @@ logger = logging.getLogger(__name__)
 _MIN_SIZE = (300, 300)
 _CANDIDATES_PER_TICK = 5
 
-# Matches a nested photo-grid entry: [![Image N[: alt text]](cdn_image_url)](permalink)
-# — the alt text group is optional (the grid's cover-photo entries sometimes
-# have no alt text at all, just "![Image N](url)"). Verified against a real
-# `/photos` grid fetch this session; re-verify against a live fetch before
-# trusting in production (see the feature's plan doc verification section).
-_PHOTO_ENTRY_RE = re.compile(
-    r"\[!\[Image\s*\d+(?::\s*([^\]]*))?\]\((https?://[^\s)\"'<>]+)\)\]\((https?://[^\s)\"'<>]+)\)",
-    re.IGNORECASE,
-)
-_FBID_RE = re.compile(r"[?&]fbid=(\d+)")
-_PHOTO_GRID_RE = re.compile(r"\]\(https?://[^)]*(?:/photos_by|[?&]sk=photos_by)\)")
-_PAGE_IMAGE_RE = re.compile(r"ctp=s820x360|cstp=mx820x360|s320x320|fb50")
-
-# The `/photos` grid embeds each photo at thumbnail size (`ctp=s206x206` —
-# ~206px, well below any usable design floor) even though the SAME CDN path
-# has a much larger rendition available at `cstp=mx<W>x<H>` (e.g. 1080x1080).
-# Stripping the `ctp=` size override makes Facebook serve that larger size
-# instead — confirmed live (2026-09-24): with `ctp` present the same URL
-# returned a 206x206/13KB image, stripped it returned the full 1080x1080/
-# 167KB image. Without this, nearly every grid candidate fails the min-size
-# floor even though a genuinely larger photo exists at the same URL.
-_CTP_SIZE_RE = re.compile(r"[?&]ctp=s\d+x\d+")
-
-
-def _upgrade_image_url(url: str) -> str:
-    return _CTP_SIZE_RE.sub("", url)
+# Crop rectangle in a CDN transform, for example c0.89.1080.1080a_dst-jpg.
+_CDN_CROP_RE = re.compile(r"(?:^|_)c\d+\.\d+\.\d+\.\d+a?(?:_|$)")
 
 
 @dataclass(frozen=True)
@@ -69,6 +45,7 @@ class FacebookPhotoCandidate:
     fbid: str
     image_url: str
     alt_text: str
+    viewer_size: tuple[int, int] | None = None
 
 
 @dataclass(frozen=True)
@@ -101,12 +78,12 @@ def _download_photo(url: str, dest_dir: Path, min_size: tuple[int, int]) -> "_Do
         img = Image.open(io.BytesIO(resp.content))
         img.load()
     except Exception as exc:
-        logger.debug("Facebook photo: download failed %s (%s)", url, exc)
+        logger.debug("Facebook photo: download failed %s (%s)", key, type(exc).__name__)
         return None
 
     min_w, min_h = min_size
     if img.width < min_w or img.height < min_h:
-        logger.debug("Facebook photo: skipping %s — %dx%d below min %dx%d", url, img.width, img.height, min_w, min_h)
+        logger.debug("Facebook photo: skipping %s — %dx%d below min %dx%d", key, img.width, img.height, min_w, min_h)
         return None
 
     dest_dir.mkdir(parents=True, exist_ok=True)
@@ -115,7 +92,7 @@ def _download_photo(url: str, dest_dir: Path, min_size: tuple[int, int]) -> "_Do
     try:
         img.convert("RGB").save(path, format="JPEG", quality=90)
     except Exception as exc:
-        logger.warning("Facebook photo: failed to save %s: %s", url, exc)
+        logger.warning("Facebook photo: failed to save %s: %s", key, exc)
         return None
 
     return _DownloadedPhoto(source_url=key, local_path=str(path), filename=filename, width=img.width, height=img.height)
@@ -186,56 +163,98 @@ def _seen_fbids(db, fanpage_id: int) -> set[str]:
 _FETCH_ATTEMPTS = 3
 
 
-def _fetch_grid_markdown(page_url: str) -> str:
-    """The `/photos` grid as markdown, via 9Router jina-reader. Each attempt
-    carries a throwaway cache-busting query param: jina otherwise keeps
-    serving a stale ~200-char "cached snapshot" with no grid in it — found
-    2026-09-25, 0/4 plain fetches of gpfansglobal returned any entries,
-    3/4 cache-busted ones returned the full grid (Facebook ignores the
-    param). Retried while the result parses to no entries at all."""
-    from app.services.image_downloader import _9router_fetch_markdown
+def _photo_grid_nodes(payload: object) -> Iterator[dict]:
+    match payload:
+        case {
+            "__typename": "TimelineAppCollectionPhotosRenderer",
+            "collection": {"pageItems": {"edges": list(edges)}},
+        }:
+            for edge in edges:
+                match edge:
+                    case {"node": {"node": {"__typename": "Photo"} as photo}}:
+                        yield photo
+        case dict():
+            for value in payload.values():
+                yield from _photo_grid_nodes(value)
+        case list():
+            for value in payload:
+                yield from _photo_grid_nodes(value)
 
-    base = _photos_url(page_url)
-    text = ""
-    for attempt in range(1, _FETCH_ATTEMPTS + 1):
-        separator = "&" if "?" in base else "?"
-        text = _9router_fetch_markdown(f"{base}{separator}_cb={uuid.uuid4().hex[:10]}", context="facebook_photo_source")
-        if _PHOTO_ENTRY_RE.search(text):
-            return text
-        logger.info("Facebook photo: %s attempt %d had no grid entries (%d chars)", base, attempt, len(text))
-    logger.warning("Facebook photo: %s returned no grid entries after %d attempts", base, _FETCH_ATTEMPTS)
-    return text
+
+def _is_viewer_cdn_url(url: str) -> bool:
+    try:
+        parsed = urlparse(url)
+        host = parsed.hostname or ""
+    except ValueError:
+        return False
+    if parsed.scheme != "https" or not (host == "fbcdn.net" or host.endswith(".fbcdn.net")):
+        return False
+    query = parse_qs(parsed.query)
+    return not any(
+        _CDN_CROP_RE.search(value)
+        for key in ("stp", "cstp", "ctp")
+        for value in query.get(key, ())
+    )
+
+
+def _parse_grid_candidates(html: str) -> list[FacebookPhotoCandidate]:
+    """Read the signed viewer image from each photo in the public grid payload."""
+    candidates = []
+    soup = BeautifulSoup(html, "lxml")
+    for script in soup.select('script[type="application/json"][data-sjs]'):
+        raw = script.string
+        if not raw or '"viewer_image"' not in raw:
+            continue
+        try:
+            payload = json.loads(raw)
+        except (ValueError, RecursionError):
+            continue
+        for photo in _photo_grid_nodes(payload):
+            match photo:
+                case {
+                    "id": str(fbid),
+                    "viewer_image": {"uri": str(url), "width": int(width), "height": int(height)},
+                }:
+                    if not re.fullmatch(r"[0-9]+", fbid) or min(width, height) <= 0 or not _is_viewer_cdn_url(url):
+                        continue
+                    alt = photo.get("accessibility_caption")
+                    candidates.append(FacebookPhotoCandidate(
+                        fbid=fbid, image_url=url, alt_text=alt.strip() if isinstance(alt, str) else "",
+                        viewer_size=(width, height),
+                    ))
+    return candidates
 
 
 def fetch_photo_candidates(
     page_url: str, limit: int = _CANDIDATES_PER_TICK, skip_fbids: set[str] | None = None,
 ) -> list[FacebookPhotoCandidate]:
-    """Fetch the page's `/photos` grid via 9Router jina-reader and parse out
-    up to `limit` photo entries (fbid + CDN image URL + alt text) whose fbid
-    isn't already in `skip_fbids` (see _seen_fbids). Filtering BEFORE the
-    limit matters: otherwise the first `limit` grid entries, once all seen,
-    would hide every newer-to-us photo further down the grid forever."""
-    skip_fbids = skip_fbids or set()
-    text = _fetch_grid_markdown(page_url)
-    grid_marker = _PHOTO_GRID_RE.search(text)
-    if grid_marker:
-        text = text[grid_marker.end():]
+    """Fetch public grid HTML via Jina and return up to `limit` unseen viewer images."""
+    from app.services.image_downloader import _9router_fetch
 
-    seen_fbids: set[str] = set()
-    out: list[FacebookPhotoCandidate] = []
-    for match in _PHOTO_ENTRY_RE.finditer(text):
-        alt_text, image_url, permalink = match.group(1) or "", match.group(2), match.group(3)
-        if not grid_marker and _PAGE_IMAGE_RE.search(image_url):
+    if limit <= 0:
+        return []
+    base = _photos_url(page_url)
+    separator = "&" if "?" in base else "?"
+    for attempt in range(1, _FETCH_ATTEMPTS + 1):
+        html = _9router_fetch(
+            f"{base}{separator}_cb={uuid.uuid4().hex[:10]}",
+            context="facebook_photo_source", response_format="html",
+        )
+        candidates = _parse_grid_candidates(html)
+        if candidates:
+            break
+        logger.info("Facebook photo: %s attempt %d had no viewer images (%d chars)", base, attempt, len(html))
+    else:
+        logger.warning("Facebook photo: %s returned no viewer images after %d attempts", base, _FETCH_ATTEMPTS)
+        return []
+
+    seen_fbids = set(skip_fbids or ())
+    out = []
+    for candidate in candidates:
+        if candidate.fbid in seen_fbids:
             continue
-        fbid_match = _FBID_RE.search(permalink)
-        if not fbid_match:
-            continue
-        fbid = fbid_match.group(1)
-        if fbid in seen_fbids or fbid in skip_fbids:
-            continue
-        seen_fbids.add(fbid)
-        image_url = _upgrade_image_url(image_url)
-        out.append(FacebookPhotoCandidate(fbid=fbid, image_url=image_url, alt_text=alt_text.strip()))
+        seen_fbids.add(candidate.fbid)
+        out.append(candidate)
         if len(out) >= limit:
             break
     return out
@@ -472,14 +491,16 @@ def build_idea_from_candidate(db, fanpage, candidate: FacebookPhotoCandidate, so
     source = db.query(FacebookPhotoSource).filter_by(id=source_id).first() if source_id else None
     direct = is_direct_photo(source)
 
-    # No photo-quality gate: only the photo's TEXT is used, and a slightly
-    # soft graphic can still be perfectly legible.
+    # Mode 6 accepts graphics with text, including as originals for reposts.
     item = _download_photo(candidate.image_url, dest_dir, _MIN_SIZE)
     if not item:
         return None
     try:
-        if int(item.width) > 1.6 * int(item.height) or int(item.height) > 1.6 * int(item.width):
-            _record_seen(db, fanpage.id, candidate, item)
+        if candidate.viewer_size and (item.width, item.height) != candidate.viewer_size:
+            logger.warning(
+                "Facebook photo: fbid=%s downloaded size %s differs from viewer size %s",
+                candidate.fbid, (item.width, item.height), candidate.viewer_size,
+            )
             return None
         return _build_downloaded_idea(db, fanpage, candidate, source_id, item, niche, s, direct=direct)
     finally:

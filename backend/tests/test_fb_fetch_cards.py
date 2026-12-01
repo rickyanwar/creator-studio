@@ -1,5 +1,6 @@
 """Offline regression checks for Mode 6 source cards and original retention."""
 
+import json
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from unittest.mock import MagicMock
@@ -30,37 +31,69 @@ def test_bad_photos_url(raw):
 
 
 def test_cache_busting_query_separator(monkeypatch):
-    fetch = MagicMock(return_value="empty")
-    monkeypatch.setattr("app.services.image_downloader._9router_fetch_markdown", fetch)
-    service._fetch_grid_markdown("https://m.facebook.com/profile.php?id=123")
+    fetch = MagicMock(return_value="<html>Login required</html>")
+    monkeypatch.setattr("app.services.image_downloader._9router_fetch", fetch)
+    assert service.fetch_photo_candidates("https://m.facebook.com/profile.php?id=123") == []
     assert fetch.call_count == 3
     assert all("?id=123&sk=photos&_cb=" in call.args[0] for call in fetch.call_args_list)
+    assert len({call.args[0] for call in fetch.call_args_list}) == 3
+    assert all(call.kwargs["response_format"] == "html" for call in fetch.call_args_list)
 
 
-@pytest.mark.parametrize("marker", [
-    "[GPFans Global's Photos](https://www.facebook.com/gpfansglobal/photos_by)",
-    "[Photos](http://www.facebook.com/gpfansglobal/photos_by)",
-    "[Photos](https://www.facebook.com/profile.php?id=123&sk=photos_by)",
-    "[Photos](https://www.facebook.com/people/Racing/123/?sk=photos_by)",
-    "",
-])
-def test_candidates_only_include_grid_photos(monkeypatch, marker):
-    before_grid = "[![Image 2](https://cdn/header.jpg)](https://www.facebook.com/photo/?fbid=104)" if marker else ""
-    markdown = f"""
-{before_grid}
-[![Image 1](https://cdn/profile.jpg?stp=cp0_dst-jpg_s320x320)](https://www.facebook.com/photo/?fbid=101)
-[![Image 3](https://cdn/cover.jpg?ctp=s820x360)](https://www.facebook.com/photo/?fbid=1387479636715902)
-[![Image 4](https://cdn/cover-large.jpg?cstp=mx820x360)](https://www.facebook.com/photo/?fbid=102)
-[![Image 5](https://cdn/profile-fb50.jpg)](https://www.facebook.com/photo/?fbid=103)
-{marker}
-[![Image 6: First post](https://cdn/first.jpg?cstp=mx1080x1080&ctp=s206x206)](https://www.facebook.com/photo/?fbid=201)
-[![Image 7: Second post](https://cdn/second.jpg?cstp=mx1080x1080&ctp=s206x206)](https://www.facebook.com/photo/?fbid=202)
-[![Image 8: Third post](https://cdn/third.jpg?cstp=mx1080x1080&ctp=s206x206)](https://www.facebook.com/photo/?fbid=203)
+def test_grid_prefers_signed_viewer_url_and_skips_unusable_photos(monkeypatch):
+    thumbnail = "https://scontent.example.fbcdn.net/grid.jpg?stp=c0.89.1080.1080a_dst-jpg_tt6&ctp=s206x206"
+    viewer = "https://scontent.example.fbcdn.net/full.jpg?stp=dst-jpg_tt6&cstp=mx1080x1920&ctp=s1080x1920&oh=signature"
+    viewer_image = {"uri": viewer, "width": 1080, "height": 1920}
+
+    def photo(fbid, rendition=viewer_image):
+        return {
+            "__typename": "Photo", "id": fbid, "viewer_image": rendition,
+            "accessibility_caption": " Race photo ",
+        }
+
+    nodes = [
+        photo("201"), photo("202", None), photo("203", {**viewer_image, "uri": thumbnail}),
+        photo("204", {**viewer_image, "uri": "https://fbcdn.net.example.com/full.jpg"}),
+        photo("205", {**viewer_image, "width": 0}), photo("206"), photo("206"), photo("207"),
+    ]
+    collection = {
+        "__typename": "TimelineAppCollectionPhotosRenderer",
+        "collection": {"pageItems": {"edges": [
+            {"node": {"node": node, "image": {"uri": thumbnail}}} for node in nodes
+        ]}},
+    }
+    payload = {"require": [["ScheduledServerJS", "handle", None, [
+        {"__bbox": {"profilePhoto": photo("100"), "style_renderer": collection}}
+    ]]]}
+    payload_json = json.dumps(payload).replace("&", r"\u0026")
+    html = f"""
+<script type="application/json" data-sjs>{{"viewer_image": invalid}}</script>
+<script type="application/json" data-sjs>{payload_json}</script>
 """
-    monkeypatch.setattr(service, "_fetch_grid_markdown", lambda page_url: markdown)
-    candidates = service.fetch_photo_candidates("gpfansglobal", limit=3)
-    assert [candidate.fbid for candidate in candidates] == ["201", "202", "203"]
-    assert all("ctp=s206x206" not in candidate.image_url for candidate in candidates)
+    fetch = MagicMock(side_effect=["<html>Login required</html>", html])
+    monkeypatch.setattr("app.services.image_downloader._9router_fetch", fetch)
+    candidates = service.fetch_photo_candidates("gpfansglobal", limit=2, skip_fbids={"201"})
+    assert [(c.fbid, c.image_url, c.alt_text, c.viewer_size) for c in candidates] == [
+        ("206", viewer, "Race photo", (1080, 1920)),
+        ("207", viewer, "Race photo", (1080, 1920)),
+    ]
+    assert fetch.call_count == 2
+
+
+def test_9router_passes_html_format(monkeypatch):
+    from app.services import image_downloader
+
+    monkeypatch.setattr("app.services.nine_router.get_nine_router_config", lambda: SimpleNamespace(
+        base_url="https://router.example/v1", api_key="test",
+    ))
+    monkeypatch.setattr(image_downloader, "_log_fetch_event", MagicMock())
+    post = MagicMock()
+    post.return_value.json.return_value = {"content": {"text": "<html/>"}}
+    monkeypatch.setattr(image_downloader.httpx, "post", post)
+    assert image_downloader._9router_fetch(
+        "https://www.facebook.com/racing/photos", context="facebook_photo_source", response_format="html",
+    ) == "<html/>"
+    assert post.call_args.kwargs["json"]["format"] == "html"
 
 
 def test_per_fanpage_and_legacy_dedup():
@@ -84,16 +117,16 @@ def test_record_seen_scopes_unique_url_per_fanpage():
 
 
 @pytest.mark.parametrize("outcome, dimensions", [
-    ("accepted", (1080, 1080)), ("accepted", (1600, 1000)), ("accepted", (1000, 1600)),
-    ("banner", (820, 360)), ("banner", (360, 820)),
-    ("banner", (1601, 1000)), ("banner", (1000, 1601)),
+    ("accepted", (1080, 1080)), ("accepted", (1920, 1080)), ("accepted", (1080, 1920)),
+    ("wrong_dimensions", (1080, 1080)),
     ("off_topic", (400, 400)), ("classify_error", (400, 400)),
     ("rewrite_error", (400, 400)), ("incomplete", (400, 400)),
 ])
 def test_download_retention(tmp_path, monkeypatch, outcome, dimensions):
     downloaded = tmp_path / "download.jpg"
     downloaded.write_bytes(b"original photo")
-    candidate = service.FacebookPhotoCandidate("123", "https://cdn/photo.jpg", "")
+    viewer_size = (1080, 1920) if outcome == "wrong_dimensions" else dimensions
+    candidate = service.FacebookPhotoCandidate("123", "https://cdn/photo.jpg", "", viewer_size)
     item = service._DownloadedPhoto(candidate.image_url, str(downloaded), downloaded.name, *dimensions)
     fp = SimpleNamespace(id=1, name="Racing", mode2_gallery_niches=[], facebook_photo_topic_filter=None)
     monkeypatch.setattr("app.config.get_settings", lambda: SimpleNamespace(storage_base_path=str(tmp_path)))
@@ -124,8 +157,8 @@ def test_download_retention(tmp_path, monkeypatch, outcome, dimensions):
     else:
         assert idea is None
         assert not retained.exists()
-    if outcome == "banner":
-        record_seen.assert_called_once_with(db, fp.id, candidate, item)
+    if outcome == "wrong_dimensions":
+        record_seen.assert_not_called()
         classifier.assert_not_called()
 
 

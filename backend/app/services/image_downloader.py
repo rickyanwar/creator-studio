@@ -227,8 +227,15 @@ def _log_fetch_event(
 def _9router_fetch_markdown(
     search_url: str, context: str = "unknown", keyword: str | None = None, niche: str | None = None,
 ) -> str:
-    """Fetch a URL through 9Router's jina-reader web-fetch and return its
-    markdown text. Raises on transport/HTTP/API error.
+    """Fetch a URL through 9Router web-fetch using the provider's default markdown format."""
+    return _9router_fetch(search_url, context=context, keyword=keyword, niche=niche)
+
+
+def _9router_fetch(
+    search_url: str, context: str = "unknown", keyword: str | None = None, niche: str | None = None,
+    *, response_format: str | None = None,
+) -> str:
+    """Fetch URL content through 9Router web-fetch. Raises on transport/HTTP/API error.
 
     `context`/`keyword`/`niche` are purely for gallery_fetch_events logging
     (see _log_fetch_event) — they don't affect the fetch itself. Every
@@ -246,6 +253,9 @@ def _9router_fetch_markdown(
 
     started = time.monotonic()
     error_message: str | None = None
+    payload = {"url": search_url, "provider": settings.gallery_fetch_provider}
+    if response_format:
+        payload["format"] = response_format
     try:
         resp = httpx.post(
             f"{base}/web/fetch",
@@ -253,7 +263,7 @@ def _9router_fetch_markdown(
                 "Authorization": f"Bearer {cfg.api_key}",
                 "Content-Type": "application/json",
             },
-            json={"url": search_url, "provider": settings.gallery_fetch_provider},
+            json=payload,
             timeout=60.0,
         )
         resp.raise_for_status()

@@ -176,14 +176,12 @@ Comprehensive architecture and implementation map covering content discovery, de
 ## 6. Mode 6: Facebook Photo Recreate
 
 ### 6.1 Sourcing & Image Scraping
-- **Public Grid Fetcher** (`backend/app/services/facebook_photo_source.py:167` `_fetch_grid_markdown`):
-  - Pulls public page `/photos` grid markdown via 9Router jina-reader with cache-busting query parameter `?_cb=...` (`facebook_photo_source.py:178`).
-  - Regex `_PHOTO_ENTRY_RE` (`facebook_photo_source.py:45`) extracts `fbid`, CDN image URL, and alt text.
-  - High-Res Upgrade: Strips `ctp=s206x206` thumbnail override (`_upgrade_image_url`, `facebook_photo_source.py:59, 63`), prompting Facebook CDN to return full 1080x1080 image.
-  - Dedup: `facebook_photo_source.py:_seen_fbids` / `_record_seen` store `GalleryImage.keyword = facebook_photo:<fanpage_id>:<fbid>` for accepted and permanent rejects; legacy `facebook_photo:<fbid>` markers still block every fanpage. Marker rows stay `is_deleted=True`, `is_used=True`, outside gallery photo selection; CDN URLs rotate, so they are not the dedup key.
-  - Download: Bypasses standard `classify_and_gate_image` since source images are meme/news graphics (`facebook_photo_source.py:86-95`).
-  - Grid boundaries: `fetch_photo_candidates` starts after the photos-grid link when present; otherwise skips cover/profile image URL patterns. Seen IDs are filtered before the candidate limit. `_photos_url` accepts page usernames, `profile.php?id=...` and `/people/<name>/<id>` URLs; `_fetch_grid_markdown` retries empty grids up to three times with a fresh cache-buster.
-  - Banner reject: `build_idea_from_candidate` records images wider or taller than a 1.6:1 ratio as seen, then removes the download.
+- **Public Grid Fetcher** (`backend/app/services/facebook_photo_source.py:fetch_photo_candidates`):
+  - Requests public `/photos` HTML via 9Router Jina Reader. `_photos_url` accepts page usernames, `profile.php?id=...` and `/people/<name>/<id>` URLs. Empty grids are retried up to three times with a fresh `_cb` query parameter.
+  - Reads only photo entries in the embedded photos collection. That excludes profile and cover photos while allowing portrait and landscape posts at their original aspect ratios.
+  - Downloads Facebook's signed `viewer_image.uri` verbatim. Grid thumbnails apply a crop rectangle that survives removal of the thumbnail-size parameter. Missing or explicitly cropped viewer images are skipped.
+  - Dedup: `_seen_fbids` / `_record_seen` store `GalleryImage.keyword = facebook_photo:<fanpage_id>:<fbid>` for accepted and permanent rejects. Legacy `facebook_photo:<fbid>` markers still block every fanpage. Marker rows stay `is_deleted=True`, `is_used=True`, outside gallery photo selection. Seen IDs are filtered before the candidate limit.
+  - Download: Bypasses the standard `classify_and_gate_image` because Mode 6 accepts graphics with text. When the downloaded dimensions differ from the viewer metadata, the temporary file is removed and the photo remains unseen for retry.
 
 ### 6.2 Vision Classification & Filtering
 - **Classifier** (`backend/app/services/facebook_content_classifier.py:110` `classify_facebook_photo`):
@@ -329,7 +327,7 @@ Cleanup keeps media while an active `viral_only` link still waits for Radar with
 | **5 (Pin)** | Vision cannot identify subject or verify description | Candidate dropped, unlinked | `backend/app/services/pinterest_source.py:218-220` |
 | **6 (FB)** | Vision classifies photo as `"other"` | Candidate discarded | `backend/app/services/facebook_content_classifier.py:16, 90-91` |
 | **6 (FB)** | `topic_filter` active and `on_topic` is not `True` | Candidate discarded (fail-closed) | `backend/app/services/facebook_content_classifier.py:106, 135` |
-| **6 (FB)** | Banner aspect ratio exceeds 1.6:1 in either direction | Recorded seen; download removed | `backend/app/services/facebook_photo_source.py:build_idea_from_candidate` |
+| **6 (FB)** | Downloaded image dimensions differ from viewer metadata | Temporary file removed. Photo stays unseen for retry. | `backend/app/services/facebook_photo_source.py:build_idea_from_candidate` |
 | **6 (FB)** | Quote ends with separator punctuation or connector word / is empty | Candidate discarded | `backend/app/services/facebook_photo_source.py:is_incomplete_quote` |
 | **7 (YT)** | Video is Short, or channel video $> \text{max\_age}$ | Video skipped during discovery | `backend/app/tasks/yt_clip.py:88-91` |
 | **7 (YT)** | Pending idea queue $\ge 2 \times \text{daily\_count}$ | Video analysis deferred | `backend/app/tasks/yt_clip.py:389-390` |
@@ -364,6 +362,6 @@ Cleanup keeps media while an active `viral_only` link still waits for Radar with
 7. `backend/app/tasks/news_copywriter.py:31` - Breaking news fanout stagger is shortened to 5-90s compared to the normal 60-1500s stagger.
 8. `backend/app/tasks/discussion.py:402` - Mode 4 general-knowledge hot-take claims undergo an independent cross-check on Groq after passing primary router fact-checking.
 9. `backend/app/tasks/pinterest.py:67` - Mode 5 idea consumption has a catch-up loop capped at 3 ideas per tick to recover from bursty survival rates.
-10. `backend/app/services/facebook_photo_source.py:63` - Facebook photo scraping regex strips "ctp=s206x206" to force Facebook CDN to serve high-resolution 1080x1080 images.
+10. `backend/app/services/facebook_photo_source.py:_parse_grid_candidates` reads Facebook's signed viewer URL from the grid HTML. The former thumbnail-size upgrade preserved the grid crop.
 11. `backend/app/tasks/yt_clip.py:389` - YouTube video analysis is dispatched only on demand when pending ideas fall below 2x daily count.
 12. `backend/app/tasks/gallery_downloader.py:406` - When a gallery keyword at its 500 ceiling enters its event window, it soft-deletes its 30 oldest photos to make room for race weekend photos.
