@@ -18,7 +18,7 @@ from app.services.f1_drivers import get_driver
 from app.services.visual_sourcing import plan_photos, decision_photo_keys
 from app.services.layout_chooser import choose_layout
 from app.services.visual_engine import (
-    GenerationRequest, generate_ex, GenerationResult, VisualEngineError,
+    GenerationRequest, generate_ex, GenerationResult, NoAllowedEngine, VisualEngineError,
     build_inset_prompt, build_solo_prompt, build_action_prompt, build_team_radio_prompt, build_whatif_inset_prompt
 )
 from app.services.visual_qa import check_generated, radio_text_matches
@@ -60,6 +60,7 @@ class RedesignResult:
     mood: str = 'neutral'   # from PostAnalysis.mood; used in run.json / SUMMARY
     engine: str | None = None       # "chatgpt" | "codex" | "codex_fallback"; None when no AI image was used
     engine_note: str = ""           # short reason shown as a tooltip, e.g. "ChatGPT rejected by face check (sface 0.19 < 0.25)"
+    engine_unavailable: bool = False
 
 _VISUAL_REFS_DIR = Path(__file__).resolve().parent.parent / "assets" / "visual_refs"
 
@@ -397,8 +398,9 @@ def redesign_card(
                 refs.append(plan.extra[1].path)
                 second_car_desc = analysis.secondary
                 
+            driver_name = driver.full_name or driver.surname
             prompt = build_team_radio_prompt(
-                name=driver.full_name or driver.surname,
+                name=driver_name,
                 number=str(driver.number),
                 colour=driver.team_colour,
                 logo_desc=f"{driver.team_name} logo",
@@ -500,7 +502,7 @@ def redesign_card(
         expected_header = ()
         if layout == 'team_radio' and driver:
             expected_lines = tuple(t for who, t in analysis.radio_lines)
-            expected_header = (driver.name.upper(), f"#{driver.number}")
+            expected_header = (driver_name.upper(), f"#{driver.number}")
 
         req = GenerationRequest(
             layout=layout,
@@ -512,7 +514,11 @@ def redesign_card(
             res = generate_ex(db, req, timeout=300, fanpage_id=fanpage.id)
         except VisualEngineError as e:
             problems.append(f"VisualEngineError: {str(e)}")
-            return RedesignResult(ok=False, layout=layout, image_path=None, image_url=None, final_text_rendered_by='template', notes=notes, problems=problems, content_type=analysis.type, mood=analysis.mood)
+            return RedesignResult(
+                ok=False, layout=layout, image_path=None, image_url=None, final_text_rendered_by='template',
+                notes=notes, problems=problems, content_type=analysis.type, mood=analysis.mood,
+                engine_unavailable=isinstance(e, NoAllowedEngine),
+            )
         # VisualEngineDeferred is NOT caught here on purpose: render_ig_recreate defers the job (night).
 
         gen_bytes = res.image

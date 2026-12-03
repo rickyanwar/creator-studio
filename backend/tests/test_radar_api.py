@@ -1,4 +1,5 @@
 import pytest
+from datetime import datetime
 from fastapi.testclient import TestClient
 from unittest.mock import MagicMock
 from app.main import app
@@ -68,6 +69,29 @@ def test_radar_accounts_auth_required():
     client = TestClient(app)
     res = client.get("/radar/accounts")
     assert res.status_code in (401, 403)
+
+
+def test_radar_stories_do_not_report_an_ai_failure_for_a_completed_template(client):
+    from app.models.publish_jobs import PublishJob, PublishJobStatus
+    from app.models.radar import RadarStory, RadarStoryDecision
+
+    decision = RadarStoryDecision(
+        id=1, fanpage_id=2, rule="confirmed", status="created", shadow=False,
+        publish_job_id=3, preview_status="failed", preview_error="no engine available",
+        publish_job=PublishJob(id=3, status=PublishJobStatus.published, design_engine="template"),
+    )
+    story = RadarStory(
+        id=4, first_seen_at=datetime(2026, 12, 2), last_member_at=datetime(2026, 12, 2),
+        member_count=1, distinct_accounts=1, heat_score=1, status="triggered", decisions=[decision],
+    )
+    app.dependency_overrides[get_db] = lambda: FakeDB(query_data=[story])
+    response = client.get("/radar/stories")
+
+    assert response.status_code == 200
+    data = response.json()[0]["decisions"][0]
+    assert data["preview_status"] == "done"
+    assert data["preview_error"] is None
+    assert decision.preview_error == "no engine available"
 
 def test_radar_accounts_crud(client):
     # GET

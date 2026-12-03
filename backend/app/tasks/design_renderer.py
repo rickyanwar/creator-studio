@@ -1693,7 +1693,7 @@ PHOTO_CHECK_RETRY_MINUTES = 10
 
 
 def _defer_job(db, job, exc) -> None:
-    """Night deferral (gpt-cli plan B10): no image engine may run until exc.until. Back to pending_design;
+    """Wait until exc.until before rendering again. Back to pending_design;
     render_pending_designs dispatches it again after design_not_before. Does not use a Celery retry."""
     from app.models.publish_jobs import PublishJobStatus
     job.status = PublishJobStatus.pending_design

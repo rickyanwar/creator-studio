@@ -12,6 +12,7 @@ headless renderer, then publishes like a news design job.
 import base64
 import logging
 import uuid
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import httpx
@@ -27,6 +28,8 @@ logger = logging.getLogger(__name__)
 settings = get_settings()
 
 _RENDER_TIMEOUT = 120.0
+_RADAR_ENGINE_RECHECK = timedelta(minutes=30)
+_RADAR_ENGINE_WAIT_WITHOUT_SHELF = timedelta(hours=6)
 
 
 import re
@@ -179,7 +182,6 @@ def recreate_post_for_fanpage(self, post_id: int, fanpage_id: int, radar_decisio
             return
         # Reserve before classification, title rewriting, or caption generation.
         if decision is None:
-            from datetime import datetime, timezone
             lane_slot = reserve_lane_slot(db, fanpage_id, "ig", datetime.now(timezone.utc))
             if lane_slot is None:
                 logger.info("IG-recreate: post %d skipped for group lane %d — daily IG cap reached", post_id, fanpage_id)
@@ -551,13 +553,44 @@ def _render_ig_edit(db, job, post, fanpage, link):
     job.last_error = None
     decision = db.query(RadarStoryDecision).filter_by(publish_job_id=job.id).first()
     if decision:
-        decision.preview_status = "done"
-        decision.preview_error = None
+        _mark_radar_rendered(decision)
     db.commit()
     from app.services.fb_share.group_jobs import is_group_only
     if fanpage.publish_mode == PublishMode.auto or is_group_only(db, job.id):
         from app.tasks.publisher import publish_job
         publish_job.delay(job.id)
+
+
+def _radar_engine_deadline(job, decision):
+    from app.services.radar_time import to_naive_utc
+
+    if decision.story and decision.story.expires_at:
+        return to_naive_utc(decision.story.expires_at)
+    return to_naive_utc(job.created_at) + _RADAR_ENGINE_WAIT_WITHOUT_SHELF
+
+
+def _defer_radar_engine_job(db, job, decision) -> bool:
+    from app.services.visual_engine import VisualEngineDeferred
+    from app.tasks.design_renderer import _defer_job
+
+    now = datetime.now(timezone.utc)
+    deadline = _radar_engine_deadline(job, decision).replace(tzinfo=timezone.utc)
+    if now >= deadline:
+        return False
+    decision.preview_status = "deferred"
+    decision.preview_error = None
+    _defer_job(db, job, VisualEngineDeferred(min(now + _RADAR_ENGINE_RECHECK, deadline), "no image engine available"))
+    return True
+
+
+def _mark_radar_rendered(decision):
+    from app.models.radar import DecisionStatus
+
+    if decision.status != DecisionStatus.CREATED:
+        decision.status = DecisionStatus.CREATED
+        decision.reason = None
+    decision.preview_status = "done"
+    decision.preview_error = None
 
 
 @celery_app.task(name="app.tasks.ig_recreate.render_ig_recreate", bind=True, max_retries=2, soft_time_limit=1260, time_limit=1320)
@@ -568,6 +601,8 @@ def render_ig_recreate(self, job_id: int):
         from app.models.target_fanpages import TargetFanpage, PublishMode
         from app.models.posts import Post
         from app.models.design_templates import DesignTemplate
+        from app.models.radar import RadarStoryDecision, DecisionStatus
+        from app.services.radar_time import utcnow_naive
 
         # Atomic claim: pending_design -> rendering (see design_renderer.render_design
         # for why — prevents the same job being rendered/published twice).
@@ -585,6 +620,18 @@ def render_ig_recreate(self, job_id: int):
             return
 
         job = db.query(PublishJob).filter_by(id=job_id).first()
+        decision = db.query(RadarStoryDecision).filter_by(publish_job_id=job.id).first()
+        waiting_for_engine = decision is not None and decision.preview_status == "deferred"
+        if waiting_for_engine and utcnow_naive() >= _radar_engine_deadline(job, decision):
+            job.status = PublishJobStatus.skipped
+            job.design_not_before = None
+            job.last_error = "Radar story expired while waiting for an image engine"
+            decision.status = DecisionStatus.SKIPPED_STALE
+            decision.reason = job.last_error
+            decision.preview_status = "skipped"
+            decision.preview_error = None
+            db.commit()
+            return
         job.design_not_before = None
 
         fanpage = db.query(TargetFanpage).filter_by(id=job.fanpage_id).first()
@@ -606,10 +653,9 @@ def render_ig_recreate(self, job_id: int):
             db.commit()
             return
 
-        from app.models.radar import RadarStoryDecision, DecisionStatus
-        decision = db.query(RadarStoryDecision).filter_by(publish_job_id=job.id).first()
         if decision:
             decision.preview_status = "running"
+            decision.preview_error = None
             db.commit()
 
         from app.tasks.design_renderer import clean_title_for_render, clear_template_text_objects
@@ -644,6 +690,7 @@ def render_ig_recreate(self, job_id: int):
         effective_engine = resolve_effective_engine(fanpage, link)
 
         ai_attempted = False
+        engine_unavailable = False
         if effective_engine in ('chatgpt', 'auto', 'gflow'):
             ai_attempted = True
             if effective_engine == 'gflow':
@@ -655,6 +702,10 @@ def render_ig_recreate(self, job_id: int):
                 res = redesign_card(db, post=post, fanpage=fanpage, job=job, decision=decision, pre_analysis=pre_analysis)
             except VisualEngineDeferred as exc:
                 from app.tasks.design_renderer import _defer_job
+                if decision:
+                    decision.preview_status = "deferred"
+                    deadline = _radar_engine_deadline(job, decision).replace(tzinfo=timezone.utc)
+                    exc = VisualEngineDeferred(min(exc.until, deadline), exc.reason)
                 _defer_job(db, job, exc)
                 return
             except Exception as e:
@@ -669,9 +720,9 @@ def render_ig_recreate(self, job_id: int):
                 res_note = getattr(res, "engine_note", "") or None
                 job.design_engine_note = res_note[:200] if res_note else None
                 job.status = PublishJobStatus.pending_publish
+                job.last_error = None
                 if decision:
-                    decision.preview_status = "done"
-                    decision.preview_error = None
+                    _mark_radar_rendered(decision)
                 db.commit()
                 logger.info("IG-recreate: job %d AI design ready (%s)", job_id, job.design_engine)
 
@@ -683,9 +734,12 @@ def render_ig_recreate(self, job_id: int):
             else:
                 short_err = "; ".join(res.problems)[:200]
                 job.last_error = f"Redesign failed: {short_err}"
+                engine_unavailable = res.engine_unavailable
                 
                 # If "other", there is no safe fallback
                 ctype_is_other = (res.content_type == 'other') or (res.content_type is None and decision and decision.story and decision.story.content_hint == 'other')
+                if decision and ctype_is_other and engine_unavailable and _defer_radar_engine_job(db, job, decision):
+                    return
                 if ctype_is_other:
                     if decision:
                         decision.status = DecisionStatus.FAILED
@@ -758,6 +812,8 @@ def render_ig_recreate(self, job_id: int):
                     decision.used_photo_key = f"{decision.used_photo_key}|{path}" if decision.used_photo_key else path
                     db.commit()
             elif decision:
+                if engine_unavailable and _defer_radar_engine_job(db, job, decision):
+                    return
                 # No photo found -> left in "needs manual image" (pending_design) state,
                 # but instruction says "decision skipped_no_distinct_photo" and job left in pending_design.
                 job.status = PublishJobStatus.pending_design
@@ -827,6 +883,8 @@ def render_ig_recreate(self, job_id: int):
         job.design_engine_note = "AI image failed → template" if ai_attempted else None
         job.status = PublishJobStatus.pending_publish
         job.last_error = None
+        if decision:
+            _mark_radar_rendered(decision)
         db.commit()
         logger.info("IG-recreate: job %d rendered → %s (%d bytes)", job_id, filename, len(png))
 

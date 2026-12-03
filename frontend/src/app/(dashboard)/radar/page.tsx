@@ -372,6 +372,10 @@ export default function RadarPage() {
                               <p className="text-[11px] text-text2 leading-snug">{d.reason}</p>
                             )}
 
+                            {d.preview_status === "deferred" && (
+                              <p className="text-[11px] text-text2">Waiting for an image engine</p>
+                            )}
+
                             {d.preview_error && (
                               <p className="text-[11px] text-bad bg-bad-soft p-1 rounded border border-bad/20">
                                 {d.preview_error}

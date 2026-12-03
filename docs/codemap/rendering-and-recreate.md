@@ -238,7 +238,9 @@ Template resolution (`design_images.py:resolve_template`, called by all tasks):
   - In `speaker_design.compose_speaker_design(..., content_kind="news"|"facebook")`, mode QA enables ChatGPT identity checking and the Codex `identity_score ≥ 0.40` gate; QA off bypasses both generated-result gates.
 - **Night deferral**: `VisualEngineDeferred` propagates out of `redesign_card` / `compose_speaker_design`. The tasks call `design_renderer._defer_job`, which sets `pending_design` plus `publish_jobs.design_not_before`, with no Celery retry and no long ETA.
   - `render_pending_designs` skips jobs whose `design_not_before` is in the future, and re-dispatches deferred `ig_recreate` jobs (queue `visual`) once the time passes.
+  - Viral Radar keeps the immediate template fallback when a verified distinct photo is available. When no image engine could run and the fallback cannot render, it rechecks after 30 minutes, bounded by the story's expiration or six hours from job creation when there is no expiration. Expired deferred jobs are skipped. Jobs with no verified photo for other reasons still require manual review.
   - A manual IG preview fails fast instead of waiting.
+  - Radar reports a successful template fallback as complete, including existing completed template jobs whose stored preview still reports the AI attempt's error.
 - **Queue**: `engine_router.render_queue_for(db, fanpage, "news"|"facebook"|"instagram", visual_engine_override=...)` returns `"visual"` when gpt-cli applies and the effective toggle is `chatgpt`. Facebook uses the explicit per-source override (§5c). Otherwise the old queue is kept (visual-routed news is dispatched by the fair queue §5b rather than direct enqueue).
 
 ### AI Card Redesign Pipeline (`services/redesign_pipeline.py`)

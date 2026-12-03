@@ -5,6 +5,11 @@ import pytest
 def no_group_jobs(monkeypatch):
     monkeypatch.setattr("app.services.fb_share.group_jobs.is_group_only", lambda *args: False)
 from unittest.mock import patch, MagicMock, mock_open
+from app.models.design_templates import DesignTemplate
+from app.models.posts import Post
+from app.models.publish_jobs import PublishJob
+from app.models.radar import RadarStoryDecision
+from app.models.target_fanpages import TargetFanpage
 from app.tasks.design_renderer import render_design
 from app.tasks.ig_recreate import render_ig_recreate, _build_quote_attribution
 
@@ -68,6 +73,24 @@ def test_design_renderer_untouched(mock_resolve, mock_select, mock_session, mock
 
 # ── Mode 3 plain path — template_json must NOT be mutated ─────────────────────
 
+def _mock_ig_render_queries(db, job, template, decision=None):
+    rows = {
+        PublishJob: job,
+        TargetFanpage: MagicMock(visual_engine="default"),
+        Post: MagicMock(image_local_paths=["path"]),
+        DesignTemplate: template,
+        RadarStoryDecision: decision,
+    }
+
+    def query(model):
+        result = MagicMock()
+        result.filter.return_value.update.return_value = 1
+        result.filter_by.return_value.first.return_value = rows.get(model)
+        return result
+
+    db.query.side_effect = query
+
+
 @patch('app.tasks.ig_recreate.httpx.post')
 @patch('app.services.design_images.prepare_design_images')
 @patch('app.tasks.ig_recreate.SessionLocal')
@@ -91,23 +114,10 @@ def test_live_mode3_payload_unchanged(mock_resolve, mock_source, mock_session, m
         canvas_height=1000,
     )
 
-    call_count = 0
-
-    def fake_first(*args, **kwargs):
-        nonlocal call_count
-        call_count += 1
-        if call_count == 1: return mock_job
-        if call_count == 2: return MagicMock(name="Fanpage", visual_engine="default")
-        if call_count == 3: return MagicMock(image_local_paths=["path"])  # post
-        if call_count == 4: return MagicMock(
-            template_json={"objects": [{"placeholderRole": "title", "titleAccentColor": "#OLD"}]},
-            category="news", canvas_height=1000,
-        )  # template
-        if call_count == 5: return None  # decision
-        return None
-
-    db.query.return_value.filter.return_value.update.return_value = 1
-    db.query.return_value.filter_by.return_value.first.side_effect = fake_first
+    _mock_ig_render_queries(db, mock_job, MagicMock(
+        template_json={"objects": [{"placeholderRole": "title", "titleAccentColor": "#OLD"}]},
+        category="news", canvas_height=1000,
+    ))
 
     mock_source.return_value = ("data:image/png;base64,123", "path")
     tj = {"objects": [{"placeholderRole": "title", "titleAccentColor": "#OLD"}]}
@@ -153,25 +163,10 @@ def test_radar_mode3_uses_fanpage_template_no_mutation(
 
     fanpage_tpl = {"objects": [{"placeholderRole": "title", "titleAccentColor": "#FANPAGE_COLOR"}]}
 
-    mock_decision = MagicMock()
-
-    call_count = 0
-
-    def fake_first(*args, **kwargs):
-        nonlocal call_count
-        call_count += 1
-        if call_count == 1: return mock_job
-        if call_count == 2: return MagicMock(name="Fanpage", visual_engine="default")
-        if call_count == 3: return MagicMock(image_local_paths=["path"])  # post
-        if call_count == 4: return MagicMock(
-            template_json=fanpage_tpl,
-            category="quote", canvas_height=1000,
-        )  # template resolved by design_template_id
-        if call_count == 5: return mock_decision  # decision
-        return None
-
-    db.query.return_value.filter.return_value.update.return_value = 1
-    db.query.return_value.filter_by.return_value.first.side_effect = fake_first
+    _mock_ig_render_queries(
+        db, mock_job, MagicMock(template_json=fanpage_tpl, category="quote", canvas_height=1000),
+        decision=RadarStoryDecision(id=1, status="created"),
+    )
 
     mock_source.return_value = ("data:image/png;base64,123", "path")
     tj = {"objects": [{"placeholderRole": "title", "titleAccentColor": "#FANPAGE_COLOR"}]}

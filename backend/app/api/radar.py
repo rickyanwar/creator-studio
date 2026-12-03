@@ -5,12 +5,20 @@ from typing import Optional
 from datetime import datetime, timedelta, timezone
 
 from app.api.deps import CurrentUser, DB
+from app.models.publish_jobs import PublishJob, PublishJobStatus
 from app.models.radar import RadarAccount, RadarStory, RadarStoryDecision
 from app.models.target_fanpages import TargetFanpage
 from app.services.fb_share.lanes import lane_fanpage_ids
 from app.schemas.radar import RadarAccountCreate, RadarAccountUpdate, RadarAccountOut, RadarStoryOut
 
 router = APIRouter(prefix="/radar", tags=["radar"])
+
+_RENDERED_JOB_STATES = {
+    PublishJobStatus.pending_review,
+    PublishJobStatus.pending_publish,
+    PublishJobStatus.publishing,
+    PublishJobStatus.published,
+}
 
 @router.get("/accounts", response_model=list[RadarAccountOut])
 def list_accounts(db: DB, _: CurrentUser, niche: Optional[str] = None):
@@ -103,7 +111,10 @@ def list_stories(
 ):
     q = db.query(RadarStory).options(
         joinedload(RadarStory.posts),
-        joinedload(RadarStory.decisions).joinedload(RadarStoryDecision.fanpage)
+        joinedload(RadarStory.decisions).joinedload(RadarStoryDecision.fanpage),
+        joinedload(RadarStory.decisions).joinedload(RadarStoryDecision.publish_job).load_only(
+            PublishJob.design_engine, PublishJob.status
+        ),
     )
     if niche:
         q = q.filter(RadarStory.niche == niche)
@@ -128,6 +139,13 @@ def list_stories(
             
         decisions = []
         for d in s.decisions:
+            job = d.publish_job
+            completed_template = (
+                d.preview_status == "failed"
+                and job is not None
+                and job.design_engine == "template"
+                and job.status in _RENDERED_JOB_STATES
+            )
             decisions.append({
                 "id": d.id,
                 "fanpage_id": d.fanpage_id,
@@ -139,8 +157,8 @@ def list_stories(
                 "reason": d.reason,
                 "publish_job_id": d.publish_job_id,
                 "preview_image_path": d.preview_image_path,
-                "preview_status": getattr(d, 'preview_status', None),
-                "preview_error": getattr(d, 'preview_error', None)
+                "preview_status": "done" if completed_template else d.preview_status,
+                "preview_error": None if completed_template else d.preview_error,
             })
             
         result.append({

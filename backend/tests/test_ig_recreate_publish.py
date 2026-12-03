@@ -1,5 +1,6 @@
 import builtins
 import os
+from datetime import datetime, timedelta, timezone
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -29,13 +30,14 @@ SQLiteTypeCompiler.visit_ARRAY = lambda self, type_, **kw: "TEXT"
 from app.models.design_templates import DesignTemplate
 from app.models.posts import Post
 from app.models.publish_jobs import ContentType, PublishJob, PublishJobStatus
+from app.models.radar import DecisionStatus, RadarStory, RadarStoryDecision
 from app.models.target_fanpages import PublishMode, TargetFanpage
 from app.services.redesign_pipeline import RedesignResult
 from app.tasks.ig_recreate import render_ig_recreate
 from app.tasks.publisher import recover_stuck_auto_publishes
 
 
-def _setup_ig_recreate_mock(db, job, fanpage, post, template):
+def _setup_ig_recreate_mock(db, job, fanpage, post, template, decision=None):
     def mock_query(model):
         m = MagicMock()
         if model == PublishJob:
@@ -47,11 +49,75 @@ def _setup_ig_recreate_mock(db, job, fanpage, post, template):
             m.filter_by.return_value.first.return_value = post
         elif model == DesignTemplate:
             m.filter_by.return_value.first.return_value = template
+        elif model == RadarStoryDecision:
+            m.filter_by.return_value.first.return_value = decision
         else:
             m.filter_by.return_value.first.return_value = None
         return m
 
     db.query.side_effect = mock_query
+
+
+@pytest.mark.parametrize("photo_available, expired, content_type", [
+    (True, False, "news"),
+    (False, False, "news"),
+    (False, False, "other"),
+    (False, True, "news"),
+])
+def test_radar_render_when_no_image_engine_can_run(tmp_path, photo_available, expired, content_type):
+    now = datetime.now(timezone.utc).replace(tzinfo=None)
+    job = PublishJob(id=701, fanpage_id=1, post_id=1, design_template_id=1, created_at=now,
+                     content_type=ContentType.ig_recreate, design_title="Test IG Headline",
+                     status=PublishJobStatus.pending_design)
+    fanpage = TargetFanpage(id=1, name="Radar Page", visual_engine="chatgpt", publish_mode=PublishMode.manual_review)
+    photo = tmp_path / "post.jpg"
+    photo.write_bytes(b"source")
+    post = Post(id=1, image_local_paths=[str(photo)])
+    decision = RadarStoryDecision(
+        id=1, status=DecisionStatus.CREATED,
+        story=RadarStory(expires_at=now + timedelta(hours=-1 if expired else 2)),
+        preview_status="deferred" if expired else "failed", preview_error="old error",
+    )
+    if expired:
+        job.design_not_before = now - timedelta(minutes=1)
+    db = MagicMock()
+    _setup_ig_recreate_mock(db, job, fanpage, post, DesignTemplate(id=1, template_json={"objects": []}), decision)
+    source = ("data:image/jpeg;base64,eA==", str(photo)) if photo_available else (None, None)
+    unavailable = RedesignResult(
+        ok=False, layout="solo", image_path=None, image_url=None, final_text_rendered_by="template",
+        notes=[], problems=["no engine available"], content_type=content_type, engine_unavailable=True,
+    )
+    with patch("app.tasks.ig_recreate.SessionLocal", return_value=db), \
+         patch("app.tasks.ig_recreate.settings.storage_base_path", str(tmp_path)), \
+         patch("app.services.redesign_pipeline.redesign_card", return_value=unavailable) as ai, \
+         patch("app.services.design_images.source_news_main", return_value=source) as source_photo, \
+         patch("app.services.design_images.prepare_design_images", return_value=({"objects": []}, {})), \
+         patch("app.tasks.ig_recreate.httpx.post") as renderer, \
+         patch("app.tasks.publisher.publish_job.delay") as publish:
+        renderer.return_value.content = b"rendered"
+        render_ig_recreate(701)
+
+    publish.assert_not_called()
+    if expired or content_type == "other":
+        source_photo.assert_not_called()
+    if photo_available:
+        assert job.status == PublishJobStatus.pending_publish
+        assert job.design_engine == "template"
+        assert decision.preview_status == "done"
+        assert decision.preview_error is None
+        renderer.assert_called_once()
+    elif expired:
+        assert job.status == PublishJobStatus.skipped
+        assert decision.status == DecisionStatus.SKIPPED_STALE
+        ai.assert_not_called()
+        renderer.assert_not_called()
+    else:
+        assert job.status == PublishJobStatus.pending_design
+        assert now < job.design_not_before < decision.story.expires_at
+        assert decision.status == DecisionStatus.CREATED
+        assert decision.preview_status == "deferred"
+        assert decision.preview_error is None
+        renderer.assert_not_called()
 
 
 def test_render_ig_recreate_ai_success_auto_publishes(caplog):
