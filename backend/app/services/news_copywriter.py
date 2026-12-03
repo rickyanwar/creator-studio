@@ -768,7 +768,8 @@ def news_copy_thread(fanpage) -> str | None:
 def _generate_news_with_fallback(
     prompt: str, force_provider: AIProviderName | None, *, fanpage, article, context: str,
     endpoint: GptcliTextEndpoint | None, thread: str | None,
-) -> tuple[tuple[str, bool, str, str, str], AIProviderName | None]:
+    parse_fn=_parse_news_copy, invalid_output_reason: str = "invalid_news_copy",
+):
     if endpoint is not None and thread is not None and force_provider is None:
         import time
         from app.services.gptcli_client import generate_text
@@ -782,9 +783,9 @@ def _generate_news_with_fallback(
         new_story = "Write only about the current article using its current brand instructions. Ignore earlier stories and outputs.\n\n"
         try:
             reply = generate_text(endpoint, new_story + prompt, news_thread=thread, max_wait_s=240)
-            result = _parse_news_copy(reply.text)
+            result = parse_fn(reply.text)
         except (PolishUnavailable, ValueError, TypeError, AttributeError) as exc:
-            reason = exc.kind if isinstance(exc, PolishUnavailable) else "invalid_news_copy"
+            reason = exc.kind if isinstance(exc, PolishUnavailable) else invalid_output_reason
             _log_ai_copy_event(
                 **event, outcome="failed", final_provider=None, error_message=reason,
                 latency_ms=int((time.monotonic() - start) * 1000),
@@ -797,7 +798,7 @@ def _generate_news_with_fallback(
             # PublishJob.ai_provider_used is a legacy enum. The event stores the actual engine.
             return result, None
     return _generate_with_fallback(
-        prompt, _parse_news_copy, force_provider, context=context,
+        prompt, parse_fn, force_provider, context=context,
         fanpage_id=fanpage.id, article_id=article.id,
     )
 

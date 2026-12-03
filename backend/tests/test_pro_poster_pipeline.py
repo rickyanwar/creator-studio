@@ -15,6 +15,13 @@ import pytest
 @pytest.fixture(autouse=True)
 def no_group_jobs(monkeypatch):
     monkeypatch.setattr("app.services.fb_share.group_jobs.is_group_only", lambda *args: False)
+
+
+@pytest.fixture(autouse=True)
+def no_live_poster_concept(monkeypatch):
+    monkeypatch.setattr("app.services.pro_poster.concept.build_concept", lambda *args, **kwargs: None)
+
+
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 

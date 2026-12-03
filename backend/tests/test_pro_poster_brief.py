@@ -14,12 +14,84 @@ from app.services.pro_poster.brief import (
     resolve_badge,
 )
 from app.services.pro_poster.types import EventContext, PosterBrief, Subject
+from app.services.gptcli_client import GptcliTextEndpoint
 
 
 def _make_mock_generate(canned_raw: str):
-    def _mock(prompt, parse_fn, **kwargs):
+    def _mock(prompt, parse_fn, force_provider=None, **kwargs):
         return parse_fn(canned_raw), "router"
     return _mock
+
+
+def test_article_brief_uses_dedicated_cli_and_reuses_facts_across_brands(monkeypatch):
+    endpoint = GptcliTextEndpoint("http://free-cli:8101", "token", "kedua")
+    monkeypatch.setattr("app.services.pro_poster.brief.get_news_copy_endpoint", mock.Mock(return_value=endpoint))
+    generate = mock.Mock(return_value=SimpleNamespace(text='{"series":"Formula 1","year":2026}'))
+    monkeypatch.setattr("app.services.gptcli_client.generate_text", generate)
+    store = {}
+    cache = mock.MagicMock()
+    cache.get.side_effect = store.get
+
+    def set_once(key, data, *, nx, ex):
+        assert nx and ex > 0
+        if key in store:
+            return False
+        store[key] = data
+        return True
+
+    cache.set.side_effect = set_once
+    monkeypatch.setattr("app.services.pro_poster.brief._brief_cache", lambda: cache)
+    log = mock.Mock()
+    monkeypatch.setattr("app.services.news_copywriter._log_ai_copy_event", log)
+    article = SimpleNamespace(id=42, scraped_title="Formula 1 at Monza", scraped_content="The race was held at Monza.")
+    brand = SimpleNamespace(id=1, mode2_gallery_niches=["F1"])
+    other = SimpleNamespace(id=2, mode2_gallery_niches=["Formula 1"])
+    first = build_brief(SimpleNamespace(id=11, design_title="Brand-specific headline"), article, brand, db=object())
+    second = build_brief(SimpleNamespace(id=12, design_title="Andere Überschrift"), article, other, db=object())
+
+    assert first.event == second.event
+    assert (first.job_id, second.job_id) == (11, 12)
+    generate.assert_called_once()
+    cfg, prompt = generate.call_args.args
+    assert cfg is endpoint
+    assert generate.call_args.kwargs["news_thread"] == "news-copy-brieff1"
+    assert "Formula 1 at Monza" in prompt
+    assert "Brand-specific headline" not in prompt
+    assert log.call_args.kwargs["context"] == "pro_poster_brief_chatgpt"
+    assert log.call_args.kwargs["final_provider"] == "gptcli"
+
+    article.scraped_content = "The race was held at Zandvoort."
+    build_brief(SimpleNamespace(id=13), article, brand, db=object())
+    assert generate.call_count == 2
+
+
+def test_article_brief_falls_back_when_free_cli_is_unavailable(monkeypatch):
+    from redis.exceptions import ConnectionError
+
+    from app.services.prompt_polish import PolishUnavailable
+
+    endpoint = GptcliTextEndpoint("http://free-cli:8101", "token", "kedua")
+    monkeypatch.setattr("app.services.pro_poster.brief.get_news_copy_endpoint", mock.Mock(return_value=endpoint))
+    monkeypatch.setattr(
+        "app.services.gptcli_client.generate_text",
+        mock.Mock(side_effect=PolishUnavailable("chatgpt_failed", "Free plan required")),
+    )
+    cache = mock.Mock()
+    cache.get.side_effect = ConnectionError("cache offline")
+    cache.set.side_effect = ConnectionError("cache offline")
+    monkeypatch.setattr("app.services.pro_poster.brief._brief_cache", lambda: cache)
+    log = mock.Mock()
+    monkeypatch.setattr("app.services.news_copywriter._log_ai_copy_event", log)
+    fallback = mock.Mock(side_effect=_make_mock_generate('{"series":"UFC"}'))
+    monkeypatch.setattr("app.services.news_copywriter._generate_with_fallback", fallback)
+
+    article = SimpleNamespace(id=42, scraped_title="UFC Fight Night", scraped_content="An event in Toronto.")
+    fanpage = SimpleNamespace(id=1, mode2_gallery_niches=["UFC"])
+    brief = build_brief(SimpleNamespace(id=11), article, fanpage, db=object())
+
+    assert brief.event.series == "UFC"
+    assert log.call_args.kwargs["outcome"] == "failed"
+    assert fallback.call_args.kwargs["context"] == "pro_poster_brief"
 
 
 def test_verstappen_gtwc_portimao(monkeypatch):

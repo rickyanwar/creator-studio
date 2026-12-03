@@ -5,15 +5,25 @@ A wrong person or a wrong event is worse than no post (fail closed).
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import re
+from dataclasses import replace
 from typing import Any, Literal
 
-from app.services.news_copywriter import _generate_with_fallback
+from redis import Redis
+from redis.exceptions import RedisError
+
+from app.config import get_settings
+from app.services.gptcli_client import get_news_copy_endpoint
+from app.services.news_copywriter import _generate_news_with_fallback, _generate_with_fallback, news_copy_thread
 from app.services.pro_poster.types import EventContext, PosterBrief, StoryType, Subject
 
 logger = logging.getLogger(__name__)
+
+_SHARED_BRIEF_TTL_S = 7 * 24 * 3600
+_BRIEF_NICHE_NAMES = {"f1": "Formula 1", "motogp": "MotoGP", "nfl": "NFL"}
 
 
 class BriefError(ValueError):
@@ -321,12 +331,76 @@ def parse_brief(raw: str, job_id: int = 0, fanpage: Any = None) -> PosterBrief:
     )
 
 
-def build_brief(job: Any, article: Any, fanpage: Any) -> PosterBrief:
+def _brief_cache():
+    return Redis.from_url(get_settings().redis_url, decode_responses=True, socket_connect_timeout=1, socket_timeout=1)
+
+
+def _read_shared_brief(cache, key: str, job_id: int, fanpage: Any) -> PosterBrief | None:
+    try:
+        raw = cache.get(key)
+        if raw is None:
+            return None
+        brief = brief_from_dict(json.loads(raw), job_id=job_id)
+        if brief.event.series:
+            return replace(brief, badge_label=resolve_badge(brief.event.series, fanpage))
+    except (RedisError, ValueError, TypeError, AttributeError, KeyError) as exc:
+        logger.debug("Shared poster brief cache read failed: %s", type(exc).__name__)
+    return None
+
+
+def _build_shared_brief(job, article, fanpage, endpoint, niche_thread, scraped_title, scraped_content):
+    niche = niche_thread.removeprefix("news-copy-")
+    brand_niche = _BRIEF_NICHE_NAMES.get(niche)
+    if not brand_niche:
+        brand_niche = ", ".join(sorted({" ".join(name.casefold().split()) for name in fanpage.mode2_gallery_niches}))
+    prompt = BRIEF_PROMPT_TEMPLATE.format(
+        design_title=scraped_title,
+        design_subtitle="",
+        scraped_title=scraped_title,
+        brand_niche=brand_niche,
+        scraped_content=scraped_content,
+    )
+    job_id = getattr(job, "id", 0)
+    digest = hashlib.sha256(prompt.encode("utf-8")).hexdigest()
+    key = f"pro_poster:article_brief:{article.id}:{digest}"
+    cache = _brief_cache()
+    try:
+        cached = _read_shared_brief(cache, key, job_id, fanpage)
+        if cached is not None:
+            logger.info("Pro Poster reused a brief for article %s", article.id)
+            return cached
+
+        brief, _provider = _generate_news_with_fallback(
+            prompt, None, fanpage=fanpage, article=article, context="pro_poster_brief",
+            endpoint=endpoint, thread=f"news-copy-brief{niche}",
+            parse_fn=lambda raw: parse_brief(raw, job_id=job_id, fanpage=fanpage),
+            invalid_output_reason="invalid_poster_brief",
+        )
+        try:
+            if not cache.set(key, json.dumps(brief_to_dict(brief)), nx=True, ex=_SHARED_BRIEF_TTL_S):
+                return _read_shared_brief(cache, key, job_id, fanpage) or brief
+        except RedisError as exc:
+            logger.debug("Shared poster brief cache write failed: %s", type(exc).__name__)
+        return brief
+    finally:
+        cache.close()
+
+
+def build_brief(job: Any, article: Any, fanpage: Any, *, db=None) -> PosterBrief:
     """Build a PosterBrief from the article text via text-AI fallback chain."""
     design_title = (getattr(job, "design_title", None) or "").strip()
     design_subtitle = (getattr(job, "design_subtitle", None) or "").strip()
     scraped_title = (getattr(article, "scraped_title", None) or "").strip()
     scraped_content = (getattr(article, "scraped_content", None) or "").strip()[:2000]
+
+    if db is not None and getattr(article, "id", None) and scraped_title and scraped_content:
+        thread = news_copy_thread(fanpage)
+        endpoint = get_news_copy_endpoint(db) if thread else None
+        if endpoint is not None:
+            try:
+                return _build_shared_brief(job, article, fanpage, endpoint, thread, scraped_title, scraped_content)
+            except Exception as exc:
+                raise BriefError(f"Brief generation failed: {exc}") from exc
 
     niches = getattr(fanpage, "mode2_gallery_niches", None)
     if niches:

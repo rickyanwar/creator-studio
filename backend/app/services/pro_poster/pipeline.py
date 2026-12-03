@@ -298,7 +298,7 @@ def compose_pro_poster(
     if brief_data:
         brief: PosterBrief = brief_from_dict(brief_data, job_id=getattr(job, "id", 0))
     else:
-        brief = build_brief(job, article, fanpage)
+        brief = build_brief(job, article, fanpage, db=None if dry_run else db)
         if not dry_run and job:
             analysis = dict(getattr(job, "design_analysis_json", None) or {})
             analysis["pro_poster_brief"] = brief_to_dict(brief)
