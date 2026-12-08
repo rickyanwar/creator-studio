@@ -61,7 +61,7 @@ LANE_OWNED_FIELDS = frozenset({
     "yt_clip_enabled", "yt_clip_publish_mode", "yt_clip_daily_count", "yt_clip_min_s",
     "yt_clip_max_s", "yt_clip_per_video", "yt_clip_min_score", "yt_clip_max_video_age_days",
     "yt_clip_captions", "yt_clip_action_crop", "yt_clip_title_max_chars",
-    "yt_clip_description_max_chars",
+    "yt_clip_description_max_chars", "yt_clip_enhance",
     # AI video
     "ai_video_enabled", "ai_video_publish_mode", "ai_video_daily_count", "ai_video_min_score",
     "ai_video_template", "ai_video_templates", "ai_video_seconds_min", "ai_video_seconds_max",

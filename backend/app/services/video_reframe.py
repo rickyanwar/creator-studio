@@ -38,11 +38,14 @@ race footage → all FIT). VPS, 2 CPUs: ~55-85 s per 60 s clip, ~1.2 GB peak.
 import json
 import logging
 import subprocess
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
 import cv2
 import numpy as np
+
+from app.services import video_fx
 
 logger = logging.getLogger(__name__)
 
@@ -106,6 +109,12 @@ class ClipSpec:
     # existing callers that don't set these still work unchanged.
     out_w: int = OUT_W
     out_h: int = OUT_H
+    glitch: str = "off"
+    overlay_path: Path | None = None
+    overlay_duration_s: float = 0.0
+    overlay_position: str = "full"
+    overlay_timing: str = "start"
+    audio_path: Path | None = None
 
 
 @dataclass(frozen=True)
@@ -322,7 +331,62 @@ def _filter_path(p: Path) -> str:
     return "'" + str(p).replace("\\", "/").replace("'", "") + "'"
 
 
+_OVERLAY_POSITIONS = ("full", "top", "bottom")
+_OVERLAY_TIMINGS = ("start", "end", "loop")
+
+
+def _overlay_filters(spec: ClipSpec, ov_index: int, label: str) -> tuple[list[str], str]:
+    ow, oh = spec.out_w, spec.out_h
+    offset = max(0.0, spec.duration_s - spec.overlay_duration_s)
+    pts = f"setpts=PTS-STARTPTS+{offset:.3f}/TB," if spec.overlay_timing == "end" else ""
+    if spec.overlay_position == "full":
+        scale_crop = f"scale={ow}:{oh}:force_original_aspect_ratio=increase,crop={ow}:{oh}"
+        y = "0"
+    else:
+        scale_crop = f"scale={ow}:-2"
+        y = "0" if spec.overlay_position == "top" else "H-h"
+    return [
+        f"[{ov_index}:v]{pts}{scale_crop},chromakey=0x00FF00:0.18:0.08,format=yuva420p[ovk]",
+        f"[{label}][ovk]overlay=0:{y}:eof_action=pass[vo]",
+    ], "vo"
+
+
+def _extra_inputs(spec: ClipSpec) -> tuple[list[str], int | None, int | None, int | None]:
+    args: list[str] = []
+    next_index = 2
+    ov_index = wm_index = audio_index = None
+    if spec.overlay_path:
+        ov_index = next_index
+        next_index += 1
+        args += ["-stream_loop", "-1", "-i", str(spec.overlay_path)] if spec.overlay_timing == "loop" else ["-i", str(spec.overlay_path)]
+    if spec.watermark_png:
+        wm_index = next_index
+        next_index += 1
+        args += ["-i", str(spec.watermark_png)]
+    if spec.audio_path:
+        audio_index = next_index
+        next_index += 1
+        args += ["-i", str(spec.audio_path)]
+    return args, ov_index, wm_index, audio_index
+
+
+def _audio_output_args(spec: ClipSpec, audio_index: int | None) -> list[str]:
+    audio_map = f"{audio_index}:a" if audio_index is not None else "1:a?"
+    audio_filter = ["-af", "loudnorm=I=-14:TP=-1.5:LRA=11", "-ac", "2"] if audio_index is not None else []
+    # Bounded with -t, NOT -shortest: in ffmpeg 7.1, -shortest with the seeked
+    # audio input made the encoder buffer ~900 MB extra (measured: 1.25 GB vs
+    # 379 MB for the same encode with -t).
+    # S2g: 128k audio (down from 160k), +faststart for streaming.
+    return ["-map", audio_map, *_X264, *audio_filter, "-c:a", "aac", "-b:a", "128k", "-ar", "48000",
+            "-t", f"{spec.duration_s:.3f}", "-movflags", "+faststart", str(spec.out)]
+
+
 def _encoder_cmd(spec: ClipSpec) -> list[str]:
+    if spec.overlay_position not in _OVERLAY_POSITIONS:
+        raise ValueError(f"Unknown overlay_position: {spec.overlay_position!r}")
+    if spec.overlay_timing not in _OVERLAY_TIMINGS:
+        raise ValueError(f"Unknown overlay_timing: {spec.overlay_timing!r}")
+
     ow, oh = spec.out_w, spec.out_h
     # Watermark dimensions proportional to output width (base = 1080px).
     wm_w = max(1, round(_WATERMARK_W_BASE * ow / OUT_W))
@@ -334,14 +398,19 @@ def _encoder_cmd(spec: ClipSpec) -> list[str]:
            "-thread_queue_size", "4", "-f", "rawvideo", "-pix_fmt", "yuv420p", "-s", f"{ow}x{oh}",
            "-r", str(FPS), "-i", "-",
            "-thread_queue_size", "64", "-ss", f"{spec.seek_s:.3f}", "-t", f"{spec.duration_s:.3f}", "-i", str(spec.src)]
+    extra_args, ov_index, wm_index, audio_index = _extra_inputs(spec)
+    cmd += extra_args
+
     chain, label = [], "0:v"
+    if ov_index is not None:
+        ov_chain, label = _overlay_filters(spec, ov_index, label)
+        chain.extend(ov_chain)
     if spec.ass_path:
         fonts = f":fontsdir={_filter_path(spec.fonts_dir)}" if spec.fonts_dir else ""
         chain.append(f"[{label}]ass=filename={_filter_path(spec.ass_path)}{fonts}[vc]")
         label = "vc"
-    if spec.watermark_png:
-        cmd += ["-i", str(spec.watermark_png)]
-        chain.append(f"[2:v]scale={wm_w}:-1,format=rgba,colorchannelmixer=aa=0.9[wm]")
+    if wm_index is not None:
+        chain.append(f"[{wm_index}:v]scale={wm_w}:-1,format=rgba,colorchannelmixer=aa=0.9[wm]")
         chain.append(f"[{label}][wm]overlay=W-w-{wm_margin}:{wm_margin + 40}[vw]")
         label = "vw"
     elif spec.watermark_text and spec.fonts_dir:
@@ -356,18 +425,21 @@ def _encoder_cmd(spec: ClipSpec) -> list[str]:
         cmd += ["-filter_complex", ";".join(chain), "-map", f"[{label}]"]
     else:
         cmd += ["-map", "0:v"]
-    # Bounded with -t, NOT -shortest: in ffmpeg 7.1, -shortest with the seeked
-    # audio input made the encoder buffer ~900 MB extra (measured: 1.25 GB vs
-    # 379 MB for the same encode with -t).
-    # S2g: 128k audio (down from 160k), +faststart for streaming.
-    return cmd + ["-map", "1:a?", *_X264, "-c:a", "aac", "-b:a", "128k", "-ar", "48000",
-                  "-t", f"{spec.duration_s:.3f}", "-movflags", "+faststart", str(spec.out)]
+    return cmd + _audio_output_args(spec, audio_index)
 
 
-def _render_frames(spec: ClipSpec, src_w: int, src_h: int, sample_modes: list[str], centres: list[float]) -> None:
+def _render_frames(
+    spec: ClipSpec,
+    src_w: int,
+    src_h: int,
+    sample_modes: list[str],
+    centres: list[float],
+    glitch_windows: Sequence[tuple[float, float]] = (),
+) -> None:
     ow, oh = spec.out_w, spec.out_h
     enc = subprocess.Popen(_encoder_cmd(spec), stdin=subprocess.PIPE, stderr=subprocess.PIPE)
     last = len(sample_modes) - 1
+    rng = np.random.default_rng(1234)
     try:
         for n, frame in enumerate(_decode(spec, src_w, src_h, f"fps={FPS}")):
             pos = n * _SAMPLE_FPS / FPS
@@ -378,6 +450,10 @@ def _render_frames(spec: ClipSpec, src_w: int, src_h: int, sample_modes: list[st
                 out = _compose_track(frame, c, ow, oh)
             else:
                 out = _compose_fit(frame, ow, oh)
+            if glitch_windows:
+                strength = video_fx.in_windows(n / FPS, glitch_windows)
+                if strength > 0:
+                    out = video_fx.apply_glitch(out, strength, rng)
             enc.stdin.write(cv2.cvtColor(out, cv2.COLOR_BGR2YUV_I420).tobytes())
     except BrokenPipeError:
         pass
@@ -421,7 +497,9 @@ def render_clip(spec: ClipSpec) -> RenderResult:
     sample_modes = [""] * len(hists)
     for (a, b), m in zip(shots, modes):
         sample_modes[a:b] = [m] * (b - a)
-    _render_frames(spec, src_w, src_h, sample_modes, centres)
+    shot_list = [(a / _SAMPLE_FPS, b / _SAMPLE_FPS, m) for (a, b), m in zip(shots, modes)]
+    windows = video_fx.glitch_windows(spec.glitch, shot_list, spec.duration_s)
+    _render_frames(spec, src_w, src_h, sample_modes, centres, glitch_windows=windows)
 
     duration, has_audio, size = _probe_output(spec.out)
     if abs(duration - spec.duration_s) > 1.5 or size != (clip_out_w, clip_out_h) or not has_audio:
@@ -435,7 +513,6 @@ def render_clip(spec: ClipSpec) -> RenderResult:
          "-frames:v", "1", "-q:v", "3", str(thumb)],
         check=True, timeout=60,
     )
-    shot_list = [(a / _SAMPLE_FPS, b / _SAMPLE_FPS, m) for (a, b), m in zip(shots, modes)]
     logger.info("video_reframe: %s — %d shots (%s), %.1fs, %dx%d", spec.out.name, len(shots),
                 ", ".join(f"{m}" for *_, m in shot_list[:12]), duration, clip_out_w, clip_out_h)
     return RenderResult(duration_s=duration, thumbnail=thumb, shots=shot_list)

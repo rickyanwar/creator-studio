@@ -4,6 +4,7 @@ from pydantic import BaseModel, Field, field_validator, model_validator, compute
 import zoneinfo
 import re
 from app.models.target_fanpages import PublishMode, AttributionPosition
+from app.schemas.yt_clip_enhance import YtClipEnhance
 from app.services.ig_mode import ig_mode, IGMode
 
 
@@ -115,6 +116,7 @@ class FanpageBase(BaseModel):
     yt_clip_action_crop: str = Field("smart", pattern="^(smart|fit)$")
     yt_clip_title_max_chars: int = Field(60, ge=20, le=5000)
     yt_clip_description_max_chars: int = Field(180, ge=20, le=5000)
+    yt_clip_enhance: Optional[YtClipEnhance] = None
 
     # ── Mode 8: AI video ──
     ai_video_enabled: bool = False

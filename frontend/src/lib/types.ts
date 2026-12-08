@@ -142,6 +142,7 @@ export interface Fanpage {
   yt_clip_captions: boolean;
   yt_clip_watermark: boolean;
   yt_clip_action_crop: "smart" | "fit";
+  yt_clip_enhance?: YtClipEnhance | null;
   yt_clip_title_max_chars?: number;
   yt_clip_description_max_chars?: number;
   ai_video_enabled: boolean;
@@ -1458,3 +1459,50 @@ export interface GroupShareSummary {
   paused_accounts: number;
   groups_joined: number;
 }
+
+export type YtClipEnhance = {
+  voiceover: {
+    enabled: boolean;
+    language: string;
+    voice: string;
+    original_audio: "mute" | "low";
+  };
+  music: {
+    mode: "off" | "random" | "track";
+    asset_id: number | null;
+    volume: number;
+  };
+  glitch: "off" | "cuts" | "intro";
+  overlay: {
+    asset_id: number | null;
+    position: "full" | "top" | "bottom";
+    timing: "start" | "end" | "loop";
+  };
+};
+
+export const DEFAULT_YT_CLIP_ENHANCE: YtClipEnhance = {
+  voiceover: { enabled: false, language: "source", voice: "auto", original_audio: "mute" },
+  music: { mode: "off", asset_id: null, volume: 12 },
+  glitch: "off",
+  overlay: { asset_id: null, position: "full", timing: "start" },
+};
+
+export type MediaLibraryItem = {
+  id: number;
+  kind: "music" | "overlay";
+  name: string;
+  duration_s: number;
+  size_bytes: number;
+  url: string;
+  created_at: string;
+};
+
+export type EnhanceOptions = {
+  languages: string[];
+  voices: { name: string; gender: string; label: string }[];
+  original_audio: string[];
+  music_modes: string[];
+  glitch_modes: string[];
+  overlay_positions: string[];
+  overlay_timings: string[];
+};
