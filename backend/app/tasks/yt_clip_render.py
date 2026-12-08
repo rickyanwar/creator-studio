@@ -12,7 +12,6 @@ a stale 'rendering' claim).
 
 import base64
 import logging
-import random
 import uuid
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -104,84 +103,27 @@ def _fail_or_retry(db, job, error: str, *, permanent: bool = False) -> None:
     logger.warning("yt_clip_render: job %d attempt %d → %s: %s", job.id, job.attempt_count, job.status.value, error[:300])
 
 
-def _library_asset(db, kind: str, asset_id: int | None):
-    from app.models.media_library import MediaLibraryItem
-
-    if asset_id is None:
-        return None
-    item = db.get(MediaLibraryItem, asset_id)
-    if item is None or item.kind != kind or not item.file_path or not Path(item.file_path).exists():
-        logger.warning("yt_clip_render: missing or invalid %s asset id=%s", kind, asset_id)
-        return None
-    return item
-
-
-def _pick_music(db, music_cfg):
-    from app.models.media_library import MediaLibraryItem
-
-    if music_cfg.mode == "off":
-        return None
-    if music_cfg.mode == "track":
-        if music_cfg.asset_id is None:
-            logger.warning("yt_clip_render: music mode 'track' has no asset_id")
-            return None
-        return _library_asset(db, "music", music_cfg.asset_id)
-    if music_cfg.mode == "random":
-        items = [
-            item for item in db.query(MediaLibraryItem).filter(MediaLibraryItem.kind == "music").all()
-            if item.file_path and Path(item.file_path).exists()
-        ]
-        if not items:
-            logger.warning("yt_clip_render: music mode 'random' has no available music items")
-            return None
-        return random.choice(items)
-    return None
-
-
-def _pick_overlay(db, overlay_cfg):
-    return _library_asset(db, "overlay", overlay_cfg.asset_id)
-
-
 def _render(db, job, fanpage, workdir: Path) -> None:
-    from app.schemas.yt_clip_enhance import parse_enhance
     from app.services import yt_downloader as yd
     from app.services.video_captions import FONTS_DIR, write_ass
     from app.services.video_reframe import ClipSpec, render_clip
-    from app.services.yt_clip_audio import build_clip_audio
 
     s = get_settings()
     start, end = float(job.clip_start_s), float(job.clip_end_s)
     words, video = _load_words(db, job, workdir)
     section = yd.download_clip_source(db, job.yt_video_id, start, end, video.duration_s if video else None, workdir)
-    enhance = parse_enhance(fanpage.yt_clip_enhance)
-    music = _pick_music(db, enhance.music)
-    overlay = _pick_overlay(db, enhance.overlay)
-    clip_audio = build_clip_audio(
-        db, fanpage=fanpage, enhance=enhance, words=words, clip_start=start, clip_end=end,
-        source_path=section.path, source_seek_s=start - section.offset_s,
-        music_path=Path(music.file_path) if music else None, workdir=workdir,
-    )
-    caption_words = clip_audio.caption_words if (clip_audio and clip_audio.caption_words) else words
     ass_path = workdir / "captions.ass"
-    has_captions = bool(fanpage.yt_clip_captions and caption_words and write_ass(caption_words, start, end, ass_path))
+    has_captions = bool(fanpage.yt_clip_captions and words and write_ass(words, start, end, ass_path))
     wm_png, wm_text = _watermark(fanpage, workdir)
+
     videos_dir = Path(s.storage_base_path) / "videos"
     videos_dir.mkdir(parents=True, exist_ok=True)
     out = videos_dir / f"job_{job.id}_{uuid.uuid4().hex[:8]}.mp4"
-    logger.info(
-        "yt_clip_render: job %s enhance voiceover=%s(%s) music=%s glitch=%s overlay=%s",
-        job.id, "on" if enhance.voiceover.enabled else "off", enhance.voiceover.language,
-        music.id if music else "none", enhance.glitch, overlay.id if overlay else "none",
-    )
     result = render_clip(ClipSpec(
         src=section.path, seek_s=start - section.offset_s, duration_s=end - start, out=out,
         ass_path=ass_path if has_captions else None, fonts_dir=FONTS_DIR,
-        watermark_png=wm_png, watermark_text=wm_text, action_mode=fanpage.yt_clip_action_crop or "smart",
-        glitch=enhance.glitch,
-        overlay_path=Path(overlay.file_path) if overlay else None,
-        overlay_duration_s=float(overlay.duration_s or 0) if overlay else 0.0,
-        overlay_position=enhance.overlay.position, overlay_timing=enhance.overlay.timing,
-        audio_path=clip_audio.wav_path if clip_audio else None,
+        watermark_png=wm_png, watermark_text=wm_text,
+        action_mode=fanpage.yt_clip_action_crop or "smart",
     ))
     base_url = s.storage_base_url.rstrip("/")
     job.video_path, job.video_url = str(out), f"{base_url}/videos/{out.name}"
@@ -198,7 +140,6 @@ def render_youtube_clip(job_id: int):
     from app.models.publish_jobs import PublishJob, PublishJobStatus
     from app.models.target_fanpages import PublishMode
     from app.services import yt_downloader as yd
-    from app.services.yt_clip_audio import VoiceoverError
 
     db = SessionLocal()
     from app.tasks.yt_clip import yt_private_dir
@@ -218,9 +159,6 @@ def render_youtube_clip(job_id: int):
             return
         except yd.YouTubeUnavailableError as exc:
             _fail_or_retry(db, job, f"video unavailable: {exc}", permanent=True)
-            return
-        except VoiceoverError as exc:
-            _fail_or_retry(db, job, f"voiceover: {exc}")
             return
         job.status, job.last_error = PublishJobStatus.pending_publish, None
         db.commit()

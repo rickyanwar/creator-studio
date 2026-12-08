@@ -69,7 +69,6 @@ const NAV_GROUPS: NavGroup[] = [
     label: "Design",
     items: [
       { id: "templates", label: "Templates", href: "/templates", icon: "solar:palette-bold-duotone" },
-      { id: "media-library", label: "Media library", href: "/media-library", icon: "solar:music-library-2-bold-duotone" },
     ],
   },
   {

@@ -1,5 +1,5 @@
 import axios from "axios";
-import type { AiVideoEngines, ClipQcHistory, EnhanceOptions, MediaLibraryItem, PromptPolishHealth, PromptPolishIdea, PromptPolishJob, ScraperHealth } from "./types";
+import type { AiVideoEngines, ClipQcHistory, PromptPolishHealth, PromptPolishIdea, PromptPolishJob, ScraperHealth } from "./types";
 
 const API_URL = process.env.NEXT_PUBLIC_API_URL || "http://localhost:8000";
 
@@ -641,23 +641,3 @@ export const getGroupShareLane = (brandId: number) =>
 /** Creates the brand's hidden group lane fanpage on first call; returns its id. */
 export const ensureGroupShareLane = (brandId: number) =>
   api.post<import("./types").GroupShareLaneEnsured>(`/fanpages/${brandId}/group-share/lane`).then((r) => r.data);
-
-// ── Media library & Mode 7 clip enhancements ─────────────────────────────────
-export const listMediaLibrary = (kind?: "music" | "overlay") =>
-  api.get<MediaLibraryItem[]>("/media-library", { params: kind ? { kind } : undefined });
-
-export const uploadMediaLibrary = (kind: "music" | "overlay", name: string, file: File) => {
-  const fd = new FormData();
-  fd.append("kind", kind);
-  fd.append("name", name);
-  fd.append("file", file);
-  return api.post<MediaLibraryItem>("/media-library", fd, {
-    headers: { "Content-Type": "multipart/form-data" },
-  });
-};
-
-export const deleteMediaLibraryItem = (id: number) =>
-  api.delete(`/media-library/${id}`);
-
-export const getEnhanceOptions = () =>
-  api.get<EnhanceOptions>("/media-library/enhance-options");

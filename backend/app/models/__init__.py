@@ -54,10 +54,8 @@ from app.models.auth_events import AuthEvent
 from app.models.vision_check_cache import VisionCheckCache
 from app.models.fb_group_share import FbGroup, FbShareBrandSettings, FbShareDelivery, FbGroupMembership, FbShareItem, FbShareTask, FbShareGroupJob, FbShareLane
 from app.models.ai_video_engines import AiVideoEngineSettings, VideoClipQcEngine
-from app.models.media_library import MediaLibraryItem
 
 __all__ = [
-    "MediaLibraryItem",
     "AiVideoEngineSettings", "VideoClipQcEngine",
     "FbShareGroupJob", "FbShareLane",
     "FbGroup", "FbShareBrandSettings", "FbShareDelivery", "FbGroupMembership", "FbShareItem", "FbShareTask",

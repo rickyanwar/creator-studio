@@ -102,7 +102,6 @@ CREATE TABLE IF NOT EXISTS target_fanpages (
     yt_clip_action_crop TEXT,
     yt_clip_title_max_chars INTEGER,
     yt_clip_description_max_chars INTEGER,
-    yt_clip_enhance TEXT,
     ai_video_enabled INTEGER,
     ai_video_publish_mode TEXT,
     ai_video_daily_count INTEGER,

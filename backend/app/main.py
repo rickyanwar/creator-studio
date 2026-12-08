@@ -7,7 +7,7 @@ from app.utils.logger import setup_logging
 from app.api import fb_groups, group_share, group_share_pic, ai_video_engines
 # Registers the after_flush listener that marks lane jobs as Group Share jobs.
 import app.services.fb_share.lanes  # noqa: F401
-from app.api import auth, fanpages, publish_jobs, settings as settings_router, jobs, ig_sources, dashboard, notifications, logs, news_sources, gallery, templates, yt_clips, scraper_health, analytics, strategy, hermes, ai_video_ideas, gflow_worker, ai_video_jobs, radar, f1_drivers, labeler, media_thumb, research, content_projects, social_media, social_brands, prompt_polish, media_library
+from app.api import auth, fanpages, publish_jobs, settings as settings_router, jobs, ig_sources, dashboard, notifications, logs, news_sources, gallery, templates, yt_clips, scraper_health, analytics, strategy, hermes, ai_video_ideas, gflow_worker, ai_video_jobs, radar, f1_drivers, labeler, media_thumb, research, content_projects, social_media, social_brands, prompt_polish
 
 
 @asynccontextmanager
@@ -64,7 +64,6 @@ app.include_router(group_share.router)
 app.include_router(ai_video_engines.router)
 app.include_router(group_share_pic.router)
 app.include_router(prompt_polish.router)
-app.include_router(media_library.router)
 
 
 @app.get("/health")

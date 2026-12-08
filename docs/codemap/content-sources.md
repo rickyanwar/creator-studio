@@ -248,31 +248,9 @@ Comprehensive architecture and implementation map covering content discovery, de
 - **Render recovery**: Mode 7 uses a 40-minute soft limit and 42-minute hard limit on `worker-video`. The stale-render sweep recovers Mode 7 jobs after 45 minutes.
 - **Single-Line Caption Format** (`yt_clip.py:472-506`, `yt_clip_title.py:512` `one_line_caption`):
   - Enforces strict single line without newlines or paragraphs.
-  - Hook + context sentence ≤ 180 chars (`desc_max`).
+  - Hook + context sentence $\le 180$ chars (`desc_max`).
   - Strips all attribution / channel / source lines (`strip_source_lines`, `yt_clip_title.py:202`).
   - Strips gaming/sim-racing hashtags (`clean_clip_hashtags`, `yt_clip_title.py:474`). Appends exactly `hashtag_count` allowed hashtags on the same line.
-
-### 7.4 Enhancements: voice-over, music, glitch, green screen (2026-12-08)
-- **Settings contract**: `target_fanpages.yt_clip_enhance` (JSON, nullable; `null` = all enhancements off, render output identical to unenhanced clips). `parse_enhance` returns defaults on `None` or invalid payloads without raising.
-- **Voice-over flow**: `segments_from_words` groups source words into ≤ 8 clip-relative segments (`MAX_TTS_CALLS = 8`). `translate_segments` skips translation when `language == "source"`; otherwise translates via ChatGPT Free (`gptcli_client.get_news_copy_endpoint`, thread `news-copy-ytdub`) with `news_copywriter._generate_with_fallback` (9Router) fallback. `build_voice_track` synthesizes each segment via `NineRouterGeminiProvider` (Gemini TTS through 9Router behind `VoiceoverProvider`), fits segments into available slots with `atempo <= 1.3` (`MAX_TEMPO = 1.3`), and places PCM in numpy at `SR = 48000`.
-- **Original audio & music ducking**: `original_audio` is `"mute"` (gain `0.0`) or `"low"` (`ORIGINAL_LOW_GAIN = 0.15`). Background music (`mode`: `"off" | "random" | "track"`, `volume`: `0`–`40`%) is decoded with `-stream_loop -1` and mixed in numpy, ducked under `speech_windows` (`DUCK_GAIN = 0.35`, `DUCK_DOWN_S = 0.2`, `DUCK_UP_S = 0.4`) and peak-limited at `0.98`.
-- **Translated captions**: When voice-over is enabled with `language != "source"`, `caption_words_from_segments` builds `Word` timings in the source timeline from the placed segments, which `yt_clip_render._render` writes to `captions.ass`.
-- **Glitch windows**: `video_fx.glitch_windows` builds up to `GLITCH_MAX_WINDOWS = 12` windows (`"intro"` = `0..0.35` s; `"cuts"` = intro + `[-0.08, +0.20]` s around shot cuts). `_render_frames` applies `video_fx.apply_glitch` per frame when `in_windows` > 0.
-- **Overlay chroma key & filter order**: Green-screen overlays (`chromakey=0x00FF00:0.18:0.08`, position `"full" | "top" | "bottom"`, timing `"start" | "end" | "loop"`) are built in `_overlay_filters` and applied in `_encoder_cmd` in strict order: **overlay → captions (`ass`) → watermark**.
-- **External audio & loudnorm**: When `ClipSpec.audio_path` is set (`clip_audio.wav`), `_encoder_cmd` maps it as an extra ffmpeg input with `-af loudnorm=I=-14:TP=-1.5:LRA=11 -ac 2`, bounded with `-t`.
-- **Failure policy**: `VoiceoverError` in `render_youtube_clip` calls `_fail_or_retry` (retries then fails; never publishes original-language audio instead). Missing or unreadable music/overlay assets in `_pick_music` / `_pick_overlay` return `None` and render without them.
-- **Media library API & storage**: `/media-library` (bare prefix; `GET /media-library?kind=music|overlay`, `POST /media-library`, `DELETE /media-library/{id}`, `GET /media-library/enhance-options`) validates uploads via `ffprobe` (`music`: ≤ 20 MB, `10`–`600` s, audio stream; `overlay`: ≤ 40 MB, `0.5`–`60` s, video stream) and stores files under `<storage_base_path>/library/<kind>/`.
-- **Migration**: `c80000000062_yt_clip_enhance_media_library.py` is additive (adds nullable `target_fanpages.yt_clip_enhance` and `media_library_items` table with `lock_timeout = '15s'` on Postgres).
-- **Adding a TTS provider**: Define a class implementing `VoiceoverProvider` (`name`, `synthesize`) in `backend/app/services/voiceover_providers.py` and register an instance in `PROVIDERS`.
-
-Code pointers:
-- `backend/app/schemas/yt_clip_enhance.py:parse_enhance` - validates/normalizes `yt_clip_enhance` JSON with safe defaults.
-- `backend/app/api/media_library.py:upload_media_item` - validates size/ffprobe duration/stream and stores music/overlay assets.
-- `backend/app/services/voiceover_providers.py:get_provider` - resolves registered TTS provider (`NineRouterGeminiProvider` default).
-- `backend/app/services/yt_clip_audio.py:build_clip_audio` - segments, translates, synthesizes, ducks music, and mixes `clip_audio.wav` in numpy.
-- `backend/app/services/video_fx.py:glitch_windows` - computes clamped/merged intro and shot-cut glitch windows; `apply_glitch` mutates a copy per frame.
-- `backend/app/services/video_reframe.py:_encoder_cmd` - wires overlay → captions → watermark filter chain, glitch frames, and `loudnorm` audio input.
-- `backend/app/tasks/yt_clip_render.py:_render` - resolves music/overlay assets, builds clip audio, and retries/fails on `VoiceoverError`.
 
 ---
 
@@ -303,7 +281,7 @@ Code pointers:
   - Inside window: interval tightens from 24h to 4h (`_EVENT_WINDOW_INTERVAL_HOURS = 4`, `gallery_downloader.py:147, 208`).
   - Tight Hourly Window: If `next_event_datetime_utc` is known, interval tightens to 1 hour (`_EVENT_TIME_TIGHT_INTERVAL_HOURS = 1`, `gallery_downloader.py:160, 206`) during estimated upload window (event time + 3h upload buffer, spanning -1h to +4h; `gallery_downloader.py:157-159`).
   - Far From Event Tiers: 3–6 days out $\to$ 48h; 7–13 days out $\to$ 96h; 14+ days out $\to$ 168h (weekly) (`_FAR_FROM_EVENT_INTERVAL_TIERS`, `gallery_downloader.py:123-140`).
-  - Prominence Multiplier: `"star"` floored to ≤ 24h; `"minor"` interval multiplied by 2 (`_PROMINENCE_MINOR_MULTIPLIER = 2`, `gallery_downloader.py:173, 214-218`).
+  - Prominence Multiplier: `"star"` floored to $\le 24$h; `"minor"` interval multiplied by 2 (`_PROMINENCE_MINOR_MULTIPLIER = 2`, `gallery_downloader.py:173, 214-218`).
 - **Stock Ceilings & Eviction**:
   - Active Tier (mentioned in scraped article within 7 days or in event window): ceiling = 500 (`_ACTIVE_KEYWORD_CEILING = 500`, `gallery_downloader.py:61, 390`).
   - Quiet Tier: ceiling = 60 (`_QUIET_KEYWORD_CEILING = 60`, `gallery_downloader.py:62`). Top-up throttled by `_fresh_supply_status` based on 3-week pick rate (`gallery_downloader.py:246-290`).
