@@ -6,7 +6,7 @@ from datetime import datetime
 import redis
 
 from app.tasks.celery_app import celery_app
-from app.database import SessionLocal
+from app.database import SessionLocal, release_read_tx
 from app.config import get_settings
 from app.tasks.radar_locks import _RELEASE_LUA
 
@@ -175,9 +175,10 @@ def _process_radar_tick(db, r, db_settings):
     to_fetch = candidates[:5]
     
     usernames_to_fetch = [c[3] for c in to_fetch]
-    
+
+    release_read_tx(db)
     start_time = time.time()
-    
+
     try:
         results = fetch_many_recent_posts(usernames_to_fetch, amount=12)
     except ViewerBusyError as e:

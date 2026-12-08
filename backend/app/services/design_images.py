@@ -176,6 +176,11 @@ def _vision_chat(
             except Exception as exc:
                 last_exc = exc
                 logger.debug("vision model %s failed: %s", model, exc)
+                try:
+                    from app.services.model_health import note_failure
+                    note_failure(model, exc)
+                except Exception:
+                    pass
                 if is_account_error(exc):
                     account_error = account_error or exc
         if account_error is not None:

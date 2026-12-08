@@ -26,7 +26,7 @@ from sqlalchemy.orm import Session
 import httpx
 
 from app.tasks.celery_app import celery_app
-from app.database import SessionLocal
+from app.database import SessionLocal, release_read_tx
 from app.config import get_settings
 from app.services.brand_look import brand_look
 
@@ -199,11 +199,13 @@ def _maybe_compose_speaker_design(db, fanpage, job, article, *, mode: str, force
     extraction_title = " — ".join(
         part for part in (job.design_subtitle, getattr(article, "scraped_title", None), title) if part
     ) or title
+    release_read_tx(db)
     primary, secondary = extract_two_subjects(extraction_title, niche)
     if not speaker:
         speaker = (primary or "").strip()
     subjects = [name for name in (primary, secondary) if name and name.strip() and name.strip().lower() != speaker.lower()]
     if not subjects and speaker:
+        release_read_tx(db)
         secondary_name = extract_secondary_subject(extraction_title, niche)
         if secondary_name and secondary_name.strip().lower() != speaker.lower():
             subjects = [secondary_name.strip()]
@@ -245,6 +247,7 @@ def _maybe_compose_speaker_design(db, fanpage, job, article, *, mode: str, force
             from app.config import get_settings
             from app.services.story_photo import describe_story_photo, fetch_story_photo
 
+            release_read_tx(db)
             photo_bytes = fetch_story_photo(article)
             if photo_bytes:
                 fmt = (Image.open(io.BytesIO(photo_bytes)).format or "JPEG").upper()
@@ -262,6 +265,7 @@ def _maybe_compose_speaker_design(db, fanpage, job, article, *, mode: str, force
             story_photo_desc = None
 
     try:
+        release_read_tx(db)
         res = compose_speaker_design(
             db,
             fanpage,
@@ -348,6 +352,7 @@ def select_image_for_job(db, job, fanpage, article, exclude_marker: str | None =
     subtitle = job.design_subtitle or ""
     title = f"{heading}. {subtitle}".strip(". ")
     try:
+        release_read_tx(db)
         src, path = source_news_main(db, title, niche, exclude_paths={excluded_local_path} if excluded_local_path else None)
         if src:
             gi = db.query(GalleryImage).filter_by(local_path=path).first() if path else None
@@ -395,6 +400,7 @@ def select_image_for_job(db, job, fanpage, article, exclude_marker: str | None =
     # scraped_image_url — see the docstring's copyright note.
     excerpt = (article.scraped_content or "")[:600]
     try:
+        release_read_tx(db)
         uri = fetch_topic_datauri(title, niche, excerpt=excerpt)
         if uri:
             return uri, None, "search"
@@ -452,15 +458,22 @@ def render_card_png(
 
     session = db or (Session.object_session(job) if hasattr(job, "_sa_instance_state") else None)
 
+    tpl_json = template.template_json
+    canvas_w = template.canvas_width
+    canvas_h = template.canvas_height
+    fanpage_name = getattr(fanpage, "name", "") if fanpage else ""
+    expand = bool(getattr(fanpage, "design_expand", False))
+    release_read_tx(session)
+
     template_json, image_srcs = prepare_design_images(
         session,
-        template.template_json,
-        template.canvas_width,
+        tpl_json,
+        canvas_w,
         subject_title,
-        getattr(fanpage, "name", "") if fanpage else "",
+        fanpage_name,
         image_src,
         main_path=main_path,
-        expand=bool(getattr(fanpage, "design_expand", False)),
+        expand=expand,
         smart=not ai_image,
     )
     image_zooms = template_json.pop("_splitImageZooms", None)
@@ -473,13 +486,13 @@ def render_card_png(
         and image_srcs[0]
         and image_srcs[1]
     )
-    safe_cy_ceiling = _safe_face_cy_ceiling(template_json, template.canvas_height)
+    safe_cy_ceiling = _safe_face_cy_ceiling(template_json, canvas_h)
     # An AI-made image is used exactly as generated: no content-aware fill, crop from the top.
     if not is_split and not skip_face_fix and not ai_image and image_srcs and image_srcs[0]:
         try:
             main_bytes = base64.b64decode(image_srcs[0].split(",", 1)[1])
             fixed = fix_unsafe_single_photo_face(
-                main_bytes, template.canvas_width, template.canvas_height, safe_cy_ceiling,
+                main_bytes, canvas_w, canvas_h, safe_cy_ceiling,
             )
             if fixed:
                 image_srcs[0] = fixed
@@ -512,25 +525,27 @@ def render_card_png(
 
     cfg = get_settings()
     renderer_url = cfg.renderer_url.rstrip("/")
+    payload = {
+        "template_json": template_json,
+        "width": canvas_w,
+        "height": canvas_h,
+        "title": title,
+        "subtitle": sub_text,
+        "caption": cap_text,
+        "label": news_badge_text,
+        "watermark": (getattr(fanpage, "watermark_text", None) or "") if fanpage else "",
+        "watermark_image": watermark_datauri(fanpage) if fanpage else None,
+        "image_srcs": image_srcs,
+        "focus_points": focus_points,
+        "image_zooms": image_zooms,
+        "scale": cfg.design_render_scale,
+        "accent": getattr(fanpage, "accent_color", None) if fanpage else None,
+        "look": brand_look(fanpage, template_json) if fanpage else None,
+    }
+    release_read_tx(session)
     resp = httpx.post(
         f"{renderer_url}/render",
-        json={
-            "template_json": template_json,
-            "width": template.canvas_width,
-            "height": template.canvas_height,
-            "title": title,
-            "subtitle": sub_text,
-            "caption": cap_text,
-            "label": news_badge_text,
-            "watermark": (getattr(fanpage, "watermark_text", None) or "") if fanpage else "",
-            "watermark_image": watermark_datauri(fanpage) if fanpage else None,
-            "image_srcs": image_srcs,
-            "focus_points": focus_points,
-            "image_zooms": image_zooms,
-            "scale": cfg.design_render_scale,
-            "accent": getattr(fanpage, "accent_color", None) if fanpage else None,
-            "look": brand_look(fanpage, template_json) if fanpage else None,
-        },
+        json=payload,
         timeout=_RENDER_TIMEOUT,
     )
     resp.raise_for_status()
@@ -557,14 +572,16 @@ def render_design(self, job_id: int):
                 PublishJob.status == PublishJobStatus.pending_design,
                 PublishJob.content_type == ContentType.news_content,
             )
-            .update({"status": PublishJobStatus.rendering}, synchronize_session=False)
+            .update({"status": PublishJobStatus.rendering, "design_not_before": None}, synchronize_session=False)
         )
         db.commit()
         if not claimed:
             return
 
         job = db.query(PublishJob).filter_by(id=job_id).first()
-        job.design_not_before = None
+        if job.design_not_before is not None:
+            job.design_not_before = None
+            db.commit()
 
         fanpage = db.query(TargetFanpage).filter_by(id=job.fanpage_id).first()
         article = db.query(ScrapedArticle).filter_by(id=job.source_article_id).first()
@@ -625,6 +642,7 @@ def render_design(self, job_id: int):
 
         if pro_poster_applies(db, fanpage):
             try:
+                release_read_tx(db)
                 pp_res = compose_pro_poster(db, fanpage, job, article)
                 pro_poster_spent = bool(pp_res and pp_res.attempts >= 1 and not pp_res.image)
                 analysis = dict(job.design_analysis_json or {})
@@ -655,6 +673,7 @@ def render_design(self, job_id: int):
                         note_text = reused_note("pro poster", reused_from)
                     pro_poster_engine_note = note_text[:200]
                     pro_poster_label = pp_res.brief.badge_label
+                    db.commit()
                 elif pp_res.fallback_reason in ("no verified photo", "photo check error"):
                     if pp_res.fallback_reason == "photo check error":
                         from datetime import timedelta
@@ -673,12 +692,15 @@ def render_design(self, job_id: int):
                                 reason=f"photo check error, retry {retries + 1}/{PHOTO_CHECK_MAX_RETRIES}",
                             )
                     logger.info("Pro poster job %d has no verified photo (%s); using the old path", job_id, pp_res.fallback_reason)
+                    db.commit()
                 else:
                     logger.info("Pro poster job %d fell back to the old path: %s", job_id, pp_res.fallback_reason)
+                    db.commit()
             except VisualEngineDeferred as exc:
                 _defer_job(db, job, exc)
                 return
             except Exception as exc:
+                db.rollback()
                 logger.exception("Pro poster compose failed for job %d, continuing: %s", job_id, exc)
 
         if not image_src:
@@ -687,6 +709,7 @@ def render_design(self, job_id: int):
                 speaker_design = None
             else:
                 try:
+                    release_read_tx(db)
                     speaker_design = _maybe_compose_speaker_design(db, fanpage, job, article, mode="news")
                 except VisualEngineDeferred as exc:
                     _defer_job(db, job, exc)
@@ -698,6 +721,7 @@ def render_design(self, job_id: int):
             else:
                 exclude_marker = job.last_image_marker
                 for _attempt in range(3):
+                    release_read_tx(db)
                     cand_src, cand_gi, cand_marker = select_image_for_job(
                         db, job, fanpage, article, exclude_marker=exclude_marker,
                     )
@@ -875,6 +899,7 @@ def render_discussion(self, job_id: int):
         image_src, gallery_image, image_marker = None, None, None
         if subject:
             try:
+                release_read_tx(db)
                 uri, gi = find_gallery_datauri(db, subject, use_vision=True, image_type="face", allow_stale_reuse=False, niche=niche)
                 if uri:
                     image_src, gallery_image, image_marker = uri, gi, (f"gallery:{gi.id}" if gi else "gallery")
@@ -882,6 +907,7 @@ def render_discussion(self, job_id: int):
                 logger.warning("Discussion: gallery lookup failed for %r (job %d): %s", subject, job_id, exc)
             if not image_src:
                 try:
+                    release_read_tx(db)
                     uri, _ = fetch_subject_datauri(db, subject, "face", niche)
                     if uri:
                         image_src, image_marker = uri, "search"
@@ -891,6 +917,7 @@ def render_discussion(self, job_id: int):
                 # Nothing fresh anywhere — reuse a stale gallery photo rather
                 # than stall the card entirely.
                 try:
+                    release_read_tx(db)
                     uri, gi = find_gallery_datauri(db, subject, use_vision=True, image_type="face", niche=niche)
                     if uri:
                         image_src, gallery_image, image_marker = uri, gi, (f"gallery:{gi.id}" if gi else "gallery")
@@ -912,11 +939,19 @@ def render_discussion(self, job_id: int):
         # fires often. Falls back to the single `image_src` already sourced
         # above (main_datauri) whenever the title isn't duel-shaped or split
         # sourcing comes up empty — unchanged single-photo behavior either way.
+        tpl_json = template.template_json
+        canvas_w = template.canvas_width
+        canvas_h = template.canvas_height
+        d_title = clean_title_for_render(job.design_title or "")
+        main_path = gallery_image.local_path if gallery_image else None
+        expand = bool(fanpage.design_expand)
+        release_read_tx(db)
+
         template_json, image_srcs = prepare_design_images(
-            db, template.template_json, template.canvas_width,
-            job.design_title or "", niche, image_src,
-            main_path=gallery_image.local_path if gallery_image else None,
-            smart=True, expand=bool(fanpage.design_expand),
+            db, tpl_json, canvas_w,
+            d_title, niche, image_src,
+            main_path=main_path,
+            smart=True, expand=expand,
         )
         image_zooms = template_json.pop("_splitImageZooms", None)
 
@@ -925,7 +960,7 @@ def render_discussion(self, job_id: int):
             image_2_slot is not None and image_2_slot.get("type") == "rect"
             and len(image_srcs) >= 2 and image_srcs[0] and image_srcs[1]
         )
-        safe_cy_ceiling = _safe_face_cy_ceiling(template_json, template.canvas_height)
+        safe_cy_ceiling = _safe_face_cy_ceiling(template_json, canvas_h)
         # See render_design's identical block for why this is needed
         # (zero cover-fit vertical slack on a landscape photo — the ceiling
         # alone can't be honored without it).
@@ -933,7 +968,7 @@ def render_discussion(self, job_id: int):
             try:
                 main_bytes = base64.b64decode(image_srcs[0].split(",", 1)[1])
                 fixed = fix_unsafe_single_photo_face(
-                    main_bytes, template.canvas_width, template.canvas_height, safe_cy_ceiling,
+                    main_bytes, canvas_w, canvas_h, safe_cy_ceiling,
                 )
                 if fixed:
                     image_srcs[0] = fixed
@@ -944,24 +979,25 @@ def render_discussion(self, job_id: int):
             focus_points = align_split_focus_points(focus_points)
 
         template_json = clear_template_text_objects(template_json)
-        d_title = clean_title_for_render(job.design_title or "")
+        payload = {
+            "template_json": template_json,
+            "width": canvas_w,
+            "height": canvas_h,
+            "title": d_title,
+            "label": _discussion_badge_text(fanpage, job.design_subtitle),
+            "watermark": fanpage.watermark_text or "",
+            "watermark_image": watermark_datauri(fanpage),
+            "image_srcs": image_srcs,
+            "focus_points": focus_points,
+            "image_zooms": image_zooms,
+            "scale": settings.design_render_scale,
+            "accent": fanpage.accent_color,
+            "look": brand_look(fanpage, template_json),
+        }
+        release_read_tx(db)
         resp = httpx.post(
             f"{settings.renderer_url.rstrip('/')}/render",
-            json={
-                "template_json": template_json,
-                "width": template.canvas_width,
-                "height": template.canvas_height,
-                "title": d_title,
-                "label": _discussion_badge_text(fanpage, job.design_subtitle),
-                "watermark": fanpage.watermark_text or "",
-                "watermark_image": watermark_datauri(fanpage),
-                "image_srcs": image_srcs,
-                "focus_points": focus_points,
-                "image_zooms": image_zooms,
-                "scale": settings.design_render_scale,
-                "accent": fanpage.accent_color,
-                "look": brand_look(fanpage, template_json),
-            },
+            json=payload,
             timeout=_RENDER_TIMEOUT,
         )
         resp.raise_for_status()
@@ -1172,6 +1208,7 @@ def render_pinterest(self, job_id: int):
             "look": brand_look(fanpage, template_json),
         }
 
+        release_read_tx(db)
         resp = httpx.post(f"{settings.renderer_url.rstrip('/')}/render", json=payload, timeout=_RENDER_TIMEOUT)
         resp.raise_for_status()
         png_bytes = resp.content
@@ -1314,6 +1351,7 @@ def _select_facebook_photo_image(db, job, category: str, niche: str, exclude_mar
 
     grounding = _facebook_photo_grounding(category, job)
     try:
+        release_read_tx(db)
         src, path = source_news_main(db, grounding, niche, exclude_paths={excluded_path} if excluded_path else None)
         if src:
             gi = db.query(GalleryImage).filter_by(local_path=path).first() if path else None
@@ -1324,6 +1362,7 @@ def _select_facebook_photo_image(db, job, category: str, niche: str, exclude_mar
     if category == "quote":
         return None, None, None
     try:
+        release_read_tx(db)
         uri = fetch_topic_datauri(grounding, niche)
         if uri:
             return uri, None, "search"
@@ -1385,9 +1424,13 @@ def _render_facebook_direct(db, job, fanpage, idea, prompt=None):
                 reusable = None
         if not reusable:
             try:
+                photo_path = idea.image_local_path
+                fanpage_id = fanpage.id
+                subject = _name_badge(idea.design_subtitle)
+                release_read_tx(db)
                 result = edit_ig_photo(
-                    db, photo_path=idea.image_local_path, owner_prompt=prompt,
-                    fanpage_id=fanpage.id, subject=_name_badge(idea.design_subtitle),
+                    db, photo_path=photo_path, owner_prompt=prompt,
+                    fanpage_id=fanpage_id, subject=subject,
                     qa_enabled=qa_on,
                 )
             except VisualEngineDeferred as exc:
@@ -1442,14 +1485,16 @@ def render_facebook_photo(self, job_id: int):
                 PublishJob.status == PublishJobStatus.pending_design,
                 PublishJob.content_type == ContentType.facebook_recreate,
             )
-            .update({"status": PublishJobStatus.rendering}, synchronize_session=False)
+            .update({"status": PublishJobStatus.rendering, "design_not_before": None}, synchronize_session=False)
         )
         db.commit()
         if not claimed:
             return
 
         job = db.query(PublishJob).filter_by(id=job_id).first()
-        job.design_not_before = None
+        if job.design_not_before is not None:
+            job.design_not_before = None
+            db.commit()
         fanpage = db.query(TargetFanpage).filter_by(id=job.fanpage_id).first()
         if not fanpage:
             job.status = PublishJobStatus.pending_design
@@ -1520,6 +1565,7 @@ def render_facebook_photo(self, job_id: int):
         try:
             speaker_design = None
             if speaker_enabled:
+                release_read_tx(db)
                 speaker_design = _maybe_compose_speaker_design(db, fanpage, job, article, mode="facebook", force=True)
         except VisualEngineDeferred as exc:
             _defer_job(db, job, exc)
@@ -1532,6 +1578,7 @@ def render_facebook_photo(self, job_id: int):
                 "speaker_design",
             )
         else:
+            release_read_tx(db)
             image_src, gallery_image, image_marker = _pick_fitting_facebook_photo(db, job, template, category, niche)
         if not image_src:
             job.status = PublishJobStatus.pending_design
@@ -1540,11 +1587,19 @@ def render_facebook_photo(self, job_id: int):
             logger.warning("Facebook photo: job %d needs a manual image", job_id)
             return
 
+        tpl_json = template.template_json
+        canvas_w = template.canvas_width
+        canvas_h = template.canvas_height
+        grounding = _facebook_photo_grounding(category, job)
+        main_path = gallery_image.local_path if gallery_image else None
+        expand = bool(fanpage.design_expand)
+        release_read_tx(db)
+
         template_json, image_srcs = prepare_design_images(
-            db, template.template_json, template.canvas_width,
-            _facebook_photo_grounding(category, job), niche, image_src,
-            main_path=gallery_image.local_path if gallery_image else None,
-            expand=bool(fanpage.design_expand),
+            db, tpl_json, canvas_w,
+            grounding, niche, image_src,
+            main_path=main_path,
+            expand=expand,
             smart=False if image_marker == "speaker_design" else True,
         )
         image_zooms = template_json.pop("_splitImageZooms", None)
@@ -1554,7 +1609,7 @@ def render_facebook_photo(self, job_id: int):
             image_2_slot is not None and image_2_slot.get("type") == "rect"
             and len(image_srcs) >= 2 and image_srcs[0] and image_srcs[1]
         )
-        safe_cy_ceiling = _safe_face_cy_ceiling(template_json, template.canvas_height)
+        safe_cy_ceiling = _safe_face_cy_ceiling(template_json, canvas_h)
         # See render_design's identical block (zero cover-fit vertical slack
         # on a landscape photo — the ceiling alone can't be honored).
         ai_image = image_marker == "speaker_design"
@@ -1562,7 +1617,7 @@ def render_facebook_photo(self, job_id: int):
             try:
                 main_bytes = base64.b64decode(image_srcs[0].split(",", 1)[1])
                 fixed = fix_unsafe_single_photo_face(
-                    main_bytes, template.canvas_width, template.canvas_height, safe_cy_ceiling,
+                    main_bytes, canvas_w, canvas_h, safe_cy_ceiling,
                 )
                 if fixed:
                     image_srcs[0] = fixed
@@ -1590,25 +1645,27 @@ def render_facebook_photo(self, job_id: int):
         template_json = clear_template_text_objects(template_json)
         d_title = clean_title_for_render(job.design_title or "")
         sub_text, cap_text = _speaker_line_fields(template_json, subtitle, "")
+        payload = {
+            "template_json": template_json,
+            "width": canvas_w,
+            "height": canvas_h,
+            "title": d_title,
+            "subtitle": sub_text,
+            "caption": cap_text,
+            "label": label,
+            "watermark": fanpage.watermark_text or "",
+            "watermark_image": watermark_datauri(fanpage),
+            "image_srcs": image_srcs,
+            "focus_points": focus_points,
+            "image_zooms": image_zooms,
+            "scale": settings.design_render_scale,
+            "accent": fanpage.accent_color,
+            "look": brand_look(fanpage, template_json),
+        }
+        release_read_tx(db)
         resp = httpx.post(
             f"{settings.renderer_url.rstrip('/')}/render",
-            json={
-                "template_json": template_json,
-                "width": template.canvas_width,
-                "height": template.canvas_height,
-                "title": d_title,
-                "subtitle": sub_text,
-                "caption": cap_text,
-                "label": label,
-                "watermark": fanpage.watermark_text or "",
-                "watermark_image": watermark_datauri(fanpage),
-                "image_srcs": image_srcs,
-                "focus_points": focus_points,
-                "image_zooms": image_zooms,
-                "scale": settings.design_render_scale,
-                "accent": fanpage.accent_color,
-                "look": brand_look(fanpage, template_json),
-            },
+            json=payload,
             timeout=_RENDER_TIMEOUT,
         )
         resp.raise_for_status()

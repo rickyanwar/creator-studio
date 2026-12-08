@@ -27,6 +27,7 @@ from urllib.parse import urljoin, urlparse
 import httpx
 from bs4 import BeautifulSoup
 
+from app.services.browser_tmp_cleanup import sweep_stale_profiles
 from app.services.proxy_pool import pick_proxy, playwright_proxy
 from app.services.relay_pool import pick_relay, fetch_via_relay, _relay_host
 
@@ -317,6 +318,7 @@ def _fetch_html_playwright(url: str) -> str:
         logger.info("Scraper: rendering %s via proxy %s", url, _proxy_host(proxy))
 
     with sync_playwright() as p:
+        sweep_stale_profiles()
         browser = p.chromium.launch(**launch_kwargs)
         try:
             page = browser.new_page(user_agent=USER_AGENT)

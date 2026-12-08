@@ -26,6 +26,7 @@ LOOKAHEAD_HOURS = 6
 MAX_AHEAD_PER_PAGE = 6          # designed-but-not-yet-live news cards per page
 GPTCLI_WINDOW_HOURS = 3         # gpt serve allows GPT_SERVE_WINDOW_CAP images per 3 h (45 from 2026-10-22)
 GPTCLI_WINDOW_BUDGET = 42       # gpt serve GPT_SERVE_WINDOW_CAP=45 per 3 h; leave 3 for JIT work
+IG_RECREATE_STALE_DAYS = 14
 
 
 def news_job_waiting(db, r) -> bool:
@@ -278,12 +279,39 @@ def visual_news_fanpage_ids(db) -> set[int]:
     return {fp.id for fp in fps if render_queue_for(db, fp, "news") == "visual"}
 
 
+def expire_stale_pending_design_jobs(db, now_utc: datetime) -> int:
+    """Expire stale ig_recreate jobs stuck in pending_design."""
+    now_naive = now_utc.astimezone(timezone.utc).replace(tzinfo=None) if now_utc.tzinfo else now_utc
+    ig_recreate_cutoff = now_naive - timedelta(days=IG_RECREATE_STALE_DAYS)
+
+    stale_ig_jobs = (
+        db.query(PublishJob)
+        .filter(
+            PublishJob.status == PublishJobStatus.pending_design,
+            PublishJob.content_type == ContentType.ig_recreate,
+            PublishJob.created_at < ig_recreate_cutoff,
+        )
+        .all()
+    )
+    for job in stale_ig_jobs:
+        job.status = PublishJobStatus.skipped
+        job.last_error = "stale: IG recreate pending over 14 days"
+
+    expired_count = len(stale_ig_jobs)
+    if expired_count:
+        db.commit()
+        logger.info("Expired %d stale ig_recreate pending_design jobs", expired_count)
+    return expired_count
+
+
 def pick_next_news_job(db, r, now_utc: datetime) -> PublishJob | None:
     """Pick next candidate news job to render on visual queue using fair scheduling."""
     from app.tasks.design_renderer import (
         NEWS_STALE_HOURS,
         _NEEDS_MANUAL_IMAGE_RETRY_COOLDOWN_HOURS,
     )
+
+    expire_stale_pending_design_jobs(db, now_utc)
 
     visual_ids = visual_news_fanpage_ids(db)
     if not visual_ids:

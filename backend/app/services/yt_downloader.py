@@ -110,15 +110,38 @@ def clear_block(db) -> None:
         db.commit()
 
 
+def _is_block_error(exc: Exception) -> bool:
+    low = str(exc).lower()
+    return any(h in low for h in _BLOCK_HINTS)
+
+
 def _raise_classified(db, exc: Exception) -> None:
     msg = str(exc)
     low = msg.lower()
-    if any(h in low for h in _BLOCK_HINTS):
+    if _is_block_error(exc):
         _mark_blocked(db, msg)
         raise YouTubeBlockedError(msg) from exc
     if any(h in low for h in _UNAVAILABLE_HINTS):
         raise YouTubeUnavailableError(msg) from exc
     raise exc
+
+
+def _with_proxy_fallback(db, opts: dict, run):
+    """Run a yt-dlp callback with `opts`; on a direct-IP block, retry once
+    via `Settings.youtube_fallback_proxy` when configured and no proxy is set."""
+    from app.config import get_settings
+
+    try:
+        return run(dict(opts))
+    except Exception as exc:
+        fallback = (get_settings().youtube_fallback_proxy or "").strip()
+        if not (_is_block_error(exc) and fallback and not opts.get("proxy")):
+            _raise_classified(db, exc)
+        logger.warning("YouTube blocked the direct request; retrying via fallback proxy")
+        try:
+            return run({**opts, "proxy": fallback})
+        except Exception as retry_exc:
+            _raise_classified(db, retry_exc)
 
 
 # ── yt-dlp session ───────────────────────────────────────────────────────────
@@ -181,8 +204,10 @@ def fetch_video(db, video_id: str, workdir: Path) -> tuple[VideoMeta, bytes | No
 
     ensure_not_blocked(db)
     workdir.mkdir(parents=True, exist_ok=True)
-    try:
-        with yt_dlp.YoutubeDL({**_base_opts(db, workdir), "skip_download": True}) as ydl:
+    opts = {**_base_opts(db, workdir), "skip_download": True}
+
+    def _fetch(ydl_opts: dict) -> tuple[dict, str | None, bytes | None]:
+        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
             info = ydl.extract_info(watch_url(video_id), download=False)
             track = _pick_sub_track(info)
             data = None
@@ -191,8 +216,9 @@ def fetch_video(db, video_id: str, workdir: Path) -> tuple[VideoMeta, bytes | No
                 fmt = next((t for t in tracks if t.get("ext") == "json3"), None)
                 if fmt and fmt.get("url"):
                     data = ydl.urlopen(fmt["url"]).read()
-    except yt_dlp.utils.DownloadError as exc:
-        _raise_classified(db, exc)
+        return info, track, data
+
+    info, track, data = _with_proxy_fallback(db, opts, _fetch)
     meta = VideoMeta(
         video_id=video_id,
         title=info.get("title") or "",
@@ -230,11 +256,12 @@ def _run_download(db, video_id: str, workdir: Path, name: str, ranges: list[tupl
     if ranges:
         opts["download_ranges"] = yt_dlp.utils.download_range_func(None, ranges)
         opts["force_keyframes_at_cuts"] = False   # our render re-encodes (and trims) anyway
-    try:
-        with yt_dlp.YoutubeDL(opts) as ydl:
+
+    def _download(ydl_opts: dict) -> None:
+        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
             ydl.download([watch_url(video_id)])
-    except yt_dlp.utils.DownloadError as exc:
-        _raise_classified(db, exc)
+
+    _with_proxy_fallback(db, opts, _download)
     produced = sorted(workdir.glob(f"{name}.*"), key=lambda p: p.stat().st_size, reverse=True)
     produced = [p for p in produced if p.suffix in (".mp4", ".mkv", ".webm")]
     if not produced:

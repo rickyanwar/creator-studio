@@ -33,6 +33,8 @@ _REDIS_HASH = "model_health"
 _REDIS_TTL_S = 26 * 3600  # 26 hours
 _PROBE_TIMEOUT_S = 40.0
 _INTER_PROBE_PAUSE_S = 0.5
+COOLDOWN_S = 900
+_COOLDOWN_KEY = "ai:model_cooldown:{model}"
 
 
 # ── internal helpers ─────────────────────────────────────────────────────────
@@ -187,12 +189,46 @@ def check_all() -> None:
     r.expire(_REDIS_HASH, _REDIS_TTL_S)
 
 
-def is_dead(model: str) -> bool:
-    """Return True only if Redis records this model as dead and the record is
-    < 26 h old.  Any Redis error → False (fail-open: prefer a slow call over
-    silently emptying the fallback chain)."""
+def note_failure(model: str, exc_or_text) -> bool:
+    """Put a non-cx model on a short cooldown after an account/dead/unavailable
+    failure so subsequent requests skip it.  Fail-open on any Redis error."""
+    if not model or model.startswith("cx/"):
+        return False
+
+    from app.services.ai_errors import is_account_error
+
+    text = str(exc_or_text)
+    if not (is_account_error(exc_or_text) or _classify_error(text)[0] in ("dead", "unavailable")):
+        return False
+
+    snippet = text[:200]
     try:
         r = _get_redis()
+        r.set(_COOLDOWN_KEY.format(model=model), snippet, ex=COOLDOWN_S)
+        logger.info("model %s cooling down %ss: %s", model, COOLDOWN_S, snippet)
+        return True
+    except Exception as exc:
+        logger.debug("model_health.note_failure(%s) Redis error (fail-open): %s", model, exc)
+        return False
+
+
+def is_dead(model: str) -> bool:
+    """Return True if the model is in cooldown or Redis records it as dead and
+    the record is < 26 h old.  Any Redis error → False (fail-open: prefer a
+    slow call over silently emptying the fallback chain)."""
+    try:
+        r = _get_redis()
+    except Exception as exc:
+        logger.debug("model_health.is_dead(%s) Redis error (fail-open): %s", model, exc)
+        return False
+
+    try:
+        if r.get(_COOLDOWN_KEY.format(model=model)) is not None:
+            return True
+    except Exception as exc:
+        logger.debug("model_health.is_dead(%s) cooldown check error (fail-open): %s", model, exc)
+
+    try:
         raw = r.hget(_REDIS_HASH, model)
         if not raw:
             return False

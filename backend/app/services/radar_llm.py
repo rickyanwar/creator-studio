@@ -131,6 +131,11 @@ class RadarLlm:
                 return _parse_json_dict(raw)
             except Exception as exc:
                 logger.warning("RadarLlm model %s failed: %s", model, type(exc).__name__)
+                try:
+                    from app.services import model_health
+                    model_health.note_failure(model, exc)
+                except Exception:
+                    pass
                 continue
 
         return None

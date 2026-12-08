@@ -252,7 +252,7 @@ def _parse_news_copy(raw: str) -> tuple[str, bool, str, str, str]:
     match = re.search(r"\{.*\}", cleaned, flags=re.DOTALL)
     if not match:
         raise ValueError(f"no JSON object in AI output: {raw[:200]!r}")
-    data = json.loads(match.group(0))
+    data = json.loads(match.group(0), strict=False)
     category = str(data.get("type") or "news").strip().lower()
     if category not in ("news", "quote"):
         category = "news"
@@ -507,7 +507,7 @@ def _parse_discussion_factcheck(raw: str) -> tuple[bool, str]:
     match = re.search(r"\{.*\}", cleaned, flags=re.DOTALL)
     if not match:
         raise ValueError(f"no JSON object in AI output: {raw[:200]!r}")
-    data = json.loads(match.group(0))
+    data = json.loads(match.group(0), strict=False)
     valid = bool(data.get("valid", True))
     reason = str(data.get("reason") or "").strip()
     return valid, reason
@@ -539,7 +539,7 @@ def _parse_discussion_copy(raw: str) -> tuple[str, str, str, str]:
     match = re.search(r"\{.*\}", cleaned, flags=re.DOTALL)
     if not match:
         raise ValueError(f"no JSON object in AI output: {raw[:200]!r}")
-    data = json.loads(match.group(0))
+    data = json.loads(match.group(0), strict=False)
     label = str(data.get("label") or "DISCUSSION").strip().upper()
     if label not in _DISCUSSION_LABELS:
         # tolerate "HOTTAKE"/"HOT-TAKE"/etc.
@@ -765,11 +765,29 @@ def news_copy_thread(fanpage) -> str | None:
     return f"news-copy-{niche}"
 
 
+def _session_for(*objs):
+    """Return the SQLAlchemy Session bound to the first mapped ORM argument, if any."""
+    from sqlalchemy.orm import InstanceState, object_session
+
+    for obj in objs:
+        if obj is not None and isinstance(getattr(obj, "_sa_instance_state", None), InstanceState):
+            sess = object_session(obj)
+            if sess is not None:
+                return sess
+    return None
+
+
 def _generate_news_with_fallback(
     prompt: str, force_provider: AIProviderName | None, *, fanpage, article, context: str,
     endpoint: GptcliTextEndpoint | None, thread: str | None,
     parse_fn=_parse_news_copy, invalid_output_reason: str = "invalid_news_copy",
+    db=None,
 ):
+    from app.database import release_read_tx
+
+    fanpage_id = fanpage.id
+    article_id = article.id
+    session = db if db is not None else _session_for(fanpage, article)
     if endpoint is not None and thread is not None and force_provider is None:
         import time
         from app.services.gptcli_client import generate_text
@@ -777,10 +795,11 @@ def _generate_news_with_fallback(
 
         start = time.monotonic()
         event = {
-            "context": f"{context}_chatgpt", "fanpage_id": fanpage.id, "article_id": article.id,
+            "context": f"{context}_chatgpt", "fanpage_id": fanpage_id, "article_id": article_id,
             "models_tried": [f"gptcli:{endpoint.profile}"],
         }
         new_story = "Write only about the current article using its current brand instructions. Ignore earlier stories and outputs.\n\n"
+        release_read_tx(session)
         try:
             reply = generate_text(endpoint, new_story + prompt, news_thread=thread, max_wait_s=240)
             result = parse_fn(reply.text)
@@ -797,9 +816,10 @@ def _generate_news_with_fallback(
             )
             # PublishJob.ai_provider_used is a legacy enum. The event stores the actual engine.
             return result, None
+    release_read_tx(session)
     return _generate_with_fallback(
         prompt, parse_fn, force_provider, context=context,
-        fanpage_id=fanpage.id, article_id=article.id,
+        fanpage_id=fanpage_id, article_id=article_id,
     )
 
 
@@ -892,7 +912,7 @@ def _parse_pinterest_keyword(raw: str) -> str:
     match = re.search(r"\{.*\}", cleaned, flags=re.DOTALL)
     if not match:
         raise ValueError(f"no JSON object in AI output: {raw[:200]!r}")
-    data = json.loads(match.group(0))
+    data = json.loads(match.group(0), strict=False)
     keyword = str(data.get("keyword") or "").strip()
     if not keyword:
         raise ValueError(f"AI output missing keyword: {raw[:200]!r}")
@@ -940,7 +960,7 @@ def _parse_pinterest_hashtags(raw: str) -> str:
     match = re.search(r"\{.*\}", cleaned, flags=re.DOTALL)
     if not match:
         raise ValueError(f"no JSON object in AI output: {raw[:200]!r}")
-    data = json.loads(match.group(0))
+    data = json.loads(match.group(0), strict=False)
     tags = str(data.get("hashtags") or "").strip()
     if not tags:
         raise ValueError(f"AI output missing hashtags: {raw[:200]!r}")
@@ -1043,14 +1063,14 @@ No markdown fences, no explanation."""
         array_match = re.search(r"\[.*\]", cleaned, flags=re.DOTALL)
         if array_match:
             try:
-                data = json.loads(array_match.group(0))
+                data = json.loads(array_match.group(0), strict=False)
             except Exception:
                 pass
         if data is None:
             obj_match = re.search(r"\{.*\}", cleaned, flags=re.DOTALL)
             if obj_match:
                 try:
-                    obj = json.loads(obj_match.group(0))
+                    obj = json.loads(obj_match.group(0), strict=False)
                     if isinstance(obj, list):
                         data = obj
                     elif isinstance(obj, dict):

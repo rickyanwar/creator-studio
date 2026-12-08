@@ -24,7 +24,7 @@ import pytz
 import redis
 
 from app.tasks.celery_app import celery_app
-from app.database import SessionLocal
+from app.database import SessionLocal, release_read_tx
 from app.config import get_settings
 
 logger = logging.getLogger(__name__)
@@ -370,8 +370,10 @@ def _resolve_effective_backend(source_backend, db):
 def _fetch_medias(source, backend, db, amount: int) -> list:
     """Fetch recent posts using the login-free web viewer path."""
     from app.services.ig_viewer_scraper import fetch_recent_posts, ViewerBusyError, ViewerScrapeError
+    ig_username = source.ig_username
+    release_read_tx(db)
     try:
-        medias = fetch_recent_posts(source.ig_username, amount=amount)
+        medias = fetch_recent_posts(ig_username, amount=amount)
         source.last_crawl_error = None
         db.commit()
         return medias
@@ -380,7 +382,7 @@ def _fetch_medias(source, backend, db, amount: int) -> list:
         msg = msg[:512]
         source.last_crawl_error = msg
         db.commit()
-        logger.warning("Viewer all tiers failed for @%s: %s", source.ig_username, msg)
+        logger.warning("Viewer all tiers failed for @%s: %s", ig_username, msg)
         return []
     except ViewerBusyError:
         raise  # propagate — crawl_single_source will retry

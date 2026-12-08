@@ -384,7 +384,7 @@ def generate_caption(
     # model doesn't mean the whole provider is down.
     if _router_enabled():
         last_router_exc: Exception | None = None
-        from app.services.model_health import is_dead
+        from app.services.model_health import is_dead, note_failure
         from app.services.nine_router import get_nine_router_config
 
         default_model = get_nine_router_config().model
@@ -411,6 +411,10 @@ def generate_caption(
             except Exception as router_exc:
                 last_router_exc = router_exc
                 logger.warning("9Router model %s failed: %s", effective, router_exc)
+                try:
+                    note_failure(effective, router_exc)
+                except Exception:
+                    pass
         logger.warning("All 9Router models failed: %s — falling back to Gemini/Groq", last_router_exc)
 
     # Auto failover logic

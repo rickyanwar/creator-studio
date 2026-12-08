@@ -13,6 +13,7 @@ Xvfb headed fallback:
 """
 
 import contextlib
+import inspect
 import json
 import logging
 import os
@@ -29,6 +30,22 @@ from random import randint, uniform, choice
 from typing import Any, Optional, Sequence
 from urllib.parse import urlsplit
 
+try:
+    from app.services.browser_tmp_cleanup import (
+        extract_user_data_dirs,
+        remove_profiles,
+        sweep_stale_profiles,
+    )
+except ModuleNotFoundError:
+    # Isolated live-check harness copies only SERVICE_FILES without browser_tmp_cleanup.
+    def extract_user_data_dirs(args):  # type: ignore[misc]
+        return []
+
+    def remove_profiles(paths, *, tmp_dir=None):  # type: ignore[misc]
+        return 0
+
+    def sweep_stale_profiles(*args, **kwargs):  # type: ignore[misc]
+        return 0
 from app.services.ig_media import IGMedia, normalise_post, is_video_node as _is_video_node
 from app.services.ig_viewer_health import record_tier_result
 from app.services.ig_viewer_sanitize import sanitize_error
@@ -349,7 +366,50 @@ def _bezier_point(t: float, p0: tuple, p1: tuple, p2: tuple) -> tuple:
     return (x, y)
 
 
-def _human_mouse_move(page, target_x: float, target_y: float) -> None:
+def _check_deadline(deadline: Optional[float], tier: str) -> None:
+    """Raise ViewerTierError when the per-tier wall-clock deadline is reached."""
+    if deadline is not None and time.monotonic() >= deadline:
+        raise ViewerTierError(f"{tier}: tier budget exceeded")
+
+
+def _remaining_ms(deadline: Optional[float], max_ms: int = 30000) -> int:
+    """Return remaining budget in milliseconds, clamped to [1, max_ms]."""
+    if deadline is None:
+        return max_ms
+    return max(1, min(max_ms, int((deadline - time.monotonic()) * 1000)))
+
+
+def _wait_timeout(page, ms: int, deadline: Optional[float], tier: str) -> None:
+    """Sleep up to ms milliseconds on page without exceeding deadline."""
+    _check_deadline(deadline, tier)
+    wait_ms = ms if deadline is None else _remaining_ms(deadline, ms)
+    page.wait_for_timeout(wait_ms)
+    _check_deadline(deadline, tier)
+
+
+def _wait_load_state(target, state: Optional[str] = None, *,
+                     max_ms: int = 30000,
+                     deadline: Optional[float] = None,
+                     tier: str = "viewer") -> None:
+    """Call wait_for_load_state with timeout capped by deadline, checking expiry after."""
+    _check_deadline(deadline, tier)
+    kwargs: dict[str, Any] = {}
+    if deadline is not None:
+        kwargs["timeout"] = _remaining_ms(deadline, max_ms)
+    elif max_ms != 30000:
+        kwargs["timeout"] = max_ms
+    try:
+        if state is None:
+            target.wait_for_load_state(**kwargs)
+        else:
+            target.wait_for_load_state(state, **kwargs)
+    except Exception as exc:
+        _reraise_if_cancelled(exc)
+    _check_deadline(deadline, tier)
+
+
+def _human_mouse_move(page, target_x: float, target_y: float,
+                      deadline: Optional[float] = None, tier: str = "viewer") -> None:
     """Move mouse to target via Bezier curve with human-like timing (sync API)."""
     start_x = uniform(50, 800)
     start_y = uniform(50, 600)
@@ -365,27 +425,35 @@ def _human_mouse_move(page, target_x: float, target_y: float) -> None:
         t_eased = t * t * (3 - 2 * t)  # ease-in-out
         x, y = _bezier_point(t_eased, (start_x, start_y), (ctrl_x, ctrl_y), (target_x, target_y))
         page.mouse.move(x, y)
-        page.wait_for_timeout(randint(5, 25))
+        _wait_timeout(page, randint(5, 25), deadline, tier)
 
     # Overshoot + correction
     overshoot = uniform(2, 8)
     page.mouse.move(target_x + overshoot, target_y + overshoot * 0.5)
-    page.wait_for_timeout(randint(30, 80))
+    _wait_timeout(page, randint(30, 80), deadline, tier)
     page.mouse.move(target_x, target_y)
 
 
-def _simulate_human_behavior(page) -> None:
+def _simulate_human_behavior(page, deadline: Optional[float] = None, tier: str = "viewer") -> None:
     """Lightweight human behaviour: dwell, mouse move, scroll (~2s)."""
-    page.wait_for_timeout(randint(1000, 2500))
+    _wait_timeout(page, randint(1000, 2500), deadline, tier)
     try:
-        _human_mouse_move(page, uniform(200, 1200), uniform(200, 700))
-    except Exception:
-        pass
+        if deadline is None:
+            _human_mouse_move(page, uniform(200, 1200), uniform(200, 700))
+        else:
+            _human_mouse_move(page, uniform(200, 1200), uniform(200, 700),
+                              deadline=deadline, tier=tier)
+    except ViewerTierError:
+        raise
+    except Exception as exc:
+        _reraise_if_cancelled(exc)
     try:
         page.evaluate(f"window.scrollBy({{ top: {randint(100, 400)}, behavior: 'smooth' }})")
-        page.wait_for_timeout(randint(200, 500))
-    except Exception:
-        pass
+        _wait_timeout(page, randint(200, 500), deadline, tier)
+    except ViewerTierError:
+        raise
+    except Exception as exc:
+        _reraise_if_cancelled(exc)
 
 
 def _small_mouse_jitter(page) -> None:
@@ -491,15 +559,62 @@ def _is_browser_process(pid: int, proc_dir: str = "/proc") -> bool:
     return any(marker in basename for marker in _BROWSER_PROCESS_MARKERS)
 
 
+def _read_browser_profile_dirs(pid: int, proc_dir: str = "/proc") -> list[str]:
+    cmdline_path = os.path.join(proc_dir, str(pid), "cmdline")
+    try:
+        with open(cmdline_path, "rb") as f:
+            data = f.read()
+    except OSError:
+        return []
+    if not data:
+        return []
+    args = [part.decode("utf-8", errors="replace") for part in data.split(b"\0")]
+    return extract_user_data_dirs(args)
+
+
+def _pid_exited(pid: int, proc_dir: str = "/proc") -> bool:
+    stat_path = os.path.join(proc_dir, str(pid), "stat")
+    try:
+        with open(stat_path, "r") as f:
+            stat = f.read()
+        state = stat.rsplit(")", 1)[1].split()[0]
+        return state in ("Z", "X")
+    except OSError:
+        return True
+    except IndexError:
+        return False
+
+
+def _wait_pids_exit(pids: list[int], proc_dir: str = "/proc", timeout_s: float = 2.0) -> None:
+    deadline = time.monotonic() + timeout_s
+    remaining = list(pids)
+    while remaining and time.monotonic() < deadline:
+        remaining = [pid for pid in remaining if not _pid_exited(pid, proc_dir)]
+        if remaining:
+            time.sleep(0.05)
+
+
 def _kill_browser_processes(proc_dir: str = "/proc") -> int:
-    killed = 0
+    targets: list[tuple[int, list[str]]] = []
     for pid in _descendant_pids(os.getpid(), proc_dir):
         if _is_browser_process(pid, proc_dir):
-            try:
-                os.kill(pid, signal.SIGKILL)
-                killed += 1
-            except (ProcessLookupError, PermissionError):
-                pass
+            targets.append((pid, _read_browser_profile_dirs(pid, proc_dir)))
+
+    killed = 0
+    killed_pids: list[int] = []
+    profile_dirs: list[str] = []
+    for pid, dirs in targets:
+        try:
+            os.kill(pid, signal.SIGKILL)
+            killed += 1
+            killed_pids.append(pid)
+            profile_dirs.extend(dirs)
+        except (ProcessLookupError, PermissionError):
+            pass
+
+    if killed_pids and profile_dirs:
+        _wait_pids_exit(killed_pids, proc_dir, timeout_s=2.0)
+        remove_profiles(profile_dirs)
     return killed
 
 
@@ -530,13 +645,23 @@ def _session_watchdog(seconds: int, label: str):
 
 # ── Cloudflare detection + solving (sync, ported from reference) ──────────────
 
-def _get_page_content(page, max_retries: int = 20) -> str:
+def _get_page_content(page, max_retries: int = 20,
+                      deadline: Optional[float] = None, tier: str = "cloudflare") -> str:
     for _ in range(max_retries):
+        _check_deadline(deadline, tier)
         try:
             return page.content() or ""
-        except Exception:
-            page.wait_for_timeout(500)
+        except Exception as exc:
+            _reraise_if_cancelled(exc)
+            _wait_timeout(page, 500, deadline, tier)
+    _check_deadline(deadline, tier)
     return ""
+
+
+def _read_page_content(page, deadline: Optional[float], tier: str) -> str:
+    if deadline is None:
+        return _get_page_content(page)
+    return _get_page_content(page, deadline=deadline, tier=tier)
 
 
 def _detect_cloudflare(page_content: str) -> Optional[str]:
@@ -550,14 +675,12 @@ def _detect_cloudflare(page_content: str) -> Optional[str]:
     return None
 
 
-def _solve_cloudflare(page, depth: int = 0) -> None:
+def _solve_cloudflare(page, depth: int = 0,
+                      deadline: Optional[float] = None, tier: str = "cloudflare") -> None:
     """Attempt to solve a Cloudflare challenge (sync API). Max 3 attempts."""
-    try:
-        page.wait_for_load_state("networkidle", timeout=5000)
-    except Exception:
-        pass
+    _wait_load_state(page, "networkidle", max_ms=5000, deadline=deadline, tier=tier)
 
-    challenge_type = _detect_cloudflare(_get_page_content(page))
+    challenge_type = _detect_cloudflare(_read_page_content(page, deadline, tier))
     if not challenge_type:
         return
 
@@ -565,15 +688,13 @@ def _solve_cloudflare(page, depth: int = 0) -> None:
 
     if challenge_type == "non-interactive":
         attempts = 0
-        while "<title>Just a moment...</title>" in _get_page_content(page):
+        while "<title>Just a moment...</title>" in _read_page_content(page, deadline, tier):
+            _check_deadline(deadline, tier)
             if attempts >= 30:
                 logger.info("Non-interactive CF still present after 30s")
                 break
-            page.wait_for_timeout(1000)
-            try:
-                page.wait_for_load_state()
-            except Exception:
-                pass
+            _wait_timeout(page, 1000, deadline, tier)
+            _wait_load_state(page, deadline=deadline, tier=tier)
             attempts += 1
         return
 
@@ -582,25 +703,24 @@ def _solve_cloudflare(page, depth: int = 0) -> None:
     if challenge_type != "embedded":
         box_selector = ".main-content p+div>div>div"
         spinner_attempts = 0
-        while "Verifying you are human." in _get_page_content(page):
+        while "Verifying you are human." in _read_page_content(page, deadline, tier):
+            _check_deadline(deadline, tier)
             if spinner_attempts >= 20:
                 break
-            page.wait_for_timeout(500)
+            _wait_timeout(page, 500, deadline, tier)
             spinner_attempts += 1
 
     outer_box = {}
     iframe = page.frame(url=_CF_PATTERN)
     if iframe is not None:
-        try:
-            iframe.wait_for_load_state("load")
-        except Exception:
-            pass
+        _wait_load_state(iframe, "load", deadline=deadline, tier=tier)
         if challenge_type != "embedded":
             vis_attempts = 0
             while not iframe.frame_element().is_visible():
+                _check_deadline(deadline, tier)
                 if vis_attempts >= 20:
                     break
-                page.wait_for_timeout(500)
+                _wait_timeout(page, 500, deadline, tier)
                 vis_attempts += 1
         try:
             outer_box = iframe.frame_element().bounding_box()
@@ -608,7 +728,7 @@ def _solve_cloudflare(page, depth: int = 0) -> None:
             outer_box = {}
 
     if not iframe or not outer_box:
-        if "<title>Just a moment...</title>" not in _get_page_content(page):
+        if "<title>Just a moment...</title>" not in _read_page_content(page, deadline, tier):
             logger.info("CF resolved without click")
             return
         try:
@@ -625,10 +745,15 @@ def _solve_cloudflare(page, depth: int = 0) -> None:
 
     # Bezier move to checkbox before clicking
     try:
-        _human_mouse_move(page, cx, cy)
-        page.wait_for_timeout(randint(100, 300))
-    except Exception:
-        pass
+        if deadline is None:
+            _human_mouse_move(page, cx, cy)
+        else:
+            _human_mouse_move(page, cx, cy, deadline=deadline, tier=tier)
+        _wait_timeout(page, randint(100, 300), deadline, tier)
+    except ViewerTierError:
+        raise
+    except Exception as exc:
+        _reraise_if_cancelled(exc)
 
     try:
         page.mouse.click(cx, cy, delay=randint(100, 200), button="left")
@@ -636,37 +761,38 @@ def _solve_cloudflare(page, depth: int = 0) -> None:
         logger.warning("CF click failed: %s", e)
         return
 
-    try:
-        page.wait_for_load_state("networkidle", timeout=5000)
-    except Exception:
-        pass
+    _wait_load_state(page, "networkidle", max_ms=5000, deadline=deadline, tier=tier)
 
     if challenge_type != "embedded":
         attempts = 0
-        while "<title>Just a moment...</title>" in _get_page_content(page):
+        while "<title>Just a moment...</title>" in _read_page_content(page, deadline, tier):
+            _check_deadline(deadline, tier)
             if attempts >= 100:
                 break
-            page.wait_for_timeout(100)
+            _wait_timeout(page, 100, deadline, tier)
             attempts += 1
 
-    _wait_for_stability(page)
+    if deadline is None:
+        _wait_for_stability(page)
+    else:
+        _wait_for_stability(page, deadline=deadline, tier=tier)
 
-    if "<title>Just a moment...</title>" not in _get_page_content(page):
+    if "<title>Just a moment...</title>" not in _read_page_content(page, deadline, tier):
         logger.info("CF solved")
         return
 
     if depth >= 2:
         logger.info("CF unsolved after 3 attempts")
         return
-    _solve_cloudflare(page, depth + 1)
+    if deadline is None:
+        _solve_cloudflare(page, depth + 1)
+    else:
+        _solve_cloudflare(page, depth + 1, deadline=deadline, tier=tier)
 
 
-def _wait_for_stability(page) -> None:
+def _wait_for_stability(page, deadline: Optional[float] = None, tier: str = "viewer") -> None:
     for state in ("load", "domcontentloaded"):
-        try:
-            page.wait_for_load_state(state)
-        except Exception:
-            pass
+        _wait_load_state(page, state, deadline=deadline, tier=tier)
 
 
 def _navigation_failure(exc: Exception, *, on_goto=True) -> bool:
@@ -693,34 +819,61 @@ def _failure_kind(page, kind: str) -> str:
     return kind
 
 
-def _navigate(page, url: str) -> None:
+def _navigate(page, url: str, deadline: Optional[float] = None, tier: str = "viewer") -> None:
     """BrowserSession.fetch order: commit, evaluate, stability, CF, stability, action, humanize."""
+    _check_deadline(deadline, tier)
     try:
-        response = page.goto(url, referer="https://www.google.com/", wait_until="commit")
+        if deadline is None:
+            response = page.goto(url, referer="https://www.google.com/", wait_until="commit")
+        else:
+            response = page.goto(url, referer="https://www.google.com/", wait_until="commit",
+                                 timeout=_remaining_ms(deadline, 30000))
     except Exception:
+        _check_deadline(deadline, tier)
         try:
-            response = page.goto(url, referer="https://www.google.com/")
+            if deadline is None:
+                response = page.goto(url, referer="https://www.google.com/")
+            else:
+                response = page.goto(url, referer="https://www.google.com/",
+                                     timeout=_remaining_ms(deadline, 30000))
         except Exception as exc:
+            _reraise_if_cancelled(exc)
+            _check_deadline(deadline, tier)
             kind = "site_down" if _navigation_failure(exc) else "script"
             raise ViewerTierError(sanitize_error(f"Navigation failed for {url}: {exc}"), kind=kind) from exc
+    _check_deadline(deadline, tier)
     if response and (script := getattr(page.context, "_ig_stealth_script", None)):
         try:
             page.evaluate(script)
         except Exception as exc:
             logger.debug("Stealth script injection error: %s", exc)
-    _wait_for_stability(page)
+    if deadline is None:
+        _wait_for_stability(page)
+    else:
+        _wait_for_stability(page, deadline=deadline, tier=tier)
     if not response:
         raise ViewerTierError(sanitize_error(f"No response for {url}"), kind="script")
     if response.status >= 500:
         raise ViewerTierError(sanitize_error(f"HTTP {response.status} for {url}"), kind="site_down")
-    _solve_cloudflare(page)
-    _wait_for_stability(page)
+    if deadline is None:
+        _solve_cloudflare(page)
+        _wait_for_stability(page)
+    else:
+        _solve_cloudflare(page, deadline=deadline, tier=tier)
+        _wait_for_stability(page, deadline=deadline, tier=tier)
 
 
-def _after_page_action(page) -> None:
+def _after_page_action(page, deadline: Optional[float] = None, tier: str = "viewer") -> None:
+    _check_deadline(deadline, tier)
     try:
-        _simulate_human_behavior(page)
+        if deadline is None:
+            _simulate_human_behavior(page)
+        else:
+            _simulate_human_behavior(page, deadline=deadline, tier=tier)
+    except ViewerTierError:
+        raise
     except Exception as exc:
+        _reraise_if_cancelled(exc)
         logger.debug("Human behavior error: %s", exc)
 
 
@@ -741,6 +894,7 @@ def _resolve_timezone() -> str:
 
 def _launch_browser():
     """Launch sync patchright with master_fetch stealthy browser settings."""
+    sweep_stale_profiles()
     from patchright.sync_api import sync_playwright  # lazy!
 
     pw = sync_playwright().start()
@@ -829,13 +983,14 @@ def _anonyig_item_to_node(item: dict) -> dict:
     }
 
 
-def _tier_profile_viewer(page, username: str, url: str, name: str) -> list[dict]:
+def _tier_profile_viewer(page, username: str, url: str, name: str,
+                         deadline: Optional[float] = None) -> list[dict]:
     """GramSnap/AnonyIG reference page_action; return intercepted postsV2 nodes."""
-    deadline = time.monotonic() + _TIER_TIMEOUT
+    tier_deadline = time.monotonic() + _TIER_TIMEOUT
     captured: list[dict] = []
 
     def _on_response(resp):
-        if time.monotonic() > deadline:
+        if time.monotonic() > tier_deadline or (deadline is not None and time.monotonic() >= deadline):
             return
         if "postsV2" in resp.url or "posts" in resp.url:
             try:
@@ -856,17 +1011,25 @@ def _tier_profile_viewer(page, username: str, url: str, name: str) -> list[dict]
 
     page.on("response", _on_response)
 
-    _navigate(page, url)
-    page.wait_for_timeout(randint(2000, 4000))
-    page.wait_for_selector(".search-form__input", timeout=20000)
+    if deadline is None:
+        _navigate(page, url)
+    else:
+        _navigate(page, url, deadline=deadline, tier=name)
+    _wait_timeout(page, randint(2000, 4000), deadline, name)
+    selector_timeout = 20000 if deadline is None else _remaining_ms(deadline, 20000)
+    page.wait_for_selector(".search-form__input", timeout=selector_timeout)
+    _check_deadline(deadline, name)
     page.fill(".search-form__input", username)
-    page.wait_for_timeout(randint(1000, 2000))
+    _wait_timeout(page, randint(1000, 2000), deadline, name)
     page.click(".search-form__button")
     for _ in range(35):
-        if captured or time.monotonic() > deadline:
+        if captured or time.monotonic() > tier_deadline:
             break
-        page.wait_for_timeout(1000)
-    _after_page_action(page)
+        _wait_timeout(page, 1000, deadline, name)
+    if deadline is None:
+        _after_page_action(page)
+    else:
+        _after_page_action(page, deadline=deadline, tier=name)
     if captured:
         return captured
     try:
@@ -880,39 +1043,49 @@ def _tier_profile_viewer(page, username: str, url: str, name: str) -> list[dict]
     raise ViewerTierError(f"{name}: no posts captured")
 
 
-def _tier_anonyig(page, username: str) -> list[dict]:
+def _tier_anonyig(page, username: str, deadline: Optional[float] = None) -> list[dict]:
     try:
-        return _tier_profile_viewer(page, username, "https://anonyig.com/en1/instagram-profile-viewer/", "anonyig")
+        if deadline is None:
+            return _tier_profile_viewer(page, username, "https://anonyig.com/en1/instagram-profile-viewer/", "anonyig")
+        return _tier_profile_viewer(page, username, "https://anonyig.com/en1/instagram-profile-viewer/", "anonyig",
+                                    deadline=deadline)
     except ViewerTierError as exc:
         exc.kind = _failure_kind(page, exc.kind)
         raise
     except Exception as exc:
         _reraise_if_cancelled(exc)
+        _check_deadline(deadline, "anonyig")
         raise ViewerTierError(sanitize_error(f"anonyig: {exc}"),
                               kind=_failure_kind(page, "site_down" if _navigation_failure(exc, on_goto=False)
                                                  else "script")) from exc
 
 
-def _tier_gramsnap(page, username: str) -> list[dict]:
+def _tier_gramsnap(page, username: str, deadline: Optional[float] = None) -> list[dict]:
     try:
-        return _tier_profile_viewer(page, username, "https://gramsnap.com/en/instagram-profile-viewer/", "gramsnap")
+        if deadline is None:
+            return _tier_profile_viewer(page, username, "https://gramsnap.com/en/instagram-profile-viewer/", "gramsnap")
+        return _tier_profile_viewer(page, username, "https://gramsnap.com/en/instagram-profile-viewer/", "gramsnap",
+                                    deadline=deadline)
     except ViewerTierError as exc:
         exc.kind = _failure_kind(page, exc.kind)
         raise
     except Exception as exc:
         _reraise_if_cancelled(exc)
+        _check_deadline(deadline, "gramsnap")
         raise ViewerTierError(sanitize_error(f"gramsnap: {exc}"),
                               kind=_failure_kind(page, "site_down" if _navigation_failure(exc, on_goto=False)
                                                  else "script")) from exc
 
 
-def _tier_igstoryviewer(page, username: str) -> list[dict]:
+def _tier_igstoryviewer(page, username: str, deadline: Optional[float] = None) -> list[dict]:
     """Reference fetch_via_igstoryviewer page action."""
     captured: list[dict] = []
     api_urls = deque(maxlen=3)
     posts_tab_clicked = False
 
     def _on_response(resp):
+        if deadline is not None and time.monotonic() >= deadline:
+            return
         host = urlsplit(resp.url).hostname or ""
         if host == "igstoryviewer.to" or host.endswith(".igstoryviewer.to"):
             logger.debug("igstoryviewer response: %s", sanitize_error(resp.url))
@@ -931,19 +1104,26 @@ def _tier_igstoryviewer(page, username: str) -> list[dict]:
     page.on("response", _on_response)
 
     try:
-        _navigate(page, "https://igstoryviewer.to/en/")
-        page.wait_for_selector("input", timeout=15000)
+        _check_deadline(deadline, "igstoryviewer")
+        if deadline is None:
+            _navigate(page, "https://igstoryviewer.to/en/")
+            page.wait_for_selector("input", timeout=15000)
+        else:
+            _navigate(page, "https://igstoryviewer.to/en/", deadline=deadline, tier="igstoryviewer")
+            _check_deadline(deadline, "igstoryviewer")
+            page.wait_for_selector("input", timeout=_remaining_ms(deadline, 15000))
+            _check_deadline(deadline, "igstoryviewer")
         page.fill("input[placeholder*='username' i]", username)
         page.evaluate("""() => {
             let btn = document.querySelector('button[type="submit"]');
             if (btn) btn.click();
         }""")
         for _ in range(20):
-            page.wait_for_timeout(1000)
+            _wait_timeout(page, 1000, deadline, "igstoryviewer")
             if captured:
                 return captured
             if any(text.strip() == "Posts" for text in page.locator("span").all_inner_texts()):
-                page.wait_for_timeout(int(uniform(0.5, 1.5) * 1000))
+                _wait_timeout(page, int(uniform(0.5, 1.5) * 1000), deadline, "igstoryviewer")
                 if captured:
                     return captured
                 posts_tab_clicked = bool(page.evaluate("""() => {
@@ -960,13 +1140,17 @@ def _tier_igstoryviewer(page, username: str) -> list[dict]:
         for _ in range(15):
             if captured:
                 break
-            page.wait_for_timeout(1000)
-        _after_page_action(page)
+            _wait_timeout(page, 1000, deadline, "igstoryviewer")
+        if deadline is None:
+            _after_page_action(page)
+        else:
+            _after_page_action(page, deadline=deadline, tier="igstoryviewer")
     except ViewerTierError as exc:
         exc.kind = _failure_kind(page, exc.kind)
         raise
     except Exception as exc:
         _reraise_if_cancelled(exc)
+        _check_deadline(deadline, "igstoryviewer")
         raise ViewerTierError(
             f"igstoryviewer: {sanitize_error(str(exc))}; Posts clicked={posts_tab_clicked}; "
             f"last API URLs={list(api_urls)}",
@@ -983,6 +1167,8 @@ def _tier_igstoryviewer(page, username: str) -> list[dict]:
 
 
 # ── Tier list ─────────────────────────────────────────────────────────────────
+
+TIER_BUDGET_S = 150
 
 _TIERS = [
     ("gramsnap", _tier_gramsnap),
@@ -1016,6 +1202,13 @@ def _record_result(tier: str, username: str, ok: bool,
         logger.warning("Tier %s health recording failed: %s", tier, exc)
 
 
+def _call_tier(tier_fn, page, username: str, deadline: Optional[float]):
+    """Invoke a tier function, passing deadline only if the callable declares it."""
+    if deadline is not None and "deadline" in inspect.signature(tier_fn).parameters:
+        return tier_fn(page, username, deadline=deadline)
+    return tier_fn(page, username)
+
+
 # ── Main entry point ─────────────────────────────────────────────────────────
 
 def _fetch_for_username(context, ig_username: str, amount: int, tiers_to_run: list) -> list[IGMedia]:
@@ -1028,9 +1221,10 @@ def _fetch_for_username(context, ig_username: str, amount: int, tiers_to_run: li
             time.sleep(uniform(2.0, _JITTER_MAX))
 
         page = None
+        tier_deadline = time.monotonic() + TIER_BUDGET_S
         try:
             page = _new_page(context)
-            raw_nodes = tier_fn(page, ig_username)
+            raw_nodes = _call_tier(tier_fn, page, ig_username, tier_deadline)
 
             # Classify nodes by explicit video flags vs parse result
             seen_codes: set[str] = set()
@@ -1215,7 +1409,7 @@ def fetch_with_tier(username: str, tier_name: str) -> list[IGMedia]:
     try:
         pw, browser, context = _launch_browser()
         page = _new_page(context)
-        raw_nodes = tier_fn(page, username)
+        raw_nodes = _call_tier(tier_fn, page, username, time.monotonic() + TIER_BUDGET_S)
         medias = [m for node in raw_nodes if not _is_video_node(node)
                   if (m := normalise_post(node)) is not None]
         medias.sort(key=lambda m: m.taken_at, reverse=True)

@@ -147,6 +147,11 @@ class Settings(BaseSettings):
     radar_sleep_start_wib: Optional[int] = None
     radar_sleep_end_wib: Optional[int] = None
 
+    # ── YouTube (Mode 7) ──────────────────────────
+    # Residential proxy (e.g. socks5://user:pass@host:port) used automatically
+    # only when YouTube bot-blocks a direct request and Settings.youtube_proxy is unset.
+    youtube_fallback_proxy: str = ""
+
     # ── Design renderer (Phase 2D) ────────────────
     renderer_url: str = "http://renderer:3001"
 
