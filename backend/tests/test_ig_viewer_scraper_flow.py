@@ -723,7 +723,11 @@ def test_anonyig_items_response_handling():
     page = MagicMock()
     handlers = {}
     page.on.side_effect = lambda event, handler: handlers.setdefault(event, handler)
-    response = MagicMock(url="https://api-wh.anonyig.com/api/v2/instagram/posts")
+    response = MagicMock(
+        url="https://api-wh.anonyig.com/api/v2/instagram/posts",
+        status=200,
+        headers={"content-type": "application/json; charset=utf-8"},
+    )
     response.json.return_value = {
         "result": {
             "items": [
@@ -743,15 +747,19 @@ def test_anonyig_items_response_handling():
             ]
         }
     }
+    request = MagicMock()
+    request.response.return_value = response
 
     def wait_with_response(milliseconds):
-        if milliseconds == 1000 and "response" in handlers:
-            handlers["response"](response)
+        if milliseconds == 1000 and "requestfinished" in handlers:
+            handlers["requestfinished"](request)
 
     with (patch.object(_scraper_mod, "_navigate"),
           patch.object(_scraper_mod, "_after_page_action")):
         page.wait_for_timeout.side_effect = wait_with_response
         nodes = _scraper_mod._tier_anonyig(page, "test")
+        assert "response" not in handlers
+        page.remove_listener.assert_called_once_with("requestfinished", handlers["requestfinished"])
         assert len(nodes) == 1
         node = nodes[0]
         assert node["id"] == "12345"
@@ -765,15 +773,22 @@ def test_igstoryviewer_posts_response_and_failure_hint():
     handlers = {}
     page.on.side_effect = lambda event, handler: handlers.setdefault(event, handler)
     page.evaluate.side_effect = [None, True]
-    response = MagicMock(url="https://media.igstoryviewer.to/api/instagram/posts?user=test")
+    response = MagicMock(
+        url="https://media.igstoryviewer.to/api/instagram/posts?user=test",
+        status=200,
+        headers={"content-type": "application/json"},
+    )
     response.json.return_value = {"data": {"posts": [{"node": {"code": "ABC"}}]}}
+    request = MagicMock()
+    request.response.return_value = response
 
     def wait_with_response(milliseconds):
         if milliseconds == 1000:
-            handlers["response"](response)
+            handlers["requestfinished"](request)
 
     def navigate_with_response(page, url):
-        assert "response" in handlers
+        assert "requestfinished" in handlers
+        assert "response" not in handlers
         assert url == "https://igstoryviewer.to/en/"
 
     with (patch.object(_scraper_mod, "_navigate", side_effect=navigate_with_response),
@@ -862,9 +877,15 @@ def test_igstoryviewer_success_with_embedded_turnstile_skips_classification():
     page.goto.return_value = MagicMock(status=200)
     handlers = {}
     page.on.side_effect = lambda event, handler: handlers.setdefault(event, handler)
-    response = MagicMock(url="https://media.igstoryviewer.to/api/instagram/posts")
+    response = MagicMock(
+        url="https://media.igstoryviewer.to/api/instagram/posts",
+        status=200,
+        headers={"content-type": "application/json"},
+    )
     response.json.return_value = {"data": {"posts": [{"node": {"code": "ABC"}}]}}
-    page.wait_for_timeout.side_effect = lambda _: handlers["response"](response)
+    request = MagicMock()
+    request.response.return_value = response
+    page.wait_for_timeout.side_effect = lambda _: handlers["requestfinished"](request)
     with (patch.object(_scraper_mod, "_solve_cloudflare") as solve,
           patch.object(_scraper_mod, "_failure_kind") as classify):
         assert _scraper_mod._tier_igstoryviewer(page, "user") == [{"code": "ABC"}]

@@ -983,64 +983,88 @@ def _anonyig_item_to_node(item: dict) -> dict:
     }
 
 
+def _is_json_ok_response(resp) -> bool:
+    """Return True when response has HTTP 200 status and a JSON content-type header."""
+    headers = resp.headers or {}
+    content_type = (headers.get("content-type", "") or "").lower()
+    return resp.status == 200 and "json" in content_type
+
+
 def _tier_profile_viewer(page, username: str, url: str, name: str,
                          deadline: Optional[float] = None) -> list[dict]:
     """GramSnap/AnonyIG reference page_action; return intercepted postsV2 nodes."""
     tier_deadline = time.monotonic() + _TIER_TIMEOUT
     captured: list[dict] = []
 
-    def _on_response(resp):
+    def _on_finished(req):
         if time.monotonic() > tier_deadline or (deadline is not None and time.monotonic() >= deadline):
             return
-        if "postsV2" in resp.url or "posts" in resp.url:
-            try:
-                js = resp.json()
-                res = js.get("result", {})
-                edges = res.get("edges", [])
-                if edges:
-                    for edge in edges:
-                        node = edge.get("node")
-                        if isinstance(node, dict):
-                            captured.append(node)
-                elif "items" in res:
-                    for it in res.get("items", []):
-                        if isinstance(it, dict):
-                            captured.append(_anonyig_item_to_node(it))
-            except Exception:
-                pass
+        try:
+            resp = req.response()
+        except Exception:
+            return
+        if resp is None or ("postsV2" not in resp.url and "posts" not in resp.url):
+            return
+        if not _is_json_ok_response(resp):
+            return
+        try:
+            js = resp.json()
+            res = js.get("result", {})
+            edges = res.get("edges", [])
+            if edges:
+                for edge in edges:
+                    node = edge.get("node")
+                    if isinstance(node, dict):
+                        captured.append(node)
+            elif "items" in res:
+                for it in res.get("items", []):
+                    if isinstance(it, dict):
+                        captured.append(_anonyig_item_to_node(it))
+        except Exception:
+            pass
 
-    page.on("response", _on_response)
+    page.on("requestfinished", _on_finished)
 
-    if deadline is None:
-        _navigate(page, url)
-    else:
-        _navigate(page, url, deadline=deadline, tier=name)
-    _wait_timeout(page, randint(2000, 4000), deadline, name)
-    selector_timeout = 20000 if deadline is None else _remaining_ms(deadline, 20000)
-    page.wait_for_selector(".search-form__input", timeout=selector_timeout)
-    _check_deadline(deadline, name)
-    page.fill(".search-form__input", username)
-    _wait_timeout(page, randint(1000, 2000), deadline, name)
-    page.click(".search-form__button")
-    for _ in range(35):
-        if captured or time.monotonic() > tier_deadline:
-            break
-        _wait_timeout(page, 1000, deadline, name)
-    if deadline is None:
-        _after_page_action(page)
-    else:
-        _after_page_action(page, deadline=deadline, tier=name)
-    if captured:
-        return captured
     try:
-        if page.locator(".alert").count() > 0:
-            raise ViewerTierError(f"{name}: not found or private")
-    except ViewerTierError:
-        raise
-    except Exception:
-        pass
+        if deadline is None:
+            _navigate(page, url)
+        else:
+            _navigate(page, url, deadline=deadline, tier=name)
+        _wait_timeout(page, randint(2000, 4000), deadline, name)
+        selector_timeout = 20000 if deadline is None else _remaining_ms(deadline, 20000)
+        page.wait_for_selector(".search-form__input", timeout=selector_timeout)
+        _check_deadline(deadline, name)
+        if deadline is None:
+            page.fill(".search-form__input", username)
+        else:
+            page.fill(".search-form__input", username, timeout=_remaining_ms(deadline, 15000))
+        _wait_timeout(page, randint(1000, 2000), deadline, name)
+        if deadline is None:
+            page.click(".search-form__button")
+        else:
+            page.click(".search-form__button", timeout=_remaining_ms(deadline, 15000))
+        for _ in range(35):
+            if captured or time.monotonic() > tier_deadline:
+                break
+            _wait_timeout(page, 1000, deadline, name)
+        if deadline is None:
+            _after_page_action(page)
+        else:
+            _after_page_action(page, deadline=deadline, tier=name)
+        if captured:
+            return captured
+        try:
+            if page.locator(".alert").count() > 0:
+                raise ViewerTierError(f"{name}: not found or private")
+        except ViewerTierError:
+            raise
+        except Exception:
+            pass
 
-    raise ViewerTierError(f"{name}: no posts captured")
+        raise ViewerTierError(f"{name}: no posts captured")
+    finally:
+        with contextlib.suppress(Exception):
+            page.remove_listener("requestfinished", _on_finished)
 
 
 def _tier_anonyig(page, username: str, deadline: Optional[float] = None) -> list[dict]:
@@ -1083,14 +1107,22 @@ def _tier_igstoryviewer(page, username: str, deadline: Optional[float] = None) -
     api_urls = deque(maxlen=3)
     posts_tab_clicked = False
 
-    def _on_response(resp):
+    def _on_finished(req):
         if deadline is not None and time.monotonic() >= deadline:
+            return
+        try:
+            resp = req.response()
+        except Exception:
+            return
+        if resp is None:
             return
         host = urlsplit(resp.url).hostname or ""
         if host == "igstoryviewer.to" or host.endswith(".igstoryviewer.to"):
             logger.debug("igstoryviewer response: %s", sanitize_error(resp.url))
         if "api/instagram/posts" in resp.url:
             api_urls.append(sanitize_error(resp.url))
+            if not _is_json_ok_response(resp):
+                return
             try:
                 js = resp.json()
                 items = js.get("data", {}).get("posts", [])
@@ -1101,19 +1133,21 @@ def _tier_igstoryviewer(page, username: str, deadline: Optional[float] = None) -
             except Exception as exc:
                 logger.debug("igstoryviewer posts response parse failed: %s", sanitize_error(str(exc)))
 
-    page.on("response", _on_response)
+    page.on("requestfinished", _on_finished)
 
     try:
         _check_deadline(deadline, "igstoryviewer")
         if deadline is None:
             _navigate(page, "https://igstoryviewer.to/en/")
             page.wait_for_selector("input", timeout=15000)
+            page.fill("input[placeholder*='username' i]", username)
         else:
             _navigate(page, "https://igstoryviewer.to/en/", deadline=deadline, tier="igstoryviewer")
             _check_deadline(deadline, "igstoryviewer")
             page.wait_for_selector("input", timeout=_remaining_ms(deadline, 15000))
             _check_deadline(deadline, "igstoryviewer")
-        page.fill("input[placeholder*='username' i]", username)
+            page.fill("input[placeholder*='username' i]", username,
+                      timeout=_remaining_ms(deadline, 15000))
         page.evaluate("""() => {
             let btn = document.querySelector('button[type="submit"]');
             if (btn) btn.click();
@@ -1156,6 +1190,9 @@ def _tier_igstoryviewer(page, username: str, deadline: Optional[float] = None) -
             f"last API URLs={list(api_urls)}",
             kind=_failure_kind(page, "site_down" if _navigation_failure(exc, on_goto=False) else "script"),
         ) from exc
+    finally:
+        with contextlib.suppress(Exception):
+            page.remove_listener("requestfinished", _on_finished)
     if captured:
         return captured
 

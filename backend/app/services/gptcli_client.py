@@ -568,6 +568,13 @@ def generate_image(
         time.sleep(FOLLOW_POLL_S)
 
 
+TEXT_SLOT_WAIT_S = 150
+TEXT_SLOT_POLL_S = 5.0
+NEWS_SLEEP_DEFAULT_S = 900
+NEWS_SLEEP_MIN_S = 300
+NEWS_SLEEP_MAX_S = 10800
+
+
 @contextmanager
 def _text_inflight_guard(profile: str, request_id: str, ttl_s: int):
     """Hold a per-profile Redis lock so at most one news-copy text job runs at a time."""
@@ -585,7 +592,7 @@ def _text_inflight_guard(profile: str, request_id: str, ttl_s: int):
         acquired = True
 
     if not acquired:
-        raise PolishUnavailable("chatgpt_busy", "another ChatGPT text job is in flight on this profile")
+        raise PolishUnavailable("chatgpt_inflight", "another ChatGPT text job is in flight on this profile")
 
     keep_inflight = False
     try:
@@ -599,6 +606,60 @@ def _text_inflight_guard(profile: str, request_id: str, ttl_s: int):
                 r.eval(_RELEASE_LUA, 1, key, request_id)
             except Exception as e:
                 logger.debug("gptcli: text inflight release skipped (%s)", type(e).__name__)
+
+
+def wait_for_text_slot(
+    profile: str,
+    max_wait_s: float = TEXT_SLOT_WAIT_S,
+    *,
+    poll_s: float = TEXT_SLOT_POLL_S,
+    sleep=time.sleep,
+    monotonic=time.monotonic,
+) -> bool:
+    """Poll Redis until the profile's text_inflight key clears or max_wait_s elapses. Fails open on Redis errors."""
+    key = f"gptcli:text_inflight:{profile}"
+    deadline = monotonic() + max(0.0, float(max_wait_s))
+    try:
+        r = _redis()
+        while True:
+            if not r.exists(key):
+                return True
+            remaining = deadline - monotonic()
+            if remaining <= 0:
+                return False
+            sleep(min(poll_s, remaining))
+    except Exception as e:
+        logger.debug("gptcli: wait_for_text_slot skipped (%s)", type(e).__name__)
+        return True
+
+
+def news_sleep_until(profile: str) -> float | None:
+    """Return the cached sleeping-until epoch timestamp for a news-copy profile if still in the future."""
+    try:
+        val = _redis().get(f"gptcli:news_sleeping_until:{profile}")
+        if val is None:
+            return None
+        until_ts = float(val)
+        return until_ts if until_ts > time.time() else None
+    except Exception as e:
+        logger.debug("gptcli: news_sleep_until skipped (%s)", type(e).__name__)
+        return None
+
+
+def mark_news_sleeping(profile: str, retry_after_s: int | None) -> None:
+    """Cache a profile's sleeping state in Redis so subsequent news-copy calls skip ChatGPT immediately."""
+    if isinstance(retry_after_s, int) and not isinstance(retry_after_s, bool) and retry_after_s > 0:
+        seconds = max(NEWS_SLEEP_MIN_S, min(NEWS_SLEEP_MAX_S, retry_after_s))
+    else:
+        seconds = NEWS_SLEEP_DEFAULT_S
+    try:
+        _redis().set(
+            f"gptcli:news_sleeping_until:{profile}",
+            str(time.time() + seconds),
+            ex=int(seconds),
+        )
+    except Exception as e:
+        logger.debug("gptcli: mark_news_sleeping skipped (%s)", type(e).__name__)
 
 
 def generate_text(
@@ -730,93 +791,101 @@ def generate_text(
             _fail_text("chatgpt_failed", f"Unexpected error: {e}")
         return _handle_response(re_resp)
 
+    if news_thread is not None and news_sleep_until(cfg.profile) is not None:
+        raise PolishUnavailable("chatgpt_sleeping", "ChatGPT profile is sleeping (cached)")
+
     guard = (
         _text_inflight_guard(cfg.profile, request_id, int(effective_max_wait) + 90)
         if news_thread is not None
         else nullcontext()
     )
 
-    with guard:
-        t_start = time.monotonic()
-        resp = None
-        try:
-            resp = post_fn(url, json=payload, headers=headers, timeout=initial_timeout)
-        except (httpx.ConnectError, httpx.ConnectTimeout) as e:
-            _fail_text("chatgpt_unreachable", f"Connect error: {e}")
-        except httpx.ReadTimeout:
-            pass
-        except httpx.TimeoutException as e:
-            _fail_text("chatgpt_unreachable", f"Timeout: {e}")
-        except httpx.HTTPError as e:
-            _fail_text("chatgpt_unreachable", f"Transport error: {e}")
-        except OSError as e:
-            _fail_text("chatgpt_unreachable", f"Socket error: {e}")
+    try:
+        with guard:
+            t_start = time.monotonic()
+            resp = None
+            try:
+                resp = post_fn(url, json=payload, headers=headers, timeout=initial_timeout)
+            except (httpx.ConnectError, httpx.ConnectTimeout) as e:
+                _fail_text("chatgpt_unreachable", f"Connect error: {e}")
+            except httpx.ReadTimeout:
+                pass
+            except httpx.TimeoutException as e:
+                _fail_text("chatgpt_unreachable", f"Timeout: {e}")
+            except httpx.HTTPError as e:
+                _fail_text("chatgpt_unreachable", f"Transport error: {e}")
+            except OSError as e:
+                _fail_text("chatgpt_unreachable", f"Socket error: {e}")
 
-        if resp is not None:
-            return _handle_response(resp)
+            if resp is not None:
+                return _handle_response(resp)
 
-        # Follow loop on ReadTimeout
-        first_poll = True
-        none_streak = 0
-        unknown_streak = 0
-        last_log_s: float | None = None
-
-        while True:
-            now = time.monotonic()
-            if now - t_start > effective_max_wait:
-                _fail_text("chatgpt_unreachable", f"waited {int(effective_max_wait)} s")
-
-            st = job_status(cfg, request_id)
-            if st is None:
-                if first_poll:
-                    return _repost_and_return()
-                none_streak += 1
-                if none_streak >= 4:
-                    _fail_text("chatgpt_failed", "gpt serve lost the job")
-                time.sleep(FOLLOW_POLL_S)
-                continue
-
-            first_poll = False
+            # Follow loop on ReadTimeout
+            first_poll = True
             none_streak = 0
-            state = st.get("state")
+            unknown_streak = 0
+            last_log_s: float | None = None
 
-            if state == "unknown":
+            while True:
+                now = time.monotonic()
+                if now - t_start > effective_max_wait:
+                    _fail_text("chatgpt_unreachable", f"waited {int(effective_max_wait)} s")
+
+                st = job_status(cfg, request_id)
+                if st is None:
+                    if first_poll:
+                        return _repost_and_return()
+                    none_streak += 1
+                    if none_streak >= 4:
+                        _fail_text("chatgpt_failed", "gpt serve lost the job")
+                    time.sleep(FOLLOW_POLL_S)
+                    continue
+
+                first_poll = False
+                none_streak = 0
+                state = st.get("state")
+
+                if state == "unknown":
+                    unknown_streak += 1
+                    if unknown_streak >= 2:
+                        _fail_text("chatgpt_failed", "gpt serve lost the job")
+                    time.sleep(FOLLOW_POLL_S)
+                    continue
+                else:
+                    unknown_streak = 0
+
+                if state in ("done", "failed"):
+                    return _repost_and_return()
+
+                if state in ("queued", "running"):
+                    running_s = st.get("running_s")
+                    if running_s is not None:
+                        try:
+                            if float(running_s) > RUN_LIMIT_S:
+                                _fail_text("chatgpt_unreachable", f"job ran longer than {RUN_LIMIT_S} s")
+                        except (ValueError, TypeError):
+                            pass
+
+                    now = time.monotonic()
+                    if last_log_s is None or (now - last_log_s) >= 60.0:
+                        queue_pos = st.get("queue_position")
+                        logger.info(
+                            "gptcli text: job %s %s (queue_position=%s, running_s=%s)",
+                            request_id,
+                            state,
+                            queue_pos,
+                            running_s,
+                        )
+                        last_log_s = now
+
+                    time.sleep(FOLLOW_POLL_S)
+                    continue
+
                 unknown_streak += 1
                 if unknown_streak >= 2:
                     _fail_text("chatgpt_failed", "gpt serve lost the job")
                 time.sleep(FOLLOW_POLL_S)
-                continue
-            else:
-                unknown_streak = 0
-
-            if state in ("done", "failed"):
-                return _repost_and_return()
-
-            if state in ("queued", "running"):
-                running_s = st.get("running_s")
-                if running_s is not None:
-                    try:
-                        if float(running_s) > RUN_LIMIT_S:
-                            _fail_text("chatgpt_unreachable", f"job ran longer than {RUN_LIMIT_S} s")
-                    except (ValueError, TypeError):
-                        pass
-
-                now = time.monotonic()
-                if last_log_s is None or (now - last_log_s) >= 60.0:
-                    queue_pos = st.get("queue_position")
-                    logger.info(
-                        "gptcli text: job %s %s (queue_position=%s, running_s=%s)",
-                        request_id,
-                        state,
-                        queue_pos,
-                        running_s,
-                    )
-                    last_log_s = now
-
-                time.sleep(FOLLOW_POLL_S)
-                continue
-
-            unknown_streak += 1
-            if unknown_streak >= 2:
-                _fail_text("chatgpt_failed", "gpt serve lost the job")
-            time.sleep(FOLLOW_POLL_S)
+    except PolishUnavailable as exc:
+        if news_thread is not None and exc.kind == "chatgpt_sleeping":
+            mark_news_sleeping(cfg.profile, exc.retry_after_s)
+        raise

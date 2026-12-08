@@ -1,5 +1,6 @@
 """Tests for the per-profile Redis in-flight guard in gptcli_client.generate_text."""
 
+from types import SimpleNamespace
 import threading
 from unittest.mock import MagicMock, patch
 
@@ -7,12 +8,15 @@ import httpx
 import pytest
 import redis
 
-from app.services import gptcli_client
+from app.services import gptcli_client, news_copywriter
 from app.services.gptcli_client import (
     _RELEASE_LUA,
     GptcliConfig,
     GptcliTextEndpoint,
     generate_text,
+    mark_news_sleeping,
+    news_sleep_until,
+    wait_for_text_slot,
 )
 from app.services.prompt_polish import PolishUnavailable
 
@@ -29,6 +33,10 @@ class _FakeRedis:
     def get(self, key: str):
         with self._lock:
             return self._data.get(key)
+
+    def exists(self, *keys: str) -> int:
+        with self._lock:
+            return sum(1 for k in keys if k in self._data)
 
     def set(self, key: str, value, nx: bool = False, ex: int | None = None):
         with self._lock:
@@ -76,7 +84,7 @@ def _ok_response(profile: str = "kedua", thread: str = "news-copy-f1") -> httpx.
     )
 
 
-def test_second_concurrent_call_fails_fast_with_chatgpt_busy_without_http():
+def test_second_concurrent_call_fails_fast_with_chatgpt_inflight_without_http():
     fake = _FakeRedis()
     ep = _endpoint("kedua")
     entered = threading.Event()
@@ -118,7 +126,7 @@ def test_second_concurrent_call_fails_fast_with_chatgpt_busy_without_http():
                 http_post=second_post,
             )
 
-        assert exc_info.value.kind == "chatgpt_busy"
+        assert exc_info.value.kind == "chatgpt_inflight"
         assert "another ChatGPT text job is in flight on this profile" in str(exc_info.value)
         second_post.assert_not_called()
         assert fake.get("gptcli:text_inflight:kedua") == "news-copy-req-1"
@@ -314,3 +322,252 @@ def test_compare_and_delete_does_not_remove_newer_owners_key():
         )
 
     assert fake.get("gptcli:text_inflight:kedua") == "news-copy-newer"
+
+
+def test_wait_for_text_slot_returns_true_after_two_polls():
+    fake = _FakeRedis()
+    fake.set("gptcli:text_inflight:kedua", "req-1", nx=True, ex=300)
+    now = [0.0]
+    sleeps = []
+
+    def fake_monotonic():
+        return now[0]
+
+    def fake_sleep(dt):
+        sleeps.append(dt)
+        now[0] += dt
+        if len(sleeps) == 2:
+            fake.delete("gptcli:text_inflight:kedua")
+
+    with patch("app.services.gptcli_client._redis", return_value=fake):
+        ok = wait_for_text_slot(
+            "kedua",
+            max_wait_s=30.0,
+            poll_s=5.0,
+            sleep=fake_sleep,
+            monotonic=fake_monotonic,
+        )
+
+    assert ok is True
+    assert sleeps == [5.0, 5.0]
+
+
+def test_wait_for_text_slot_returns_false_on_timeout():
+    fake = _FakeRedis()
+    fake.set("gptcli:text_inflight:kedua", "req-1", nx=True, ex=300)
+    now = [0.0]
+    sleeps = []
+
+    def fake_monotonic():
+        return now[0]
+
+    def fake_sleep(dt):
+        sleeps.append(dt)
+        now[0] += dt
+
+    with patch("app.services.gptcli_client._redis", return_value=fake):
+        ok = wait_for_text_slot(
+            "kedua",
+            max_wait_s=12.0,
+            poll_s=5.0,
+            sleep=fake_sleep,
+            monotonic=fake_monotonic,
+        )
+
+    assert ok is False
+    assert sleeps == [5.0, 5.0, 2.0]
+
+
+def test_wait_for_text_slot_fails_open_on_redis_error():
+    broken = MagicMock()
+    broken.exists.side_effect = redis.RedisError("down")
+
+    with patch("app.services.gptcli_client._redis", return_value=broken):
+        assert wait_for_text_slot("kedua", max_wait_s=15.0, poll_s=5.0) is True
+
+
+@pytest.mark.parametrize(
+    ("retry_after_s", "expected_s"),
+    [
+        (None, 900),
+        (60, 300),
+        (99999, 10800),
+    ],
+)
+def test_mark_news_sleeping_clamps_ttl(retry_after_s, expected_s):
+    fake = _FakeRedis()
+
+    with patch("app.services.gptcli_client._redis", return_value=fake), \
+         patch("app.services.gptcli_client.time.time", return_value=1000.0):
+        mark_news_sleeping("kedua", retry_after_s)
+        assert fake._ttl["gptcli:news_sleeping_until:kedua"] == expected_s
+        assert float(fake.get("gptcli:news_sleeping_until:kedua")) == 1000.0 + expected_s
+        assert news_sleep_until("kedua") == 1000.0 + expected_s
+
+
+def test_news_sleep_until_returns_none_for_past_value():
+    fake = _FakeRedis()
+    fake.set("gptcli:news_sleeping_until:kedua", "950.0", ex=60)
+
+    with patch("app.services.gptcli_client._redis", return_value=fake), \
+         patch("app.services.gptcli_client.time.time", return_value=1000.0):
+        assert news_sleep_until("kedua") is None
+
+
+def test_generate_text_cached_sleeping_skips_http_post():
+    fake = _FakeRedis()
+    fake.set("gptcli:news_sleeping_until:kedua", "2000.0", ex=600)
+    ep = _endpoint("kedua")
+    post_mock = MagicMock()
+
+    with patch("app.services.gptcli_client._redis", return_value=fake), \
+         patch("app.services.gptcli_client.time.time", return_value=1000.0):
+        with pytest.raises(PolishUnavailable) as exc_info:
+            generate_text(
+                ep,
+                "prompt",
+                request_id="news-copy-cached-sleep",
+                news_thread="news-copy-f1",
+                http_post=post_mock,
+            )
+
+    assert exc_info.value.kind == "chatgpt_sleeping"
+    post_mock.assert_not_called()
+    assert fake.get("gptcli:text_inflight:kedua") is None
+
+
+def test_generate_text_503_sleeping_marks_cache():
+    fake = _FakeRedis()
+    ep = _endpoint("kedua")
+    resp = httpx.Response(
+        503,
+        json={"error": {"type": "sleeping", "message": "sleeping", "retry_after_s": 1200}},
+    )
+
+    with patch("app.services.gptcli_client._redis", return_value=fake), \
+         patch("app.services.gptcli_client.time.time", return_value=1000.0):
+        with pytest.raises(PolishUnavailable) as exc_info:
+            generate_text(
+                ep,
+                "prompt",
+                request_id="news-copy-503-sleep",
+                news_thread="news-copy-f1",
+                http_post=lambda url, **kw: resp,
+            )
+
+    assert exc_info.value.kind == "chatgpt_sleeping"
+    assert fake.get("gptcli:news_sleeping_until:kedua") == "2200.0"
+    assert fake._ttl["gptcli:news_sleeping_until:kedua"] == 1200
+    assert fake.get("gptcli:text_inflight:kedua") is None
+
+
+def test_news_copywriter_waits_on_inflight_and_retries_once_success(monkeypatch):
+    profile = SimpleNamespace(id=3)
+    article = SimpleNamespace(id=7)
+    endpoint = _endpoint("kedua")
+    valid = '{"title":"Recovered headline","caption":"Recovered caption"}'
+    calls = []
+
+    def fake_generate_text(*args, **kwargs):
+        calls.append((args, kwargs))
+        if len(calls) == 1:
+            raise PolishUnavailable("chatgpt_inflight", "another ChatGPT text job is in flight on this profile")
+        return SimpleNamespace(text=valid)
+
+    wait_mock = MagicMock(return_value=True)
+    router_mock = MagicMock()
+    events = MagicMock()
+    monkeypatch.setattr(gptcli_client, "generate_text", fake_generate_text)
+    monkeypatch.setattr(gptcli_client, "wait_for_text_slot", wait_mock)
+    monkeypatch.setattr(news_copywriter, "_generate_with_fallback", router_mock)
+    monkeypatch.setattr(news_copywriter, "_log_ai_copy_event", events)
+
+    parsed, provider = news_copywriter._generate_news_with_fallback(
+        "article prompt",
+        None,
+        fanpage=profile,
+        article=article,
+        context="news_copy",
+        endpoint=endpoint,
+        thread="news-copy-f1",
+    )
+
+    assert parsed[2] == "Recovered headline"
+    assert provider is None
+    assert len(calls) == 2
+    assert calls[0] == calls[1]
+    wait_mock.assert_called_once_with("kedua")
+    router_mock.assert_not_called()
+    assert events.call_count == 2
+    assert events.call_args_list[0].kwargs["outcome"] == "failed"
+    assert events.call_args_list[0].kwargs["error_message"] == "chatgpt_inflight"
+    assert events.call_args_list[1].kwargs["outcome"] == "success"
+    assert events.call_args_list[1].kwargs["final_provider"] == "gptcli"
+
+
+def test_news_copywriter_falls_back_when_wait_times_out(monkeypatch):
+    profile = SimpleNamespace(id=3)
+    article = SimpleNamespace(id=7)
+    endpoint = _endpoint("kedua")
+    chatgpt_mock = MagicMock(side_effect=PolishUnavailable("chatgpt_inflight", "in flight"))
+    wait_mock = MagicMock(return_value=False)
+    router_mock = MagicMock(return_value=(("news", False, "Router headline", "", "Router caption"), "router"))
+    events = MagicMock()
+    monkeypatch.setattr(gptcli_client, "generate_text", chatgpt_mock)
+    monkeypatch.setattr(gptcli_client, "wait_for_text_slot", wait_mock)
+    monkeypatch.setattr(news_copywriter, "_generate_with_fallback", router_mock)
+    monkeypatch.setattr(news_copywriter, "_log_ai_copy_event", events)
+
+    parsed, provider = news_copywriter._generate_news_with_fallback(
+        "article prompt",
+        None,
+        fanpage=profile,
+        article=article,
+        context="news_copy",
+        endpoint=endpoint,
+        thread="news-copy-f1",
+    )
+
+    assert parsed[2] == "Router headline"
+    assert provider == "router"
+    chatgpt_mock.assert_called_once()
+    wait_mock.assert_called_once_with("kedua")
+    router_mock.assert_called_once()
+    events.assert_called_once()
+    assert events.call_args.kwargs["error_message"] == "chatgpt_inflight"
+
+
+def test_news_copywriter_second_inflight_falls_back_without_third_attempt(monkeypatch):
+    profile = SimpleNamespace(id=3)
+    article = SimpleNamespace(id=7)
+    endpoint = _endpoint("kedua")
+    chatgpt_mock = MagicMock(side_effect=[
+        PolishUnavailable("chatgpt_inflight", "in flight 1"),
+        PolishUnavailable("chatgpt_inflight", "in flight 2"),
+    ])
+    wait_mock = MagicMock(return_value=True)
+    router_mock = MagicMock(return_value=(("news", False, "Router headline", "", "Router caption"), "router"))
+    events = MagicMock()
+    monkeypatch.setattr(gptcli_client, "generate_text", chatgpt_mock)
+    monkeypatch.setattr(gptcli_client, "wait_for_text_slot", wait_mock)
+    monkeypatch.setattr(news_copywriter, "_generate_with_fallback", router_mock)
+    monkeypatch.setattr(news_copywriter, "_log_ai_copy_event", events)
+
+    parsed, provider = news_copywriter._generate_news_with_fallback(
+        "article prompt",
+        None,
+        fanpage=profile,
+        article=article,
+        context="news_copy",
+        endpoint=endpoint,
+        thread="news-copy-f1",
+    )
+
+    assert parsed[2] == "Router headline"
+    assert provider == "router"
+    assert chatgpt_mock.call_count == 2
+    wait_mock.assert_called_once_with("kedua")
+    router_mock.assert_called_once()
+    assert events.call_count == 2
+    assert all(c.kwargs["outcome"] == "failed" for c in events.call_args_list)
+    assert all(c.kwargs["error_message"] == "chatgpt_inflight" for c in events.call_args_list)

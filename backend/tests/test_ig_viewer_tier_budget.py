@@ -18,7 +18,10 @@ from app.services.ig_viewer_scraper import (
     ViewerTierError,
     _fetch_for_username,
     _solve_cloudflare,
+    _tier_anonyig,
+    _tier_gramsnap,
     _tier_igstoryviewer,
+    _tier_profile_viewer,
 )
 
 
@@ -79,6 +82,27 @@ class FakeLocator:
         return self._count_val
 
 
+class FakeResponse:
+    def __init__(self, url: str, *, status: int = 200, headers: dict | None = None, payload=None):
+        self.url = url
+        self.status = status
+        self.headers = {"content-type": "application/json"} if headers is None else headers
+        self._payload = payload
+        self.json_calls = 0
+
+    def json(self):
+        self.json_calls += 1
+        return self._payload
+
+
+class FakeRequest:
+    def __init__(self, response: FakeResponse | None):
+        self._response = response
+
+    def response(self):
+        return self._response
+
+
 class FakePage:
     def __init__(
         self,
@@ -88,6 +112,7 @@ class FakePage:
         cf_frame: FakeFrame | None = None,
         load_hang_ms: int = 0,
         selector_hang_ms: int = 0,
+        on_wait_timeout=None,
     ):
         self.clock = clock
         self.html = html
@@ -97,15 +122,31 @@ class FakePage:
         self._cf_frame = cf_frame
         self._load_hang_ms = load_hang_ms
         self._selector_hang_ms = selector_hang_ms
-        self._handlers: dict = {}
+        self._on_wait_timeout = on_wait_timeout
+        self._handlers: dict[str, list] = {}
+        self.on_events: list[tuple[str, object]] = []
+        self.removed_events: list[tuple[str, object]] = []
 
         self.timeout_calls: list[tuple[int, float]] = []
         self.load_state_calls: list[tuple[str | None, dict, float]] = []
         self.selector_calls: list[tuple[str, dict, float]] = []
         self.goto_calls: list[tuple[str, dict, float]] = []
+        self.fill_calls: list[tuple[str, str, dict, float]] = []
+        self.click_calls: list[tuple[str, dict, float]] = []
 
     def on(self, event: str, handler) -> None:
-        self._handlers[event] = handler
+        self._handlers.setdefault(event, []).append(handler)
+        self.on_events.append((event, handler))
+
+    def remove_listener(self, event: str, handler) -> None:
+        handlers = self._handlers.get(event, [])
+        if handler in handlers:
+            handlers.remove(handler)
+        self.removed_events.append((event, handler))
+
+    def emit(self, event: str, payload) -> None:
+        for handler in list(self._handlers.get(event, [])):
+            handler(payload)
 
     def goto(self, url: str, **kwargs):
         self.goto_calls.append((url, dict(kwargs), self.clock.now))
@@ -125,8 +166,11 @@ class FakePage:
     def locator(self, selector: str) -> FakeLocator:
         return FakeLocator()
 
-    def fill(self, selector: str, value: str) -> None:
-        return None
+    def fill(self, selector: str, value: str, **kwargs) -> None:
+        self.fill_calls.append((selector, value, dict(kwargs), self.clock.now))
+
+    def click(self, selector: str, **kwargs) -> None:
+        self.click_calls.append((selector, dict(kwargs), self.clock.now))
 
     def evaluate(self, script: str):
         return False
@@ -134,6 +178,8 @@ class FakePage:
     def wait_for_timeout(self, ms: int) -> None:
         self.timeout_calls.append((ms, self.clock.now))
         self.clock.advance_ms(ms)
+        if self._on_wait_timeout is not None:
+            self._on_wait_timeout(self, ms)
 
     def wait_for_load_state(self, state: str | None = None, **kwargs) -> None:
         self.load_state_calls.append((state, dict(kwargs), self.clock.now))
@@ -410,3 +456,288 @@ def test_waits_receive_timeout_capped_by_remaining_budget_and_page_default():
     assert len(page_small.selector_calls) == 1
     _sel, sel_kw, sel_at = page_small.selector_calls[0]
     assert sel_kw["timeout"] <= min(15000, int((deadline_small - sel_at) * 1000))
+
+
+def test_profile_viewer_registers_requestfinished_and_removes_on_return_and_raise():
+    node = _image_node("PV1")
+    ok_req = FakeRequest(
+        FakeResponse(
+            "https://api-wh.anonyig.com/api/v2/instagram/postsV2",
+            status=200,
+            headers={"content-type": "application/json; charset=utf-8"},
+            payload={"result": {"edges": [{"node": node}]}},
+        )
+    )
+
+    # 1. Success path: registered on requestfinished (never response) and removed on return
+    clock_ok = FakeClock(1000.0)
+    seen_during_run: list[str] = []
+
+    def on_wait_ok(pg: FakePage, ms: int) -> None:
+        if ms == 1000:
+            seen_during_run.extend(pg._handlers.keys())
+            pg.emit("requestfinished", ok_req)
+
+    page_ok = FakePage(clock_ok, on_wait_timeout=on_wait_ok)
+    with _fake_time_env(clock_ok):
+        res = _tier_profile_viewer(page_ok, "f1user", "https://anonyig.com/en1/", "anonyig")
+
+    assert res == [node]
+    assert "requestfinished" in seen_during_run
+    assert all(ev == "requestfinished" for ev, _ in page_ok.on_events)
+    assert page_ok._handlers.get("requestfinished", []) == []
+    assert page_ok.removed_events == page_ok.on_events
+
+    # 2. Failure path (no posts captured): listener removed after raising
+    clock_fail = FakeClock(1000.0)
+    page_fail = FakePage(clock_fail)
+    with _fake_time_env(clock_fail):
+        with pytest.raises(ViewerTierError, match="gramsnap: no posts captured"):
+            _tier_gramsnap(page_fail, "f1user")
+
+    assert all(ev == "requestfinished" for ev, _ in page_fail.on_events)
+    assert page_fail._handlers.get("requestfinished", []) == []
+    assert page_fail.removed_events == page_fail.on_events
+
+    # 3. Failure path (exception during navigation): listener removed after raising
+    clock_nav = FakeClock(1000.0)
+    page_nav = FakePage(clock_nav)
+    with _fake_time_env(clock_nav), patch.object(scraper, "_navigate", side_effect=RuntimeError("boom")):
+        with pytest.raises(ViewerTierError, match="anonyig: boom"):
+            _tier_anonyig(page_nav, "f1user")
+
+    assert page_nav._handlers.get("requestfinished", []) == []
+    assert page_nav.removed_events == page_nav.on_events
+
+
+def test_igstoryviewer_registers_requestfinished_and_removes_on_return_and_raise():
+    node = _image_node("ISV1")
+    ok_req = FakeRequest(
+        FakeResponse(
+            "https://media.igstoryviewer.to/api/instagram/posts?user=f1user",
+            status=200,
+            headers={"content-type": "application/json"},
+            payload={"data": {"posts": [{"node": node}]}},
+        )
+    )
+
+    clock_ok = FakeClock(1000.0)
+    page_ok = FakePage(clock_ok, on_wait_timeout=lambda pg, ms: pg.emit("requestfinished", ok_req) if ms == 1000 else None)
+    with _fake_time_env(clock_ok):
+        res = _tier_igstoryviewer(page_ok, "f1user")
+
+    assert res == [node]
+    assert all(ev == "requestfinished" for ev, _ in page_ok.on_events)
+    assert page_ok._handlers.get("requestfinished", []) == []
+    assert page_ok.removed_events == page_ok.on_events
+
+    clock_fail = FakeClock(1000.0)
+    page_fail = FakePage(clock_fail)
+    with _fake_time_env(clock_fail), patch.object(scraper, "_navigate", side_effect=RuntimeError("boom")):
+        with pytest.raises(ViewerTierError, match="igstoryviewer: boom"):
+            _tier_igstoryviewer(page_fail, "f1user")
+
+    assert page_fail._handlers.get("requestfinished", []) == []
+    assert page_fail.removed_events == page_fail.on_events
+
+
+def test_profile_viewer_requestfinished_filtering():
+    clock = FakeClock(1000.0)
+    bad_non_posts = FakeResponse("https://anonyig.com/static/app.js", status=200, headers={"content-type": "application/javascript"}, payload={})
+    bad_status = FakeResponse(
+        "https://api-wh.anonyig.com/api/v2/instagram/posts",
+        status=500,
+        headers={"content-type": "application/json"},
+        payload={"result": {"edges": [{"node": _image_node("ERR500")}]}},
+    )
+    bad_html = FakeResponse(
+        "https://api-wh.anonyig.com/api/v2/instagram/posts",
+        status=200,
+        headers={"content-type": "text/html; charset=utf-8"},
+        payload={"result": {"edges": [{"node": _image_node("HTML")}]}},
+    )
+    bad_missing_ct = FakeResponse(
+        "https://api-wh.anonyig.com/api/v2/instagram/posts",
+        status=200,
+        headers={},
+        payload={"result": {"edges": [{"node": _image_node("NOCT")}]}},
+    )
+    good_node = _image_node("GOOD_EDGE")
+    good_resp = FakeResponse(
+        "https://api-wh.anonyig.com/api/v2/instagram/postsV2",
+        status=200,
+        headers={"content-type": "application/json; charset=utf-8"},
+        payload={"result": {"edges": [{"node": good_node}]}},
+    )
+
+    events = [
+        FakeRequest(None),
+        FakeRequest(bad_non_posts),
+        FakeRequest(bad_status),
+        FakeRequest(bad_html),
+        FakeRequest(bad_missing_ct),
+        FakeRequest(good_resp),
+    ]
+
+    def emit_all(pg: FakePage, ms: int) -> None:
+        if ms == 1000:
+            for req in events:
+                pg.emit("requestfinished", req)
+
+    page = FakePage(clock, on_wait_timeout=emit_all)
+    with _fake_time_env(clock):
+        captured = _tier_profile_viewer(page, "f1user", "https://anonyig.com/en1/", "anonyig")
+
+    assert captured == [good_node]
+    assert bad_non_posts.json_calls == 0
+    assert bad_status.json_calls == 0
+    assert bad_html.json_calls == 0
+    assert bad_missing_ct.json_calls == 0
+    assert good_resp.json_calls == 1
+
+
+def test_igstoryviewer_requestfinished_filtering():
+    clock = FakeClock(1000.0)
+    bad_status = FakeResponse(
+        "https://media.igstoryviewer.to/api/instagram/posts?user=f1user",
+        status=429,
+        headers={"content-type": "application/json"},
+        payload={"data": {"posts": [{"node": _image_node("ERR429")}]}},
+    )
+    bad_html = FakeResponse(
+        "https://media.igstoryviewer.to/api/instagram/posts?user=f1user",
+        status=200,
+        headers={"content-type": "text/html"},
+        payload={"data": {"posts": [{"node": _image_node("HTML")}]}},
+    )
+    good_node = _image_node("ISV_GOOD")
+    good_resp = FakeResponse(
+        "https://media.igstoryviewer.to/api/instagram/posts?user=f1user",
+        status=200,
+        headers={"content-type": "Application/JSON"},
+        payload={"data": {"posts": [{"node": good_node}]}},
+    )
+    events = [FakeRequest(None), FakeRequest(bad_status), FakeRequest(bad_html), FakeRequest(good_resp)]
+
+    def emit_all(pg: FakePage, ms: int) -> None:
+        if ms == 1000:
+            for req in events:
+                pg.emit("requestfinished", req)
+
+    page = FakePage(clock, on_wait_timeout=emit_all)
+    with _fake_time_env(clock):
+        captured = _tier_igstoryviewer(page, "f1user")
+
+    assert captured == [good_node]
+    assert bad_status.json_calls == 0
+    assert bad_html.json_calls == 0
+    assert good_resp.json_calls == 1
+
+
+def test_profile_viewer_fill_and_click_respect_deadline_timeout():
+    node = _image_node("OK")
+    ok_req = FakeRequest(
+        FakeResponse(
+            "https://api-wh.anonyig.com/api/v2/instagram/postsV2",
+            status=200,
+            payload={"result": {"edges": [{"node": node}]}},
+        )
+    )
+
+    # Case 1: Small remaining budget -> fill and click timeouts are <= remaining budget
+    clock_small = FakeClock(1000.0)
+    page_small = FakePage(
+        clock_small,
+        on_wait_timeout=lambda pg, ms: pg.emit("requestfinished", ok_req) if ms == 1000 else None,
+    )
+    deadline_small = clock_small.monotonic() + 9.0
+
+    with (
+        _fake_time_env(clock_small),
+        patch.object(scraper, "_navigate", side_effect=lambda *a, **kw: clock_small.advance_ms(1000)),
+        patch.object(scraper, "_after_page_action"),
+    ):
+        assert _tier_profile_viewer(page_small, "f1user", "https://anonyig.com/en1/", "anonyig", deadline=deadline_small) == [node]
+
+    assert len(page_small.fill_calls) == 1
+    _sel_f, _val, fill_kw, fill_at = page_small.fill_calls[0]
+    assert 1 <= fill_kw["timeout"] <= min(15000, int((deadline_small - fill_at) * 1000))
+    assert fill_kw["timeout"] < 15000
+
+    assert len(page_small.click_calls) == 1
+    _sel_c, click_kw, click_at = page_small.click_calls[0]
+    assert 1 <= click_kw["timeout"] <= min(15000, int((deadline_small - click_at) * 1000))
+    assert click_kw["timeout"] < 15000
+
+    # Case 2: Large remaining budget -> capped at 15000ms
+    clock_large = FakeClock(2000.0)
+    page_large = FakePage(
+        clock_large,
+        on_wait_timeout=lambda pg, ms: pg.emit("requestfinished", ok_req) if ms == 1000 else None,
+    )
+    deadline_large = clock_large.monotonic() + 100.0
+    with _fake_time_env(clock_large):
+        assert _tier_profile_viewer(page_large, "f1user", "https://anonyig.com/en1/", "anonyig", deadline=deadline_large) == [node]
+
+    assert page_large.fill_calls[0][2] == {"timeout": 15000}
+    assert page_large.click_calls[0][1] == {"timeout": 15000}
+
+    # Case 3: deadline=None -> no timeout kwarg passed (old behaviour preserved)
+    clock_none = FakeClock(3000.0)
+    page_none = FakePage(
+        clock_none,
+        on_wait_timeout=lambda pg, ms: pg.emit("requestfinished", ok_req) if ms == 1000 else None,
+    )
+    with _fake_time_env(clock_none):
+        assert _tier_profile_viewer(page_none, "f1user", "https://anonyig.com/en1/", "anonyig") == [node]
+
+    assert page_none.fill_calls[0][2] == {}
+    assert page_none.click_calls[0][1] == {}
+
+
+def test_igstoryviewer_fill_respects_deadline_timeout():
+    node = _image_node("ISV")
+    ok_req = FakeRequest(
+        FakeResponse(
+            "https://media.igstoryviewer.to/api/instagram/posts?user=f1user",
+            status=200,
+            payload={"data": {"posts": [{"node": node}]}},
+        )
+    )
+
+    # Case 1: Small remaining budget -> fill timeout <= remaining budget
+    clock_small = FakeClock(1000.0)
+    page_small = FakePage(
+        clock_small,
+        on_wait_timeout=lambda pg, ms: pg.emit("requestfinished", ok_req) if ms == 1000 else None,
+    )
+    deadline_small = clock_small.monotonic() + 4.5
+    with _fake_time_env(clock_small), patch.object(scraper, "_navigate", side_effect=lambda *a, **kw: clock_small.advance_ms(1000)):
+        assert _tier_igstoryviewer(page_small, "f1user", deadline=deadline_small) == [node]
+
+    _sel, _val, fill_kw, fill_at = page_small.fill_calls[0]
+    assert 1 <= fill_kw["timeout"] <= min(15000, int((deadline_small - fill_at) * 1000))
+    assert fill_kw["timeout"] < 15000
+
+    # Case 2: Large remaining budget -> capped at 15000ms
+    clock_large = FakeClock(2000.0)
+    page_large = FakePage(
+        clock_large,
+        on_wait_timeout=lambda pg, ms: pg.emit("requestfinished", ok_req) if ms == 1000 else None,
+    )
+    deadline_large = clock_large.monotonic() + 100.0
+    with _fake_time_env(clock_large):
+        assert _tier_igstoryviewer(page_large, "f1user", deadline=deadline_large) == [node]
+
+    assert page_large.fill_calls[0][2] == {"timeout": 15000}
+
+    # Case 3: deadline=None -> no timeout kwarg
+    clock_none = FakeClock(3000.0)
+    page_none = FakePage(
+        clock_none,
+        on_wait_timeout=lambda pg, ms: pg.emit("requestfinished", ok_req) if ms == 1000 else None,
+    )
+    with _fake_time_env(clock_none):
+        assert _tier_igstoryviewer(page_none, "f1user") == [node]
+
+    assert page_none.fill_calls[0][2] == {}

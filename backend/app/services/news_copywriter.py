@@ -777,6 +777,37 @@ def _session_for(*objs):
     return None
 
 
+def _try_chatgpt(
+    endpoint: GptcliTextEndpoint,
+    full_prompt: str,
+    thread: str,
+    parse_fn,
+    invalid_output_reason: str,
+    event: dict,
+):
+    """Run one ChatGPT news-copy attempt and log its AI copy event."""
+    import time
+    from app.services.gptcli_client import generate_text
+    from app.services.prompt_polish import PolishUnavailable
+
+    start = time.monotonic()
+    try:
+        reply = generate_text(endpoint, full_prompt, news_thread=thread, max_wait_s=240)
+        result = parse_fn(reply.text)
+    except (PolishUnavailable, ValueError, TypeError, AttributeError) as exc:
+        reason = exc.kind if isinstance(exc, PolishUnavailable) else invalid_output_reason
+        _log_ai_copy_event(
+            **event, outcome="failed", final_provider=None, error_message=reason,
+            latency_ms=int((time.monotonic() - start) * 1000),
+        )
+        return False, None, exc
+    _log_ai_copy_event(
+        **event, outcome="success", final_provider="gptcli", error_message=None,
+        latency_ms=int((time.monotonic() - start) * 1000),
+    )
+    return True, result, None
+
+
 def _generate_news_with_fallback(
     prompt: str, force_provider: AIProviderName | None, *, fanpage, article, context: str,
     endpoint: GptcliTextEndpoint | None, thread: str | None,
@@ -789,33 +820,30 @@ def _generate_news_with_fallback(
     article_id = article.id
     session = db if db is not None else _session_for(fanpage, article)
     if endpoint is not None and thread is not None and force_provider is None:
-        import time
-        from app.services.gptcli_client import generate_text
+        from app.services.gptcli_client import wait_for_text_slot
         from app.services.prompt_polish import PolishUnavailable
 
-        start = time.monotonic()
         event = {
             "context": f"{context}_chatgpt", "fanpage_id": fanpage_id, "article_id": article_id,
             "models_tried": [f"gptcli:{endpoint.profile}"],
         }
         new_story = "Write only about the current article using its current brand instructions. Ignore earlier stories and outputs.\n\n"
+        full_prompt = new_story + prompt
         release_read_tx(session)
-        try:
-            reply = generate_text(endpoint, new_story + prompt, news_thread=thread, max_wait_s=240)
-            result = parse_fn(reply.text)
-        except (PolishUnavailable, ValueError, TypeError, AttributeError) as exc:
-            reason = exc.kind if isinstance(exc, PolishUnavailable) else invalid_output_reason
-            _log_ai_copy_event(
-                **event, outcome="failed", final_provider=None, error_message=reason,
-                latency_ms=int((time.monotonic() - start) * 1000),
-            )
-        else:
-            _log_ai_copy_event(
-                **event, outcome="success", final_provider="gptcli", error_message=None,
-                latency_ms=int((time.monotonic() - start) * 1000),
-            )
+        ok, result, exc = _try_chatgpt(
+            endpoint, full_prompt, thread, parse_fn, invalid_output_reason, event,
+        )
+        if ok:
             # PublishJob.ai_provider_used is a legacy enum. The event stores the actual engine.
             return result, None
+        if isinstance(exc, PolishUnavailable) and exc.kind == "chatgpt_inflight":
+            release_read_tx(session)
+            if wait_for_text_slot(endpoint.profile):
+                ok, result, _ = _try_chatgpt(
+                    endpoint, full_prompt, thread, parse_fn, invalid_output_reason, event,
+                )
+                if ok:
+                    return result, None
     release_read_tx(session)
     return _generate_with_fallback(
         prompt, parse_fn, force_provider, context=context,
