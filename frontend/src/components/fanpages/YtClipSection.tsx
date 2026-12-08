@@ -5,6 +5,7 @@ import { Icon } from "@iconify/react";
 import { addYtClipSource, updateYtClipSource, deleteYtClipSource, checkYtClipSource } from "@/lib/api";
 import type { FanpageDetail, YtClipSourceRef } from "@/lib/types";
 import { YtClipIdeaQueue, YtVideoList } from "./YtClipLists";
+import { YtClipEnhanceCard } from "./YtClipEnhanceCard";
 import { LockedField, isLocked } from "@/components/brand/group-share/laneLock";
 
 type Props = {
@@ -293,6 +294,7 @@ export function YtClipSection({ fanpageId, form, set, refreshSources, hideIdeas,
       {enabled && (
         <>
           <YtClipSettings form={form} set={set} onNavigateTab={onNavigateTab} lockedFields={lockedFields} />
+          <YtClipEnhanceCard value={form.yt_clip_enhance} onChange={(v) => set("yt_clip_enhance", v)} />
           <YtClipSources fanpageId={fanpageId} form={form} refreshSources={refreshSources} />
           {!hideIdeas && (
             <>

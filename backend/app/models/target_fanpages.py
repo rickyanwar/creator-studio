@@ -228,6 +228,7 @@ class TargetFanpage(Base):
     yt_clip_action_crop = Column(String(8), default="smart", nullable=False, server_default="smart")
     yt_clip_title_max_chars = Column(Integer, default=60, nullable=False, server_default="60")
     yt_clip_description_max_chars = Column(Integer, default=180, nullable=False, server_default="180")
+    yt_clip_enhance = Column(JSON, nullable=True)
 
     # ── Mode 8: AI video ──────────────────────────
     ai_video_enabled = Column(Boolean, default=False, nullable=False, server_default="false")
