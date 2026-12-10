@@ -539,3 +539,88 @@ def test_identity_copy_root_link_retry_deadline_exceeded(mock_device_env, monkey
     assert proof.passed is False
     assert copy_calls == 1  # Should not have called second time because deadline exceeded before retry
     assert any("copy root link retry" in s.get("detail", "") for s in proof.stages)
+
+
+def test_posted_gate_caps_total_budget_to_remaining_hard_deadline(monkeypatch: pytest.MonkeyPatch):
+    clock = [100.0]
+    posted_budgets: list[float | None] = []
+
+    def posted_gate():
+        return True, {
+            "gate": "posted",
+            "model": "gemini-flash",
+            "ok": True,
+            "detail": "posted verified",
+            "answer": {},
+        }
+
+    _setup_publish_mocks(monkeypatch, posted_gate)
+    monkeypatch.setattr("phone_runner.publish.time.monotonic", lambda: clock[0])
+    monkeypatch.setattr(
+        "phone_runner.publish.resolve_latest_post_link",
+        lambda s, c, **kw: (
+            clock.__setitem__(0, 100.0 + 500.0) or "post_12345",
+            "https://facebook.com/posts/post_12345",
+            "resolved",
+        ),
+    )
+
+    def capture_verify_gate(serial, gate, **kw):
+        if gate == "posted":
+            posted_budgets.append(kw.get("total_budget"))
+            return posted_gate()
+        return True, {"gate": gate, "model": "gemini-flash", "ok": True, "detail": "gate passed", "answer": {}}
+
+    monkeypatch.setattr("phone_runner.publish.verify_gate", capture_verify_gate)
+
+    res = execute_publish(
+        serial=TEST_SERIAL,
+        main_profile={"id": TEST_ROOT_ID, "name": TEST_ROOT_NAME},
+        destination={"id": TEST_DEST_ID, "name": TEST_DEST_NAME, "kind": "facebook_profile"},
+        caption="Hello with modern share intent",
+        media_urls=["https://cdn.example.com/p.jpg"],
+    )
+
+    assert res["status"] == "published"
+    assert posted_budgets == [85.0]
+
+
+def test_posted_gate_infra_failure_skips_retry_when_near_hard_deadline(monkeypatch: pytest.MonkeyPatch):
+    clock = [100.0]
+    posted_attempts = 0
+
+    def posted_gate():
+        nonlocal posted_attempts
+        posted_attempts += 1
+        clock[0] = 100.0 + 560.0
+        return False, {
+            "gate": "posted",
+            "model": "",
+            "ok": False,
+            "detail": f"{VISION_INFRA_MARKER}; last detail: model gemini error: HTTPError",
+            "answer": None,
+        }
+
+    sleep_calls, _taps, _gates_called = _setup_publish_mocks(monkeypatch, posted_gate)
+    monkeypatch.setattr("phone_runner.publish.time.monotonic", lambda: clock[0])
+    monkeypatch.setattr(
+        "phone_runner.publish.resolve_latest_post_link",
+        lambda s, c, **kw: (
+            clock.__setitem__(0, 100.0 + 500.0) or "post_12345",
+            "https://facebook.com/posts/post_12345",
+            "resolved",
+        ),
+    )
+
+    res = execute_publish(
+        serial=TEST_SERIAL,
+        main_profile={"id": TEST_ROOT_ID, "name": TEST_ROOT_NAME},
+        destination={"id": TEST_DEST_ID, "name": TEST_DEST_NAME, "kind": "facebook_profile"},
+        caption="Hello with modern share intent",
+        media_urls=["https://cdn.example.com/p.jpg"],
+    )
+
+    assert res["status"] == "published"
+    assert res["evidence"]["vision_posted_skipped"] is True
+    assert posted_attempts == 1
+    assert [s for s in sleep_calls if s == POSTED_VISION_RETRY_WAIT_S] == []

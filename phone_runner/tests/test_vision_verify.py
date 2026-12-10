@@ -47,14 +47,16 @@ def test_model_filtering_and_env_override(monkeypatch):
     # Test env override
     monkeypatch.setenv(
         "PHONE_RUNNER_VISION_MODELS",
-        "cx/gemini-pro,ag/claude-3-opus,ag/gemini-3.8-flash,ag/gemini-3.7-flash-medium",
+        "cx/gemini-pro,cx/gpt-6-sol,ag/claude-3-opus,ag/gemini-3.8-flash,ag/gemini-3.7-flash-medium,cx/gpt-6-luna",
     )
     # Mock live /models GET failure -> returns filtered list
     with mock.patch("urllib.request.urlopen", side_effect=Exception("network down")):
         models = get_vision_models()
         assert "cx/gemini-pro" not in models
+        assert "cx/gpt-6-sol" not in models
         assert "ag/claude-3-opus" not in models
-        assert models == ["ag/gemini-3.8-flash", "ag/gemini-3.7-flash-medium"]
+        assert "cx/gpt-6-luna" in models
+        assert models == ["ag/gemini-3.8-flash", "ag/gemini-3.7-flash-medium", "cx/gpt-6-luna"]
 
 
 def test_model_filtering_live_intersection(monkeypatch):
@@ -66,6 +68,9 @@ def test_model_filtering_live_intersection(monkeypatch):
             {"id": "My-Combo"},
             {"id": "ag/gemini-3.8-flash-high"},
             {"id": "ag/gemini-3.8-flash-medium"},
+            {"id": "cx/gpt-6-luna"},
+            {"id": "cx/gemini-pro"},
+            {"id": "ag/claude-3-opus"},
             {"id": "some/other-model"},
         ]
     }).encode("utf-8")
@@ -73,8 +78,57 @@ def test_model_filtering_live_intersection(monkeypatch):
 
     with mock.patch("urllib.request.urlopen", return_value=fake_resp):
         models = get_vision_models()
-        # FlashFast combo first (owner rule 2026-10-17); My-Combo is never used for vision
-        assert models == ["FlashFast", "ag/gemini-3.8-flash-medium", "ag/gemini-3.8-flash-high"]
+        # FlashFast/Gemini first, cx/gpt-6-luna last; My-Combo, cx/gemini-pro and ag/claude-* are never used
+        assert "cx/gpt-6-luna" in models
+        assert models == [
+            "FlashFast",
+            "ag/gemini-3.8-flash-medium",
+            "ag/gemini-3.8-flash-high",
+            "cx/gpt-6-luna",
+        ]
+
+
+def test_get_vision_models_live_only_codex_luna(monkeypatch):
+    monkeypatch.delenv("PHONE_RUNNER_VISION_MODELS", raising=False)
+    fake_resp = mock.MagicMock()
+    fake_resp.read.return_value = json.dumps({
+        "data": [{"id": "cx/gpt-6-luna"}]
+    }).encode("utf-8")
+    fake_resp.__enter__.return_value = fake_resp
+
+    with mock.patch("urllib.request.urlopen", return_value=fake_resp):
+        assert get_vision_models() == ["cx/gpt-6-luna"]
+
+
+def test_get_vision_models_no_valid_live_models_returns_empty_and_ask_vision_fails(monkeypatch):
+    monkeypatch.delenv("PHONE_RUNNER_VISION_MODELS", raising=False)
+    fake_resp = mock.MagicMock()
+    fake_resp.read.return_value = json.dumps({
+        "data": [
+            {"id": "My-Combo"},
+            {"id": "cx/gpt-6-sol"},
+            {"id": "ag/claude-opus-4-6-thinking"},
+        ]
+    }).encode("utf-8")
+    fake_resp.__enter__.return_value = fake_resp
+
+    with mock.patch("urllib.request.urlopen", return_value=fake_resp):
+        assert get_vision_models() == []
+        _MODELS_CACHE["timestamp"] = 0.0
+        _MODELS_CACHE["ids"] = set()
+        assert ask_vision(FAKE_PNG, "prompt") == (None, "", "no vision models available")
+
+
+def test_get_vision_models_env_override_filters_combo_even_when_live(monkeypatch):
+    monkeypatch.setenv("PHONE_RUNNER_VISION_MODELS", "My-Combo,cx/gpt-6-luna")
+    fake_resp = mock.MagicMock()
+    fake_resp.read.return_value = json.dumps({
+        "data": [{"id": "My-Combo"}, {"id": "cx/gpt-6-luna"}]
+    }).encode("utf-8")
+    fake_resp.__enter__.return_value = fake_resp
+
+    with mock.patch("urllib.request.urlopen", return_value=fake_resp):
+        assert get_vision_models() == ["cx/gpt-6-luna"]
 
 
 def test_strip_json_fences():
@@ -710,25 +764,27 @@ def test_trace_does_not_include_sensitive_data():
     assert "LeakyError" in detail
 
 
-def test_per_candidate_timeout_is_25s_and_budget_is_110s():
+def test_per_candidate_timeout_is_60s_and_budget_is_130s():
     """Confirm constant values for timeout and budget."""
-    assert VISION_MODEL_TIMEOUT_SECONDS == 25.0
-    assert VISION_GATE_BUDGET_SECONDS == 110.0
+    assert VISION_MODEL_TIMEOUT_SECONDS == 60.0
+    assert VISION_GATE_BUDGET_SECONDS == 130.0
 
 
-def test_fallback_through_four_candidates_with_25s_timeout():
-    """Mocks four candidates, three HTTP errors then valid JSON, asserting 25.0s per model."""
-    four_candidates = [
+def test_fallback_through_five_candidates_with_60s_timeout():
+    """Mocks five candidates, four HTTP errors then valid JSON, asserting 60.0s per model."""
+    five_candidates = [
         "FlashFast",
         "ag/gemini-3.8-flash-medium",
         "ag/gemini-3.8-flash-low",
         "ag/gemini-3.8-flash-high",
+        "cx/gpt-6-luna",
     ]
+    assert five_candidates == DEFAULT_VISION_MODELS
     captured_timeouts: list[float | None] = []
 
     def mock_urlopen(req, timeout=None):
         captured_timeouts.append(timeout)
-        if len(captured_timeouts) <= 3:
+        if len(captured_timeouts) <= 4:
             raise urllib.error.HTTPError(
                 url="http://x", code=500 + len(captured_timeouts), msg="err", hdrs=None, fp=None
             )
@@ -737,18 +793,87 @@ def test_fallback_through_four_candidates_with_25s_timeout():
         })
 
     with (
-        mock.patch("phone_runner.vision_verify.get_vision_models", return_value=four_candidates),
+        mock.patch("phone_runner.vision_verify.get_vision_models", return_value=five_candidates),
         mock.patch("urllib.request.urlopen", side_effect=mock_urlopen) as patched_urlopen,
     ):
         ans, model, detail = ask_vision(FAKE_PNG, "prompt")
 
-    assert len(captured_timeouts) == 4
-    assert captured_timeouts == [25.0, 25.0, 25.0, 25.0]
-    assert [call.kwargs.get("timeout") for call in patched_urlopen.call_args_list] == [25.0, 25.0, 25.0, 25.0]
-    assert model == "ag/gemini-3.8-flash-high"
+    assert len(captured_timeouts) == 5
+    assert captured_timeouts == [60.0, 60.0, 60.0, 60.0, 60.0]
+    assert [call.kwargs.get("timeout") for call in patched_urlopen.call_args_list] == [60.0, 60.0, 60.0, 60.0, 60.0]
+    assert model == "cx/gpt-6-luna"
     assert ans == {"screen": "composer", "author_name": "Agung"}
-    assert "ok;winner=ag/gemini-3.8-flash-high" in detail
+    assert "ok;winner=cx/gpt-6-luna" in detail
     assert "prior_failures" in detail
+
+
+def test_ask_vision_budget_exhausted_clamps_third_candidate_timeout():
+    """Advances fake monotonic clock inside urlopen: 57s + 60s -> 3rd candidate gets 13.0s, then budget exhausted."""
+    clock = {"now": 1000.0}
+    captured_timeouts: list[float | None] = []
+    candidates = [
+        "FlashFast",
+        "ag/gemini-3.8-flash-medium",
+        "ag/gemini-3.8-flash-low",
+        "cx/gpt-6-luna",
+    ]
+
+    def fake_monotonic() -> float:
+        return clock["now"]
+
+    def mock_urlopen(req, timeout=None):
+        captured_timeouts.append(timeout)
+        idx = len(captured_timeouts)
+        if idx == 1:
+            clock["now"] += 57.0
+            raise urllib.error.HTTPError(
+                url=req.full_url, code=404, msg="Not Found", hdrs=None, fp=None
+            )
+        if idx == 2:
+            clock["now"] += 60.0
+            raise TimeoutError("timed out")
+        clock["now"] += 13.0
+        raise TimeoutError("timed out")
+
+    with (
+        mock.patch("phone_runner.vision_verify.get_vision_models", return_value=candidates),
+        mock.patch("phone_runner.vision_verify.time.monotonic", side_effect=fake_monotonic),
+        mock.patch("urllib.request.urlopen", side_effect=mock_urlopen),
+    ):
+        ans, model, detail = ask_vision(FAKE_PNG, "prompt")
+
+    assert captured_timeouts == [60.0, 60.0, 13.0]
+    assert (ans, model, detail) == (None, "", detail)
+    assert "vision budget exhausted" in detail
+
+
+def test_ask_vision_flashfast_404_falls_back_to_codex_luna(monkeypatch):
+    """Live list [FlashFast, cx/gpt-6-luna]: 404 on FlashFast falls back to cx/gpt-6-luna."""
+    monkeypatch.delenv("PHONE_RUNNER_VISION_MODELS", raising=False)
+    post_models: list[str] = []
+
+    def mock_urlopen(req, timeout=None):
+        if req.full_url.endswith("/models"):
+            return _make_success_resp({
+                "data": [{"id": "FlashFast"}, {"id": "cx/gpt-6-luna"}]
+            })
+        body = json.loads(req.data.decode("utf-8"))
+        post_models.append(body["model"])
+        if len(post_models) == 1:
+            raise urllib.error.HTTPError(
+                url=req.full_url, code=404, msg="Not Found", hdrs=None, fp=None
+            )
+        return _make_success_resp({
+            "choices": [{"message": {"content": '{"screen": "post_settings", "share_button_visible": true}'}}]
+        })
+
+    with mock.patch("urllib.request.urlopen", side_effect=mock_urlopen):
+        ans, model, detail = ask_vision(FAKE_PNG, "prompt")
+
+    assert post_models == ["FlashFast", "cx/gpt-6-luna"]
+    assert ans == {"screen": "post_settings", "share_button_visible": True}
+    assert model == "cx/gpt-6-luna"
+    assert "FlashFast:http_error:404" in detail
 
 
 def test_trace_includes_success_outcome_and_elapsed_first_model():

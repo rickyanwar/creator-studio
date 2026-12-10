@@ -48,14 +48,17 @@ def get_mobilerun_path() -> str:
 
 
 def get_mobilerun_gateway_url() -> str:
+    # Default to agy-gateway on the VPS docker0 bridge; FlashFast is dead on 9Router since 2026-12-01 and cx/gpt-6-luna works on both agy and 9Router legs.
     return (
         os.environ.get("MOBILERUN_API_BASE", "").strip()
-        or os.environ.get("MOBILERUN_GATEWAY_URL", "http://localhost:20128/v1").strip()
+        or os.environ.get("MOBILERUN_GATEWAY_URL", "").strip()
+        or "http://172.17.0.1:8097/v1"
     )
 
 
 def get_mobilerun_model() -> str:
-    return os.environ.get("MOBILERUN_MODEL", "FlashFast")
+    # Default to cx/gpt-6-luna via agy-gateway; FlashFast is dead on 9Router since 2026-12-01 and cx/gpt-6-luna is live on both agy and 9Router legs.
+    return os.environ.get("MOBILERUN_MODEL", "").strip() or "cx/gpt-6-luna"
 
 
 def get_mobilerun_provider() -> str:

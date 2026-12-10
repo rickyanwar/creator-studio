@@ -32,10 +32,11 @@ def _default_mock_mobilerun_adb(monkeypatch):
 
 
 def test_run_mobilerun_default_arguments(monkeypatch):
-    """Verify default OpenAILike provider, FlashFast model, and api_base."""
+    """Verify default OpenAILike provider, cx/gpt-6-luna model, and agy-gateway api_base."""
     monkeypatch.delenv("MOBILERUN_PROVIDER", raising=False)
     monkeypatch.delenv("MOBILERUN_MODEL", raising=False)
     monkeypatch.delenv("MOBILERUN_API_BASE", raising=False)
+    monkeypatch.delenv("MOBILERUN_GATEWAY_URL", raising=False)
 
     with mock.patch("subprocess.run") as mock_subproc:
         mock_subproc.return_value = mock.Mock(returncode=0, stdout="Success", stderr="")
@@ -46,9 +47,9 @@ def test_run_mobilerun_default_arguments(monkeypatch):
         assert "--provider" in cmd
         assert cmd[cmd.index("--provider") + 1] == "OpenAILike"
         assert "--api_base" in cmd
-        assert cmd[cmd.index("--api_base") + 1] == "http://localhost:20128/v1"
+        assert cmd[cmd.index("--api_base") + 1] == "http://172.17.0.1:8097/v1"
         assert "-m" in cmd
-        assert cmd[cmd.index("-m") + 1] == "FlashFast"
+        assert cmd[cmd.index("-m") + 1] == "cx/gpt-6-luna"
         assert "--steps" in cmd
         assert cmd[cmd.index("--steps") + 1] == "4"
         assert "--vision" in cmd

@@ -19,9 +19,10 @@ from phone_runner.config import (
 )
 
 # Bound each model attempt so a stalled candidate cannot consume the full fallback gate.
-# Four candidates × 25 seconds = 100 seconds, leaving 10 seconds of overhead inside the 110 s gate.
-VISION_MODEL_TIMEOUT_SECONDS = 25.0
-VISION_GATE_BUDGET_SECONDS = 110.0
+# Per-model 60 s covers the agy-gateway (12 s queue wait + 45 s agy run, then its own 9Router fallback);
+# the 130 s gate fits FlashFast (fast 404 when 9Router has no Antigravity credentials) plus one full cx/gpt-6-luna attempt.
+VISION_MODEL_TIMEOUT_SECONDS = 60.0
+VISION_GATE_BUDGET_SECONDS = 130.0
 
 # 9Router rejects request bodies above ~4-5 MB with HTTP 413 (2026-10-31), so images are shrunk to JPEG first.
 VISION_SCREENSHOT_MAX_SIDE = 2000
@@ -29,15 +30,18 @@ VISION_REFERENCE_MAX_SIDE = 1280
 VISION_MAX_IMAGE_BYTES = 3_000_000   # both images together, before base64
 VISION_SHRINK_TIMEOUT_SECONDS = 20.0
 
-# Owner rule 2026-10-17 (FINAL): vision uses ONLY the FlashFast combo (= gemini-3.8-flash
-# medium/low/high) and those three ids. Never My-Combo (it can route to Claude, which ignores images).
+# Owner rule 2026-12-10: phone runner vision goes through the agy-gateway (Antigravity CLI first);
+# the 9Router leg tries FlashFast/Gemini first and cx/gpt-6-luna (Codex) last.
+# Never My-Combo or Claude ids (they can ignore images).
 VISION_COMBOS = ("FlashFast",)
+CODEX_VISION_MODELS = ("cx/gpt-6-luna",)
 
 DEFAULT_VISION_MODELS = [
     "FlashFast",
     "ag/gemini-3.8-flash-medium",
     "ag/gemini-3.8-flash-low",
     "ag/gemini-3.8-flash-high",
+    "cx/gpt-6-luna",
 ]
 
 _MODELS_CACHE: dict[str, Any] = {"timestamp": 0.0, "ids": set()}
@@ -84,9 +88,12 @@ def get_vision_models() -> list[str]:
 
     candidates = [
         m for m in raw_models
-        if (m in VISION_COMBOS or "gemini" in m.lower())
-        and not m.startswith("cx/")
-        and "claude" not in m.lower()
+        if "claude" not in m.lower()
+        and (
+            m in VISION_COMBOS
+            or m in CODEX_VISION_MODELS
+            or ("gemini" in m.lower() and not m.startswith("cx/"))
+        )
     ]
 
     now = time.time()

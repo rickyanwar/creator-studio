@@ -69,11 +69,12 @@ from phone_runner.modern_composer import (
 from phone_runner.observation import save_composer_observation
 from phone_runner.probe import probe_device
 from phone_runner.result_verification import poll_for_post_result
-from phone_runner.vision_verify import verify_gate
+from phone_runner.vision_verify import VISION_GATE_BUDGET_SECONDS, verify_gate
 
 logger = logging.getLogger("phone_runner")
 
 PUBLISH_BUDGET_SECONDS = 540.0  # backend PhoneRunnerClient.publish_timeout is 600 s
+POSTED_GATE_HARD_DEADLINE_SECONDS = 585.0  # must stay below the backend's 600 s /publish timeout
 PRE_SHARE_MAX_SECONDS = 300.0
 
 
@@ -2035,21 +2036,27 @@ def _execute_publish_core(
 
             # Step l: posted vision gate
             if post_id and permalink:
+                remaining = POSTED_GATE_HARD_DEADLINE_SECONDS - (time.monotonic() - started)
                 v_ok, v_ev = verify_gate(
                     serial,
                     "posted",
                     expected_author=dest_name,
                     expected_caption=caption_str,
+                    total_budget=max(1.0, min(VISION_GATE_BUDGET_SECONDS, remaining)),
                 )
                 evidence["vision_gates"].append(v_ev)
                 if not v_ok and VISION_INFRA_MARKER in str(v_ev.get("detail", "")):
                     for _ in range(POSTED_VISION_RETRIES):
+                        remaining = POSTED_GATE_HARD_DEADLINE_SECONDS - (time.monotonic() - started)
+                        if remaining - POSTED_VISION_RETRY_WAIT_S < 15.0:
+                            break
                         time.sleep(POSTED_VISION_RETRY_WAIT_S)
                         v_ok, v_ev = verify_gate(
                             serial,
                             "posted",
                             expected_author=dest_name,
                             expected_caption=caption_str,
+                            total_budget=max(1.0, min(VISION_GATE_BUDGET_SECONDS, remaining - POSTED_VISION_RETRY_WAIT_S)),
                         )
                         evidence["vision_gates"].append(v_ev)
                         if v_ok or VISION_INFRA_MARKER not in str(v_ev.get("detail", "")):

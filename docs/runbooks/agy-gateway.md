@@ -13,7 +13,15 @@ Owner plan: `PLAN.md` (decisions are final there). This page is how to run it.
 - **In-block queue wait (`AGY_QUEUE_WAIT_S=12`)**: inside an `agy` block, a request waits up to `AGY_QUEUE_WAIT_S` seconds for the account's `gap` or `busy` before going to 9Router.
 - **Everything else**: ineligible requests, `agy` failures/timeouts (`AGY_TIMEOUT_S=45`), or any other path/method are forwarded to 9Router (`AGY_UPSTREAM_BASE=http://127.0.0.1:20128`) with header `X-Engine: 9router`.
 
-## 3. Anti-ban and quota rules
+## 3. Phone runner
+
+- **Host service (`/opt/phone_runner`, env `/etc/phone-runner.env`)**: uses `agy-gateway` since 2026-12-10 with `MOBILERUN_API_BASE=http://172.17.0.1:8097/v1` and `MOBILERUN_MODEL=cx/gpt-6-luna`.
+- **Vision checks (`phone_runner/vision_verify.py`)**: model chain `FlashFast` → `ag/gemini-3.8-flash-*` (dropped automatically when not on the live `/v1/models` list) → `cx/gpt-6-luna`, with 60 s per model and a 130 s gate budget. The gateway answers with `agy` when free, else forwards to 9Router with the same id. Claude and `My-Combo` ids are never used for vision.
+- **Mobilerun agent steps**: use the same gateway; requests that are streamed or carry `tools`/`functions` go to 9Router (Codex). Only plain non-streaming chat calls can run on `agy`, and each `agy` call carries roughly 10k tokens of fixed CLI agent overhead (measured on the live gateway log 2026-12-10: minimum 10,121 tokens per call).
+- **Deploy note**: `/opt/phone_runner` is **not** updated by the GitHub deploy; copy the repo's `phone_runner/` package to `/opt/phone_runner/phone_runner/` (see `phone_runner/README.md` deploy section), then run `systemctl restart phone-runner`.
+- **Revert**: two options — (a) Emergency (gateway broken): set `MOBILERUN_API_BASE=http://localhost:20128/v1` and `MOBILERUN_MODEL=cx/gpt-6-luna` (9Router Codex directly). (b) Only once 9Router has Antigravity credentials again: set `MOBILERUN_API_BASE=http://localhost:20128/v1` and `MOBILERUN_MODEL=FlashFast`. For both options, edit `/etc/phone-runner.env` and run `systemctl restart phone-runner`.
+
+## 4. Anti-ban and quota rules
 
 | Rule | Env var(s) & default | Behavior |
 |---|---|---|
@@ -29,7 +37,7 @@ Owner plan: `PLAN.md` (decisions are final there). This page is how to run it.
 | Session blocks | `AGY_SESSION_MIN_H=2`, `AGY_SESSION_MAX_H=4`, `AGY_REST_MIN_H=0.5`, `AGY_REST_MAX_H=1.5`, `AGY_SESSIONS_STATE_PATH=/var/lib/agy-gateway/state/_sessions.json` | Alternates `agy` blocks (2–4 h) with 9Router/Codex rest blocks (0.5–1.5 h) |
 | Daily sleep window | `AGY_SLEEP_ENABLED=1`, `AGY_SLEEP_MIN_H=5`, `AGY_SLEEP_MAX_H=7`, `AGY_SLEEP_START_EARLIEST=22:00`, `AGY_SLEEP_START_LATEST=02:00` | Per-account daily sleep (5–7 h starting 22:00–02:00 in `AGY_TZ`) |
 
-## 4. Accounts
+## 5. Accounts
 
 Use **dedicated** Antigravity accounts only — never reuse the coding executors' accounts (`main`, `akun2`–`akun5`).
 
@@ -49,7 +57,7 @@ Then append `,app2:/opt/agy-gateway/homes/app2` to `AGY_ACCOUNTS` in `/etc/agy-g
 systemctl restart agy-gateway
 ```
 
-## 5. Install / update
+## 6. Install / update
 
 The GitHub Actions deploy workflow does **not** install or update `agy-gateway` — it is copied to the VPS by hand like `gemini-web-serve`.
 
@@ -67,7 +75,7 @@ systemctl enable --now agy-gateway
 systemctl status agy-gateway
 ```
 
-## 6. Switch the app over
+## 7. Switch the app over
 
 1. In the Studio UI, go to **Settings** and set **9Router base URL** to `http://172.17.0.1:8097/v1`.
 2. In the app `.env` on the VPS, set:
@@ -81,7 +89,7 @@ systemctl status agy-gateway
 
 **Rollback:** change **9Router base URL** in Settings back to the old 9Router URL (`http://172.17.0.1:20128/v1`).
 
-## 7. Monitoring
+## 8. Monitoring
 
 - **Status endpoint (`GET /status`)**: returns `{"model": ..., "accounts": {name: policy.status(), ...}, "sessions": {...}}`. Requires a bearer key from `AGY_GW_ALLOWED_KEYS`:
   ```bash
@@ -90,7 +98,7 @@ systemctl status agy-gateway
 - **JSONL request log (`AGY_LOG_PATH=/var/log/agy-gateway/requests.jsonl`)**: records one JSON line per request including timestamp, path, `engine` (`agy`, `9router`, or `gateway` for `/health` and `/status`), `account` (name only, when `agy` was tried), `reason` (e.g. `ok`, `bypass`, refusal/fallback reason, or `""` for non-chat pass-through), status code, and latency.
 - **Celery watchdog (`check-agy-gateway`)**: polls `AGY_GATEWAY_STATUS_URL` and alerts when any account is `banned` or in a long cooldown.
 
-## 8. Troubleshooting
+## 9. Troubleshooting
 
 | Symptom | Cause | Fix |
 |---|---|---|

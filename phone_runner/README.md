@@ -28,14 +28,16 @@ Host-side automation service for physical Android devices connected via Tailscal
 | `PHONE_RUNNER_MEDIA_TIMEOUT_SEC` | `30.0` | Timeout in seconds for media staging downloads. |
 | `OPENAI_API_KEY` | *Required for LLM* | API key for local LLM gateway (held in process env; never passed on argv or logged). |
 | `MOBILERUN_PROVIDER` | `OpenAILike` | Mobilerun provider name. |
-| `MOBILERUN_MODEL` | `FlashFast` | Model name for Mobilerun vision agent. |
-| `MOBILERUN_API_BASE` | `http://localhost:20128/v1` | URL of local LLM gateway passed via `--api_base`. |
+| `MOBILERUN_MODEL` | `cx/gpt-6-luna` | Model name for Mobilerun agent steps (Codex via `agy-gateway`). |
+| `MOBILERUN_API_BASE` | `http://172.17.0.1:8097/v1` | URL of local LLM gateway (`agy-gateway`) passed via `--api_base`. Revert options: docs/runbooks/agy-gateway.md (Phone runner). |
 | `ADB_PATH` | `adb` | Path to ADB executable. |
 | `MOBILERUN_PATH` | `/root/.local/bin/mobilerun` | Path to Mobilerun CLI executable. |
 | `DEFAULT_TIMEOUT_SEC` | `15.0` | Default timeout for ADB subprocess operations. |
 | `MOBILERUN_TIMEOUT_SEC` | `60.0` | Timeout for Mobilerun navigation commands. |
 | `MOBILERUN_CONFIG_PATH` | `/etc/phone-runner-mobilerun.yaml` | Explicit path to pre-provisioned Mobilerun YAML config. |
 | `MOBILERUN_TELEMETRY_ENABLED` | `false` | Disables telemetry to avoid writes to `~/.droidrun` under `ProtectHome=read-only`. |
+
+> **Vision & gateway routing**: `vision_verify.py` uses `MOBILERUN_API_BASE` (`http://172.17.0.1:8097/v1`, `agy-gateway` with `agy` first and 9Router fallback) with model chain `FlashFast` -> `ag/gemini-3.8-flash-*` (dropped if absent from `/v1/models`) -> `cx/gpt-6-luna`, 60 s per model and a 130 s gate budget. Mobilerun agent steps carrying `tools`/`functions` route to 9Router (`cx/gpt-6-luna`) automatically.
 
 ### Docker Worker Connection Setup
 For containerized Celery workers to communicate with the host runner:
@@ -49,8 +51,8 @@ For containerized Celery workers to communicate with the host runner:
    PHONE_RUNNER_ALLOWED_SERIALS=100.64.96.50:5555
    OPENAI_API_KEY=your-api-key-here
    MOBILERUN_PROVIDER=OpenAILike
-   MOBILERUN_MODEL=FlashFast
-   MOBILERUN_API_BASE=http://localhost:20128/v1
+   MOBILERUN_MODEL=cx/gpt-6-luna
+   MOBILERUN_API_BASE=http://172.17.0.1:8097/v1
    MOBILERUN_CONFIG_PATH=/etc/phone-runner-mobilerun.yaml
    ADB_PATH=/usr/bin/adb
    MOBILERUN_PATH=/root/.local/bin/mobilerun
@@ -365,8 +367,8 @@ PHONE_RUNNER_TOKEN=generate-a-strong-random-token-here
 PHONE_RUNNER_ALLOWED_SERIALS=100.64.96.50:5555
 OPENAI_API_KEY=your-api-key-here
 MOBILERUN_PROVIDER=OpenAILike
-MOBILERUN_MODEL=FlashFast
-MOBILERUN_API_BASE=http://localhost:20128/v1
+MOBILERUN_MODEL=cx/gpt-6-luna
+MOBILERUN_API_BASE=http://172.17.0.1:8097/v1
 MOBILERUN_CONFIG_PATH=/etc/phone-runner-mobilerun.yaml
 ADB_PATH=/usr/bin/adb
 MOBILERUN_PATH=/root/.local/bin/mobilerun
