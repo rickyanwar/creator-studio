@@ -241,6 +241,7 @@ def _make_cfg(
     accounts: list[tuple[str, str]] | None = None,
     *,
     queue_wait_s: float = 12.0,
+    upstream_first_models: tuple[str, ...] = (),
 ) -> ServerConfig:
     if accounts is None:
         accounts = [("app1", str(tmp_path / "homes" / "app1"))]
@@ -258,6 +259,7 @@ def _make_cfg(
         max_images=6,
         max_body_bytes=5000,
         forward_models=("cx/gpt-6-luna",),
+        upstream_first_models=upstream_first_models,
         work_dir=str(tmp_path / "work"),
         log_path=str(tmp_path / "logs" / "requests.jsonl"),
         usage_refresh_s=300.0,
@@ -910,6 +912,7 @@ def test_server_config_from_env_defaults_and_accounts_parsing(caplog):
     assert cfg.max_images == 6
     assert cfg.max_body_bytes == 25000000
     assert cfg.forward_models == ()
+    assert cfg.upstream_first_models == ()
     assert cfg.work_dir == "/var/lib/agy-gateway/work"
     assert cfg.log_path == "/var/log/agy-gateway/requests.jsonl"
     assert cfg.usage_refresh_s == 300
@@ -1346,3 +1349,611 @@ def test_broken_base64_image_forwarded_as_bad_image_without_account_error(env_se
     assert len(upstream.requests) == 1
     entry = json.loads(Path(cfg.log_path).read_text(encoding="utf-8").strip())
     assert entry["reason"] == "bad_image"
+
+
+class _FixedUpstreamHandler(BaseHTTPRequestHandler):
+    def __init__(
+        self,
+        recorder: list[dict[str, Any]],
+        responses: list[tuple[int, dict[str, str], bytes]],
+        *args: Any,
+        **kwargs: Any,
+    ):
+        self.recorder = recorder
+        self.responses = responses
+        super().__init__(*args, **kwargs)
+
+    def log_message(self, format: str, *args: Any) -> None:
+        return
+
+    def do_POST(self) -> None:
+        raw_len = self.headers.get("Content-Length")
+        length = int(raw_len) if raw_len else 0
+        body = self.rfile.read(length) if length > 0 else b""
+        self.recorder.append(
+            {
+                "method": "POST",
+                "path": self.path,
+                "headers": {k: v for k, v in self.headers.items()},
+                "body": body,
+            }
+        )
+        idx = min(len(self.recorder) - 1, len(self.responses) - 1)
+        status, resp_headers, resp_body = self.responses[idx]
+        self.send_response(status)
+        for k, v in resp_headers.items():
+            self.send_header(k, v)
+        self.send_header("Content-Length", str(len(resp_body)))
+        self.end_headers()
+        if resp_body:
+            self.wfile.write(resp_body)
+
+
+class _FixedUpstreamFixture:
+    def __init__(self, responses: list[tuple[int, dict[str, str], bytes]]) -> None:
+        self.requests: list[dict[str, Any]] = []
+        handler = partial(_FixedUpstreamHandler, self.requests, responses)
+        self._httpd = ThreadingHTTPServer(("127.0.0.1", 0), handler)
+        self.port = int(self._httpd.server_address[1])
+        self.base_url = f"http://127.0.0.1:{self.port}"
+        self._thread = threading.Thread(target=self._httpd.serve_forever, daemon=True)
+        self._thread.start()
+
+    def close(self) -> None:
+        self._httpd.shutdown()
+        self._httpd.server_close()
+
+
+def _make_upstream_first_gw(
+    tmp_path,
+    responses: list[tuple[int, dict[str, str], bytes]],
+    *,
+    policy: FakePolicy | None = None,
+    scheduler: FakeScheduler | None = None,
+    upstream_first_models: tuple[str, ...] = ("cx/gpt-6-luna[1m]",),
+):
+    upstream = _FixedUpstreamFixture(responses)
+    cfg = _make_cfg(
+        tmp_path,
+        upstream.base_url,
+        upstream_first_models=upstream_first_models,
+    )
+    pol = policy or FakePolicy()
+    sched = scheduler or FakeScheduler(("app1", "agy_block"), probe_accounts=["app1"])
+    gw = GatewayServer(cfg, {"app1": pol}, sched)
+    gw.start_background(maintenance=False)
+    return gw, cfg, pol, sched, upstream
+
+
+def _read_log_entries(cfg: ServerConfig) -> list[dict[str, Any]]:
+    return [json.loads(line) for line in Path(cfg.log_path).read_text(encoding="utf-8").splitlines()]
+
+
+def test_upstream_first_200_returns_upstream_without_agy(tmp_path, monkeypatch):
+    up_body = json.dumps(
+        {
+            "id": "codex-1",
+            "object": "chat.completion",
+            "model": "cx/gpt-6-luna[1m]",
+            "choices": [{"index": 0, "message": {"role": "assistant", "content": "from-codex"}}],
+        }
+    ).encode("utf-8")
+    gw, cfg, policy, scheduler, upstream = _make_upstream_first_gw(
+        tmp_path,
+        [(200, {"Content-Type": "application/json", "X-Codex-Trace": "t-200"}, up_body)],
+    )
+    agy_calls = 0
+
+    def fail_if_called(*_args, **_kwargs):
+        nonlocal agy_calls
+        agy_calls += 1
+        raise AssertionError("run_agy must not be called")
+
+    monkeypatch.setattr(runner, "run_agy", fail_if_called)
+    try:
+        req_body = json.dumps(
+            {"model": "cx/gpt-6-luna[1m]", "messages": [{"role": "user", "content": "hi"}]}
+        ).encode("utf-8")
+        status, headers, resp_body = _http_call(
+            gw.port,
+            "POST",
+            "/v1/chat/completions",
+            headers={"Authorization": "Bearer secret-key-1", "Content-Type": "application/json"},
+            body=req_body,
+        )
+        assert status == 200
+        assert headers.get("X-Engine") == "9router"
+        assert headers.get("X-Codex-Trace") == "t-200"
+        assert resp_body == up_body
+        assert agy_calls == 0
+        assert scheduler.calls == []
+        assert policy.acquire_calls == 0
+        assert len(upstream.requests) == 1
+        assert upstream.requests[0]["body"] == req_body
+
+        entries = _read_log_entries(cfg)
+        assert len(entries) == 1
+        assert entries[0]["engine"] == "9router"
+        assert entries[0]["reason"] == "upstream_first"
+        assert entries[0]["account"] is None
+        assert entries[0]["model"] == "cx/gpt-6-luna[1m]"
+        assert entries[0]["status"] == 200
+    finally:
+        gw.shutdown()
+        upstream.close()
+
+
+def test_upstream_first_429_falls_back_to_agy_and_returns_agy_response(tmp_path, monkeypatch):
+    gw, cfg, policy, scheduler, upstream = _make_upstream_first_gw(
+        tmp_path,
+        [(429, {"Content-Type": "application/json"}, b'{"error":"rate limit"}')],
+    )
+    monkeypatch.setattr(
+        runner,
+        "run_agy",
+        lambda job, wd, c, home: runner.AgyResult(
+            ok=True,
+            text="agy-fallback-answer",
+            outcome="ok",
+            input_tokens=20,
+            output_tokens=10,
+            duration_s=0.5,
+            error_text="",
+        ),
+    )
+    try:
+        req_body = json.dumps(
+            {"model": "cx/gpt-6-luna[1m]", "messages": [{"role": "user", "content": "hi"}]}
+        ).encode("utf-8")
+        status, headers, resp_body = _http_call(
+            gw.port,
+            "POST",
+            "/v1/chat/completions",
+            headers={"Authorization": "Bearer secret-key-1", "Content-Type": "application/json"},
+            body=req_body,
+        )
+        assert status == 200
+        assert headers.get("X-Engine") == "agy"
+        assert json.loads(resp_body)["choices"][0]["message"]["content"] == "agy-fallback-answer"
+        assert len(upstream.requests) == 1
+        assert len(scheduler.calls) == 1
+        assert policy.acquire_calls == 1
+        assert len(policy.releases) == 1
+        assert policy.releases[0]["outcome"] == "ok"
+
+        entries = _read_log_entries(cfg)
+        assert len(entries) == 2
+        assert entries[0]["engine"] == "9router"
+        assert entries[0]["reason"] == "upstream_failed_429"
+        assert entries[0]["status"] == 429
+        assert entries[0]["account"] is None
+        assert entries[1]["engine"] == "agy"
+        assert entries[1]["reason"] == "ok"
+        assert entries[1]["status"] == 200
+        assert entries[1]["account"] == "app1"
+    finally:
+        gw.shutdown()
+        upstream.close()
+
+
+@pytest.mark.parametrize(
+    ("up_status", "up_body"),
+    [
+        (400, b'{"error":"quota exceeded"}'),
+        (400, b'{"error":"rate limit"}'),
+        (403, b'{"error":"RATE_LIMIT hit"}'),
+        (422, b'{"error":"capacity exhausted"}'),
+        (404, b'{"error":"Usage Limit exceeded"}'),
+        (413, b'{"error":"limit reached"}'),
+        (401, b'{"error":"No active credentials"}'),
+        (400, b'{"error":"insufficient quota"}'),
+        (400, b'\xff\xfeQuota Exceeded'),
+        (400, b'{"detail":"The \'gpt-6.2-sol\' model is not supported when using Codex with a ChatGPT account.","error":{"code":"model_not_found"}}'),
+        (503, b'{"error":"No available accounts"}'),
+        (404, b'{"error":"provider unavailable"}'),
+    ],
+)
+def test_upstream_first_quota_like_client_errors_fall_back_to_agy(tmp_path, monkeypatch, up_status, up_body):
+    gw, cfg, policy, _scheduler, upstream = _make_upstream_first_gw(
+        tmp_path,
+        [(up_status, {"Content-Type": "application/json"}, up_body)],
+    )
+    monkeypatch.setattr(
+        runner,
+        "run_agy",
+        lambda job, wd, c, home: runner.AgyResult(
+            ok=True,
+            text="recovered-by-agy",
+            outcome="ok",
+            input_tokens=15,
+            output_tokens=5,
+            duration_s=0.4,
+            error_text="",
+        ),
+    )
+    try:
+        req_body = json.dumps(
+            {"model": "cx/gpt-6-luna[1m]", "messages": [{"role": "user", "content": "hi"}]}
+        ).encode("utf-8")
+        status, headers, resp_body = _http_call(
+            gw.port,
+            "POST",
+            "/v1/chat/completions",
+            headers={"Authorization": "Bearer secret-key-1", "Content-Type": "application/json"},
+            body=req_body,
+        )
+        assert status == 200
+        assert headers.get("X-Engine") == "agy"
+        assert json.loads(resp_body)["choices"][0]["message"]["content"] == "recovered-by-agy"
+        assert len(upstream.requests) == 1
+        assert policy.acquire_calls == 1
+
+        entries = _read_log_entries(cfg)
+        assert [e["reason"] for e in entries] == [f"upstream_failed_{up_status}", "ok"]
+    finally:
+        gw.shutdown()
+        upstream.close()
+
+
+@pytest.mark.parametrize(
+    ("up_status", "up_body"),
+    [
+        (400, b'{"error":"bad request"}'),
+        (401, b'{"error":"invalid api key"}'),
+        (403, b'{"error":"forbidden"}'),
+        (404, b'{"error":"model not found"}'),
+        (413, b'{"error":"payload too large"}'),
+        (422, b'{"error":"unprocessable entity"}'),
+    ],
+)
+def test_upstream_first_non_quota_client_errors_return_upstream_without_agy(
+    tmp_path, monkeypatch, up_status, up_body
+):
+    gw, cfg, policy, scheduler, upstream = _make_upstream_first_gw(
+        tmp_path,
+        [(up_status, {"Content-Type": "application/json"}, up_body)],
+    )
+    monkeypatch.setattr(
+        runner,
+        "run_agy",
+        lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("run_agy must not be called")),
+    )
+    try:
+        req_body = json.dumps(
+            {"model": "cx/gpt-6-luna[1m]", "messages": [{"role": "user", "content": "hi"}]}
+        ).encode("utf-8")
+        status, headers, resp_body = _http_call(
+            gw.port,
+            "POST",
+            "/v1/chat/completions",
+            headers={"Authorization": "Bearer secret-key-1", "Content-Type": "application/json"},
+            body=req_body,
+        )
+        assert status == up_status
+        assert headers.get("X-Engine") == "9router"
+        assert resp_body == up_body
+        assert len(upstream.requests) == 1
+        assert scheduler.calls == []
+        assert policy.acquire_calls == 0
+
+        entries = _read_log_entries(cfg)
+        assert len(entries) == 1
+        assert entries[0]["engine"] == "9router"
+        assert entries[0]["reason"] == "upstream_first"
+        assert entries[0]["status"] == up_status
+    finally:
+        gw.shutdown()
+        upstream.close()
+
+
+def test_upstream_first_503_and_agy_not_eligible_returns_original_503_once(tmp_path, monkeypatch):
+    orig_body = b'{"error":"service unavailable"}'
+    gw, cfg, policy, scheduler, upstream = _make_upstream_first_gw(
+        tmp_path,
+        [(503, {"Content-Type": "application/json", "X-Orig-Header": "kept-503"}, orig_body)],
+    )
+    forward_calls = 0
+    real_forward = forward.forward
+
+    def spy_forward(*args, **kwargs):
+        nonlocal forward_calls
+        forward_calls += 1
+        return real_forward(*args, **kwargs)
+
+    monkeypatch.setattr(forward, "forward", spy_forward)
+    try:
+        req_body = json.dumps(
+            {"model": "cx/gpt-6-luna[1m]", "stream": True, "messages": [{"role": "user", "content": "hi"}]}
+        ).encode("utf-8")
+        status, headers, resp_body = _http_call(
+            gw.port,
+            "POST",
+            "/v1/chat/completions",
+            headers={"Authorization": "Bearer secret-key-1", "Content-Type": "application/json"},
+            body=req_body,
+        )
+        assert status == 503
+        assert headers.get("X-Engine") == "9router"
+        assert headers.get("X-Orig-Header") == "kept-503"
+        assert resp_body == orig_body
+        assert forward_calls == 1
+        assert len(upstream.requests) == 1
+        assert scheduler.calls == []
+        assert policy.acquire_calls == 0
+
+        entries = _read_log_entries(cfg)
+        assert len(entries) == 2
+        assert entries[0]["engine"] == "9router"
+        assert entries[0]["reason"] == "upstream_failed_503"
+        assert entries[0]["status"] == 503
+        assert entries[1]["engine"] == "9router"
+        assert entries[1]["reason"] == "upstream_first_no_agy:stream"
+        assert entries[1]["account"] is None
+        assert entries[1]["status"] == 503
+    finally:
+        gw.shutdown()
+        upstream.close()
+
+
+def test_upstream_first_429_and_agy_run_failure_returns_original_429_once(tmp_path, monkeypatch):
+    orig_body = b'{"error":"codex quota exhausted"}'
+    gw, cfg, policy, _scheduler, upstream = _make_upstream_first_gw(
+        tmp_path,
+        [(429, {"Content-Type": "application/json", "X-Retry-After": "42"}, orig_body)],
+    )
+    forward_calls = 0
+    real_forward = forward.forward
+
+    def spy_forward(*args, **kwargs):
+        nonlocal forward_calls
+        forward_calls += 1
+        return real_forward(*args, **kwargs)
+
+    monkeypatch.setattr(forward, "forward", spy_forward)
+    monkeypatch.setattr(
+        runner,
+        "run_agy",
+        lambda job, wd, c, home: runner.AgyResult(
+            ok=False,
+            text="",
+            outcome="quota",
+            input_tokens=3,
+            output_tokens=0,
+            duration_s=0.4,
+            error_text="agy quota",
+        ),
+    )
+    try:
+        req_body = json.dumps(
+            {"model": "cx/gpt-6-luna[1m]", "messages": [{"role": "user", "content": "hi"}]}
+        ).encode("utf-8")
+        status, headers, resp_body = _http_call(
+            gw.port,
+            "POST",
+            "/v1/chat/completions",
+            headers={"Authorization": "Bearer secret-key-1", "Content-Type": "application/json"},
+            body=req_body,
+        )
+        assert status == 429
+        assert headers.get("X-Engine") == "9router"
+        assert headers.get("X-Retry-After") == "42"
+        assert resp_body == orig_body
+        assert forward_calls == 1
+        assert len(upstream.requests) == 1
+        assert len(policy.releases) == 1
+        assert policy.releases[0]["outcome"] == "quota"
+
+        entries = _read_log_entries(cfg)
+        assert len(entries) == 2
+        assert entries[0]["engine"] == "9router"
+        assert entries[0]["reason"] == "upstream_failed_429"
+        assert entries[1]["engine"] == "9router"
+        assert entries[1]["reason"] == "upstream_first_no_agy:quota"
+        assert entries[1]["account"] == "app1"
+        assert entries[1]["status"] == 429
+    finally:
+        gw.shutdown()
+        upstream.close()
+
+
+def test_upstream_first_429_and_codex_block_returns_original_429_once(tmp_path):
+    orig_body = b'{"error":"rate limit"}'
+    gw, cfg, _policy, _scheduler, upstream = _make_upstream_first_gw(
+        tmp_path,
+        [(429, {"Content-Type": "application/json"}, orig_body)],
+        scheduler=FakeScheduler((None, "codex_block")),
+    )
+    try:
+        req_body = json.dumps(
+            {"model": "cx/gpt-6-luna[1m]", "messages": [{"role": "user", "content": "hi"}]}
+        ).encode("utf-8")
+        status, headers, resp_body = _http_call(
+            gw.port,
+            "POST",
+            "/v1/chat/completions",
+            headers={"Authorization": "Bearer secret-key-1", "Content-Type": "application/json"},
+            body=req_body,
+        )
+        assert status == 429
+        assert headers.get("X-Engine") == "9router"
+        assert resp_body == orig_body
+        assert len(upstream.requests) == 1
+
+        entries = _read_log_entries(cfg)
+        assert [e["reason"] for e in entries] == [
+            "upstream_failed_429",
+            "upstream_first_no_agy:codex_block",
+        ]
+        assert entries[1]["account"] is None
+    finally:
+        gw.shutdown()
+        upstream.close()
+
+
+def test_upstream_first_429_and_policy_refusal_returns_original_429_once(tmp_path):
+    orig_body = b'{"error":"rate limit"}'
+    gw, cfg, policy, _scheduler, upstream = _make_upstream_first_gw(
+        tmp_path,
+        [(429, {"Content-Type": "application/json"}, orig_body)],
+        policy=FakePolicy(acquire_result=(False, "break"), availability_result=(True, "ok")),
+    )
+    try:
+        req_body = json.dumps(
+            {"model": "cx/gpt-6-luna[1m]", "messages": [{"role": "user", "content": "hi"}]}
+        ).encode("utf-8")
+        status, headers, resp_body = _http_call(
+            gw.port,
+            "POST",
+            "/v1/chat/completions",
+            headers={"Authorization": "Bearer secret-key-1", "Content-Type": "application/json"},
+            body=req_body,
+        )
+        assert status == 429
+        assert headers.get("X-Engine") == "9router"
+        assert resp_body == orig_body
+        assert len(upstream.requests) == 1
+        assert policy.acquire_calls == 1
+
+        entries = _read_log_entries(cfg)
+        assert [e["reason"] for e in entries] == [
+            "upstream_failed_429",
+            "upstream_first_no_agy:break",
+        ]
+        assert entries[1]["account"] == "app1"
+    finally:
+        gw.shutdown()
+        upstream.close()
+
+
+def test_unauthorized_key_with_upstream_first_model_forwards_once_without_agy(tmp_path, monkeypatch):
+    orig_body = b'{"error":"rate limit"}'
+    gw, cfg, policy, scheduler, upstream = _make_upstream_first_gw(
+        tmp_path,
+        [(429, {"Content-Type": "application/json"}, orig_body)],
+    )
+    monkeypatch.setattr(
+        runner,
+        "run_agy",
+        lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("run_agy must not be called")),
+    )
+    try:
+        req_body = json.dumps(
+            {"model": "cx/gpt-6-luna[1m]", "messages": [{"role": "user", "content": "hi"}]}
+        ).encode("utf-8")
+        status, headers, resp_body = _http_call(
+            gw.port,
+            "POST",
+            "/v1/chat/completions",
+            headers={"Authorization": "Bearer wrong-key", "Content-Type": "application/json"},
+            body=req_body,
+        )
+        assert status == 429
+        assert headers.get("X-Engine") == "9router"
+        assert resp_body == orig_body
+        assert len(upstream.requests) == 1
+        assert scheduler.calls == []
+        assert policy.acquire_calls == 0
+
+        entries = _read_log_entries(cfg)
+        assert len(entries) == 1
+        assert entries[0]["engine"] == "9router"
+        assert entries[0]["reason"] == "unauthorized_key"
+    finally:
+        gw.shutdown()
+        upstream.close()
+
+
+def test_model_not_in_upstream_first_list_keeps_agy_first_behaviour(tmp_path, monkeypatch):
+    gw, cfg, policy, _scheduler, upstream = _make_upstream_first_gw(
+        tmp_path,
+        [(200, {"Content-Type": "application/json"}, b'{"choices":[]}')],
+    )
+    monkeypatch.setattr(
+        runner,
+        "run_agy",
+        lambda job, wd, c, home: runner.AgyResult(
+            ok=True,
+            text="agy-normal",
+            outcome="ok",
+            input_tokens=10,
+            output_tokens=5,
+            duration_s=0.2,
+            error_text="",
+        ),
+    )
+    try:
+        req_body = json.dumps(
+            {"model": "ag/gemini-3.8-flash", "messages": [{"role": "user", "content": "hi"}]}
+        ).encode("utf-8")
+        status, headers, resp_body = _http_call(
+            gw.port,
+            "POST",
+            "/v1/chat/completions",
+            headers={"Authorization": "Bearer secret-key-1", "Content-Type": "application/json"},
+            body=req_body,
+        )
+        assert status == 200
+        assert headers.get("X-Engine") == "agy"
+        assert json.loads(resp_body)["choices"][0]["message"]["content"] == "agy-normal"
+        assert upstream.requests == []
+        assert policy.acquire_calls == 1
+
+        entries = _read_log_entries(cfg)
+        assert len(entries) == 1
+        assert entries[0]["engine"] == "agy"
+        assert entries[0]["reason"] == "ok"
+    finally:
+        gw.shutdown()
+        upstream.close()
+
+
+def test_bypass_header_wins_over_upstream_first_model_even_on_429(tmp_path, monkeypatch):
+    orig_body = b'{"error":"rate limit"}'
+    gw, cfg, policy, scheduler, upstream = _make_upstream_first_gw(
+        tmp_path,
+        [(429, {"Content-Type": "application/json"}, orig_body)],
+    )
+    monkeypatch.setattr(
+        runner,
+        "run_agy",
+        lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("run_agy must not be called")),
+    )
+    try:
+        req_body = json.dumps(
+            {"model": "cx/gpt-6-luna[1m]", "messages": [{"role": "user", "content": "hi"}]}
+        ).encode("utf-8")
+        status, headers, resp_body = _http_call(
+            gw.port,
+            "POST",
+            "/v1/chat/completions",
+            headers={
+                "Authorization": "Bearer secret-key-1",
+                "Content-Type": "application/json",
+                "X-Agy-Bypass": "1",
+            },
+            body=req_body,
+        )
+        assert status == 429
+        assert headers.get("X-Engine") == "9router"
+        assert resp_body == orig_body
+        assert len(upstream.requests) == 1
+        assert scheduler.calls == []
+        assert policy.acquire_calls == 0
+
+        entries = _read_log_entries(cfg)
+        assert len(entries) == 1
+        assert entries[0]["engine"] == "9router"
+        assert entries[0]["reason"] == "bypass"
+    finally:
+        gw.shutdown()
+        upstream.close()
+
+
+def test_server_config_upstream_first_models_env_parsing():
+    cfg = ServerConfig.from_env(
+        {"AGY_UPSTREAM_FIRST_MODELS": " cx/gpt-6-luna[1m] , ,  other/model , cx/alt[1m]  "}
+    )
+    assert cfg.upstream_first_models == ("cx/gpt-6-luna[1m]", "other/model", "cx/alt[1m]")
+
+    cfg_empty = ServerConfig.from_env({"AGY_UPSTREAM_FIRST_MODELS": "   "})
+    assert cfg_empty.upstream_first_models == ()

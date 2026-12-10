@@ -57,8 +57,9 @@ def get_mobilerun_gateway_url() -> str:
 
 
 def get_mobilerun_model() -> str:
-    # Default to cx/gpt-6-luna via agy-gateway; FlashFast is dead on 9Router since 2026-12-01 and cx/gpt-6-luna is live on both agy and 9Router legs.
-    return os.environ.get("MOBILERUN_MODEL", "").strip() or "cx/gpt-6-luna"
+    # Default to cx/gpt-6.2-sol: cx/gpt-6-luna does not emit Mobilerun's tool-call blocks (real-phone test 2026-12-10),
+    # while the sol models do. Production sets cx/gpt-6.2-sol[1m], an agy-gateway upstream-first id (Codex first, agy on failure).
+    return os.environ.get("MOBILERUN_MODEL", "").strip() or "cx/gpt-6.2-sol"
 
 
 def get_mobilerun_provider() -> str:

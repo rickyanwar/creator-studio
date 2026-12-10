@@ -49,7 +49,7 @@ def test_run_mobilerun_default_arguments(monkeypatch):
         assert "--api_base" in cmd
         assert cmd[cmd.index("--api_base") + 1] == "http://172.17.0.1:8097/v1"
         assert "-m" in cmd
-        assert cmd[cmd.index("-m") + 1] == "cx/gpt-6-luna"
+        assert cmd[cmd.index("-m") + 1] == "cx/gpt-6.2-sol"
         assert "--steps" in cmd
         assert cmd[cmd.index("--steps") + 1] == "4"
         assert "--vision" in cmd

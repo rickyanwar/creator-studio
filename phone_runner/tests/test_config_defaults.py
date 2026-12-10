@@ -3,13 +3,13 @@ from phone_runner.config import get_mobilerun_gateway_url, get_mobilerun_model
 
 def test_get_mobilerun_model_defaults_on_unset_empty_or_whitespace(monkeypatch):
     monkeypatch.delenv("MOBILERUN_MODEL", raising=False)
-    assert get_mobilerun_model() == "cx/gpt-6-luna"
+    assert get_mobilerun_model() == "cx/gpt-6.2-sol"
 
     monkeypatch.setenv("MOBILERUN_MODEL", "")
-    assert get_mobilerun_model() == "cx/gpt-6-luna"
+    assert get_mobilerun_model() == "cx/gpt-6.2-sol"
 
     monkeypatch.setenv("MOBILERUN_MODEL", "   ")
-    assert get_mobilerun_model() == "cx/gpt-6-luna"
+    assert get_mobilerun_model() == "cx/gpt-6.2-sol"
 
     monkeypatch.setenv("MOBILERUN_MODEL", "  custom/model  ")
     assert get_mobilerun_model() == "custom/model"

@@ -480,7 +480,7 @@ Group Share uses separate `FbShareTask` records and `services/fb_share/phone_dis
 ```
 
 ### 11.4 Vision Verification Gates (`vision_verify.py`)
-- Verification only (no agentic decisions): routed through `agy-gateway` (`MOBILERUN_API_BASE=http://172.17.0.1:8097/v1` + `OPENAI_API_KEY` from `/etc/phone-runner.env`, which must be listed in the gateway's `AGY_GW_ALLOWED_KEYS`, `"stream": false`; `agy` first, 9Router fallback). Model chain is `FlashFast` -> `ag/gemini-3.8-flash-*` (dropped when absent from live `/v1/models`) -> `cx/gpt-6-luna`; Claude/`My-Combo` IDs are never used.
+- Verification only (no agentic decisions): routed through `agy-gateway` (`MOBILERUN_API_BASE=http://172.17.0.1:8097/v1` + `OPENAI_API_KEY` from `/etc/phone-runner.env`, which must be listed in the gateway's `AGY_GW_ALLOWED_KEYS`, `"stream": false`; `agy` first, 9Router fallback). Model chain is `FlashFast` -> `ag/gemini-3.8-flash-*` (dropped when absent from live `/v1/models`) -> `cx/gpt-6-luna`; Claude/`My-Combo` IDs are never used. Mobilerun agent steps use `MOBILERUN_MODEL=cx/gpt-6.2-sol[1m]` on the VPS (luna cannot drive Mobilerun), an upstream-first id in the gateway (Codex first, agy only on quota/upstream failure), with `MOBILERUN_TIMEOUT_SEC=240`.
 - Fail-closed boundary:
    - **Pre-SHARE gates** (`composer_before_typing`, `composer_after_typing`, `post_settings`): mismatches fail with `vision_gate_failed`; unavailable vision waits with `vision_unavailable`. No SHARE occurs on either outcome.
    - **Post-SHARE gate** (`posted`): submission cannot be undone. An unoverridden mismatch becomes `uncertain` / `post_vision_mismatch`; proven post identity can override it as described in §10.5.

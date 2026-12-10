@@ -53,6 +53,34 @@ _ACCOUNT_NAME_RE = re.compile(r"^[A-Za-z0-9_-]{1,40}$")
 _BYPASS_VALUES = frozenset({"1", "true"})
 _HEX_BYTES = frozenset(b"0123456789abcdefABCDEF")
 _DROP_SEND_HEADERS = forward._HOP_BY_HOP_HEADERS | frozenset({"content-length", "x-engine"})
+_USABLE_CLIENT_ERROR_STATUSES = frozenset({400, 401, 403, 404, 413, 422})
+_QUOTA_ERROR_MARKERS = (
+    "quota",
+    "rate limit",
+    "rate_limit",
+    "exhausted",
+    "usage limit",
+    "limit reached",
+    "no active credentials",
+    "insufficient",
+    "model_not_found",
+    "not supported",
+    "no available",
+    "unavailable",
+)
+
+
+def _is_quota_like_body(body_bytes: bytes) -> bool:
+    lowered = body_bytes.decode("utf-8", errors="replace").lower()
+    return any(marker in lowered for marker in _QUOTA_ERROR_MARKERS)
+
+
+def _is_usable_upstream_response(status: int, body_bytes: bytes) -> bool:
+    if status < 400:
+        return True
+    if status in _USABLE_CLIENT_ERROR_STATUSES:
+        return not _is_quota_like_body(body_bytes)
+    return False
 
 
 def _log_redacted_exception(msg: str, *args: Any) -> None:
@@ -112,6 +140,7 @@ class ServerConfig:
     max_images: int = 6
     max_body_bytes: int = 25000000
     forward_models: tuple[str, ...] = ()
+    upstream_first_models: tuple[str, ...] = ()
     work_dir: str = "/var/lib/agy-gateway/work"
     log_path: str = "/var/log/agy-gateway/requests.jsonl"
     usage_refresh_s: float = 300.0
@@ -145,6 +174,7 @@ class ServerConfig:
             max_images=int(_get("AGY_MAX_IMAGES", "6")),
             max_body_bytes=int(_get("AGY_MAX_BODY_BYTES", "25000000")),
             forward_models=_split_csv(src.get("AGY_FORWARD_MODELS", "")),
+            upstream_first_models=_split_csv(src.get("AGY_UPSTREAM_FIRST_MODELS", "")),
             work_dir=_get("AGY_WORK_DIR", "/var/lib/agy-gateway/work"),
             log_path=_get("AGY_LOG_PATH", "/var/log/agy-gateway/requests.jsonl"),
             usage_refresh_s=float(_get("AGY_USAGE_REFRESH_S", "300")),
@@ -532,12 +562,13 @@ class _RequestHandler(BaseHTTPRequestHandler):
             send_body=True,
         )
 
-    def _forward_and_send(
+    def _log_and_send_upstream(
         self,
         method: str,
         path: str,
-        query: str,
-        body_bytes: bytes,
+        status: int,
+        resp_headers: list[tuple[str, str]],
+        resp_body: bytes,
         *,
         t0: float,
         reason: str,
@@ -546,9 +577,6 @@ class _RequestHandler(BaseHTTPRequestHandler):
         images: int,
         waited_ms: int | None = None,
     ) -> None:
-        status, resp_headers, resp_body = forward.forward(
-            method, path, query, self.headers, body_bytes, self.gateway.cfg
-        )
         duration_ms = int(round((time.monotonic() - t0) * 1000))
         self.gateway.append_log(
             path=path,
@@ -568,6 +596,37 @@ class _RequestHandler(BaseHTTPRequestHandler):
             resp_body,
             engine="9router",
             send_body=method.upper() != "HEAD",
+        )
+
+    def _forward_and_send(
+        self,
+        method: str,
+        path: str,
+        query: str,
+        body_bytes: bytes,
+        *,
+        t0: float,
+        reason: str,
+        account: str | None,
+        model: str,
+        images: int,
+        waited_ms: int | None = None,
+    ) -> None:
+        status, resp_headers, resp_body = forward.forward(
+            method, path, query, self.headers, body_bytes, self.gateway.cfg
+        )
+        self._log_and_send_upstream(
+            method,
+            path,
+            status,
+            resp_headers,
+            resp_body,
+            t0=t0,
+            reason=reason,
+            account=account,
+            model=model,
+            images=images,
+            waited_ms=waited_ms,
         )
 
     def _handle_local_get(self, path: str, *, t0: float) -> None:
@@ -695,71 +754,133 @@ class _RequestHandler(BaseHTTPRequestHandler):
             )
             return
 
-        eligible, elig_reason = translate.is_eligible(body_obj, self.gateway.cfg)
-        if not eligible:
-            self._forward_and_send(
-                "POST",
+        if req_model and req_model.strip() in self.gateway.cfg.upstream_first_models:
+            self._handle_upstream_first_chat_completions(
                 path,
                 query,
                 body_bytes,
+                body_obj,
+                req_model,
+                img_count,
                 t0=t0,
-                reason=elig_reason,
+            )
+            return
+
+        agy_status, account, waited_ms = self._try_agy_chat_completions(
+            path,
+            body_obj,
+            req_model,
+            img_count,
+            t0=t0,
+        )
+        if agy_status == "served":
+            return
+
+        self._forward_and_send(
+            "POST",
+            path,
+            query,
+            body_bytes,
+            t0=t0,
+            reason=agy_status,
+            account=account,
+            model=req_model,
+            images=img_count,
+            waited_ms=waited_ms,
+        )
+
+    def _handle_upstream_first_chat_completions(
+        self,
+        path: str,
+        query: str,
+        body_bytes: bytes,
+        body_obj: dict[str, Any],
+        req_model: str,
+        img_count: int,
+        *,
+        t0: float,
+    ) -> None:
+        up_status, up_headers, up_body = forward.forward(
+            "POST", path, query, self.headers, body_bytes, self.gateway.cfg
+        )
+        if _is_usable_upstream_response(up_status, up_body):
+            self._log_and_send_upstream(
+                "POST",
+                path,
+                up_status,
+                up_headers,
+                up_body,
+                t0=t0,
+                reason="upstream_first",
                 account=None,
                 model=req_model,
                 images=img_count,
                 waited_ms=0,
             )
             return
+
+        self.gateway.append_log(
+            path=path,
+            engine="9router",
+            reason=f"upstream_failed_{up_status}",
+            account=None,
+            model=req_model,
+            images=img_count,
+            duration_ms=int(round((time.monotonic() - t0) * 1000)),
+            status=up_status,
+            tokens=0,
+            waited_ms=0,
+        )
+        agy_status, account, waited_ms = self._try_agy_chat_completions(
+            path,
+            body_obj,
+            req_model,
+            img_count,
+            t0=t0,
+        )
+        if agy_status == "served":
+            return
+
+        self._log_and_send_upstream(
+            "POST",
+            path,
+            up_status,
+            up_headers,
+            up_body,
+            t0=t0,
+            reason=f"upstream_first_no_agy:{agy_status}",
+            account=account,
+            model=req_model,
+            images=img_count,
+            waited_ms=waited_ms,
+        )
+
+    def _try_agy_chat_completions(
+        self,
+        path: str,
+        body_obj: dict[str, Any],
+        req_model: str,
+        img_count: int,
+        *,
+        t0: float,
+    ) -> tuple[str, str | None, int]:
+        eligible, elig_reason = translate.is_eligible(body_obj, self.gateway.cfg)
+        if not eligible:
+            return elig_reason, None, 0
 
         try:
             name, why = self.gateway.scheduler.current(self.gateway.is_account_available)
         except Exception as exc:
             _log_redacted_exception("Unexpected error in scheduler.current: %s", runner.redact(str(exc)))
-            self._forward_and_send(
-                "POST",
-                path,
-                query,
-                body_bytes,
-                t0=t0,
-                reason="error",
-                account=None,
-                model=req_model,
-                images=img_count,
-                waited_ms=0,
-            )
-            return
+            return "error", None, 0
 
         if name is None:
-            self._forward_and_send(
-                "POST",
-                path,
-                query,
-                body_bytes,
-                t0=t0,
-                reason=why,
-                account=None,
-                model=req_model,
-                images=img_count,
-                waited_ms=0,
-            )
-            return
+            return why, None, 0
 
         chosen = self.gateway.accounts_by_name.get(name)
         if chosen is None:
             log.error("scheduler returned unknown account %r", name)
-            self._forward_and_send(
-                "POST",
-                path,
-                query,
-                body_bytes,
-                t0=t0,
-                reason="unknown_account",
-                account=None,
-                model=req_model,
-                images=img_count,
-                waited_ms=0,
-            )
-            return
+            return "unknown_account", None, 0
 
         acquired = False
         acq_reason = "error"
@@ -804,19 +925,7 @@ class _RequestHandler(BaseHTTPRequestHandler):
         waited_ms = int(round((time.monotonic() - wait_t0) * 1000)) if slept else 0
 
         if not acquired:
-            self._forward_and_send(
-                "POST",
-                path,
-                query,
-                body_bytes,
-                t0=t0,
-                reason=acq_reason,
-                account=chosen.name,
-                model=req_model,
-                images=img_count,
-                waited_ms=waited_ms,
-            )
-            return
+            return acq_reason, chosen.name, waited_ms
 
         workdir: Path | None = None
         released = False
@@ -900,20 +1009,9 @@ class _RequestHandler(BaseHTTPRequestHandler):
                 waited_ms=waited_ms,
             )
             self._send_json(200, resp_payload, engine="agy")
-            return
+            return "served", chosen.name, waited_ms
 
-        self._forward_and_send(
-            "POST",
-            path,
-            query,
-            body_bytes,
-            t0=t0,
-            reason=outcome,
-            account=chosen.name,
-            model=req_model,
-            images=img_count,
-            waited_ms=waited_ms,
-        )
+        return outcome, chosen.name, waited_ms
 
     def _handle_any(self, method: str) -> None:
         t0 = time.monotonic()
