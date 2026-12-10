@@ -42,6 +42,7 @@ Size (`git ls-files` + `wc -l`, source only): backend/app Python 73,521 lines; b
 | `gflow-worker` (`gflow_worker/`) | VPS host systemd | Mode 8: pulls jobs from `/worker/gflow/*`, drives `gflow-cli` + Chrome profiles, uploads MP4 |
 | `phone-runner` (`phone_runner/`) | VPS host, `<redacted>` | Android phones over Tailscale ADB, token auth, PIC message transport |
 | 9Router | VPS (and Mac) :20128 | all text / vision / image AI goes through it |
+| `agy-gateway` (`deploy/agy-gateway/`) | VPS host systemd, :8097 | OpenAI-compatible proxy in front of 9Router: Antigravity CLI (`agy -p`) first, 9Router fallback. Runbook: [runbooks/agy-gateway.md](runbooks/agy-gateway.md) |
 | `stb-proxy` (home STB, Dante SOCKS5) | owner's home, Tailscale `<redacted>` | residential exit for gemini-web-serve, gflow-worker, gpt-serve. Runbook: [runbooks/stb-proxy.md](runbooks/stb-proxy.md) |
 
 Only `worker-video`, `worker-ai`, and `worker-crawl` have explicit Compose memory caps. Other workers have none. Child recycling limits (`max-tasks-per-child`): default/delivery 100, gallery/visual/ai 50, crawl 20, video 5. Celery includes 41 task modules.

@@ -16,6 +16,12 @@ Comprehensive architecture and implementation map covering content discovery, de
   2. Fetches live `/v1/models` (`model_health.py:69`); configured IDs not on live list immediately marked `dead("not listed")` without HTTP probe (`model_health.py:179`).
   3. `is_dead(model)` (`model_health.py:190`) is fail-open: returns `False` on any Redis error so fallback chain is not silently starved.
 
+### 1.1a agy-gateway (Antigravity CLI first)
+- Sits on the VPS host (`172.17.0.1:8097`) in front of 9Router; Settings points `nine_router_base_url` at it so callers are unchanged.
+- Eligible text/vision `POST /v1/chat/completions` calls run `agy -p` first (`gemini-4-hydrogen-low`) and fall back to 9Router on refusal, cooldown, or error.
+- `news_copywriter.py` sends `X-Agy-Bypass: 1` so news and discussion copy stay on Codex/9Router.
+- See [runbooks/agy-gateway.md](../runbooks/agy-gateway.md) for routing, anti-ban pacing, accounts, and troubleshooting.
+
 ### 1.2 Multi-Tier AI Provider & Fallback Chains
 
 - **Mode 2 secondary ChatGPT**: Settings → AI → News Copywriter can opt in a dedicated gpt serve endpoint, encrypted token and matching secondary browser profile. `news_copy_thread` resolves a single configured Mode 2 gallery niche and shares that niche's conversation across brands. The service reuses the tab until ChatGPT Web displays the conversation limit. Missing or ambiguous niches, disabled settings, provider failures, malformed output and account mismatches use the existing copy chain. `ai_copy_events` logs the engine as `gptcli` under `news_copy_chatgpt` or `news_copy_retry_chatgpt`. The legacy publish-job provider enum continues to describe the 9Router/Gemini/Groq chain.

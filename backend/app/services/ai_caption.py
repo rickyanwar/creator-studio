@@ -243,6 +243,8 @@ _ROUTER_TEMPERATURE = 0.7
 def _call_router(
     prompt: str, model: str | None = None,
     timeout: float = _ROUTER_TIMEOUT_S, temperature: float = _ROUTER_TEMPERATURE,
+    *,
+    bypass_agy: bool = False,
 ) -> str:
     """`timeout`/`temperature` default to what every text mode has always
     used; Mode 7's highlight search overrides them (a 30k-120k-char
@@ -272,19 +274,22 @@ def _call_router(
         # model buys nothing and only delays reaching a model that works.
         max_retries=0,
     )
-    completion = client.chat.completions.create(
-        model=model or cfg.model,
-        messages=[{"role": "user", "content": prompt}],
+    create_kwargs: dict = {
+        "model": model or cfg.model,
+        "messages": [{"role": "user", "content": prompt}],
         # Some 9Router models (e.g. My-Combo's gemini-pro-default route) spend
         # hundreds to ~1000 tokens on hidden reasoning before the visible
         # answer — that reasoning counts against max_tokens, so a low cap
         # truncates the actual JSON before it's written. Budget generously
         # for both (see _generate_with_fallback in news_copywriter.py for the
         # second line of defense when this still isn't enough).
-        max_tokens=8192,
-        temperature=temperature,
-        timeout=timeout,
-    )
+        "max_tokens": 8192,
+        "temperature": temperature,
+        "timeout": timeout,
+    }
+    if bypass_agy:
+        create_kwargs["extra_headers"] = {"X-Agy-Bypass": "1"}
+    completion = client.chat.completions.create(**create_kwargs)
     text = (completion.choices[0].message.content or "").strip()
     if not text:
         raise RuntimeError("empty response from 9Router")
@@ -294,11 +299,14 @@ def _call_router(
 def call_router_model(
     prompt: str, model: str,
     timeout: float = _ROUTER_TIMEOUT_S, temperature: float = _ROUTER_TEMPERATURE,
+    bypass_agy: bool = False,
 ) -> str:
     """Call 9Router with an explicit model, bypassing the configured default.
     Used by news_copywriter._generate_with_fallback to try ROUTER_MODEL_FALLBACKS
     directly when the primary router model's output fails to parse."""
-    return _call_router(prompt, model=model, timeout=timeout, temperature=temperature)
+    return _call_router(
+        prompt, model=model, timeout=timeout, temperature=temperature, bypass_agy=bypass_agy,
+    )
 
 
 def _call_gemini(prompt: str) -> str:
@@ -352,6 +360,7 @@ def _call_groq(prompt: str) -> str:
 
 def generate_caption(
     prompt: str, force_provider: AIProviderName | None = None, preferred_router_model: str | None = None,
+    bypass_agy: bool = False,
 ) -> tuple[str, AIProviderName]:
     """
     Generate a caption. Returns (caption_text, provider_used).
@@ -368,7 +377,7 @@ def generate_caption(
     threshold = settings.ai_fallback_after_failures
 
     if force_provider == "router":
-        text = _call_router(prompt)
+        text = _call_router(prompt, bypass_agy=True) if bypass_agy else _call_router(prompt)
         return text, "router"
     if force_provider == "groq":
         text = _call_groq(prompt)
@@ -404,7 +413,11 @@ def generate_caption(
                 continue
             seen_models.add(effective)
             try:
-                text = _call_router(prompt, model=model)
+                text = (
+                    _call_router(prompt, model=model, bypass_agy=True)
+                    if bypass_agy
+                    else _call_router(prompt, model=model)
+                )
                 if effective == CODEX_FALLBACK_MODEL:
                     logger.info("9Router text fallback recovered with %s", effective)
                 return text, "router"

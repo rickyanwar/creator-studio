@@ -1,0 +1,1348 @@
+"""Tests for server.py and forward.py using real ThreadingHTTPServers."""
+
+from __future__ import annotations
+
+import http.client
+import io
+import json
+import logging
+import socket
+import threading
+import time
+import urllib.error
+import urllib.request
+from functools import partial
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
+
+import pytest
+
+import forward
+import runner
+import server
+from server import AccountEntry, GatewayServer, ServerConfig, parse_accounts
+
+
+class FakePolicy:
+    """Thread-safe stub implementing PLAN.md's Policy interface."""
+
+    def __init__(
+        self,
+        acquire_result: tuple[bool, str] = (True, "ok"),
+        availability_result: tuple[bool, str] | None = None,
+        acquire_sequence: list[tuple[bool, str]] | None = None,
+    ):
+        self.acquire_result = acquire_result
+        self.acquire_sequence = list(acquire_sequence) if acquire_sequence else None
+        self.availability_result = availability_result if availability_result is not None else acquire_result
+        self.acquire_calls = 0
+        self.availability_calls = 0
+        self.releases: list[dict[str, Any]] = []
+        self.quota_updates: list[Any] = []
+        self.raise_on_acquire = False
+
+    def availability(self) -> tuple[bool, str]:
+        self.availability_calls += 1
+        return self.availability_result
+
+    def try_acquire(self) -> tuple[bool, str]:
+        self.acquire_calls += 1
+        if self.raise_on_acquire:
+            raise RuntimeError("boom in try_acquire")
+        if self.acquire_sequence:
+            if len(self.acquire_sequence) > 1:
+                return self.acquire_sequence.pop(0)
+            return self.acquire_sequence[0]
+        return self.acquire_result
+
+    def release(
+        self,
+        outcome: str,
+        *,
+        tokens: int = 0,
+        duration_s: float = 0.0,
+        error_text: str = "",
+    ) -> None:
+        self.releases.append(
+            {
+                "outcome": outcome,
+                "tokens": tokens,
+                "duration_s": duration_s,
+                "error_text": error_text,
+            }
+        )
+
+    def update_quota(self, snap: Any) -> None:
+        self.quota_updates.append(snap)
+
+    def status(self) -> dict[str, Any]:
+        return {
+            "enabled": True,
+            "banned": False,
+            "would_refuse": self.acquire_result[1] if not self.acquire_result[0] else "ok",
+            "in_flight": 0,
+        }
+
+
+class FakeScheduler:
+    """Stub implementing SessionScheduler.current(available) and status()."""
+
+    def __init__(
+        self,
+        result: tuple[str | None, str] = ("app1", "agy_block"),
+        *,
+        probe_accounts: list[str] | None = None,
+    ):
+        self.result = result
+        self.probe_accounts = probe_accounts
+        self.calls: list[dict[str, Any]] = []
+
+    def current(self, available) -> tuple[str | None, str]:
+        probed: dict[str, bool] = {}
+        for acct in self.probe_accounts or []:
+            probed[acct] = bool(available(acct))
+        self.calls.append({"probed": probed})
+        return self.result
+
+    def status(self) -> dict[str, Any]:
+        acct, why = self.result
+        return {
+            "block": {"kind": "agy" if acct else "codex", "account": acct, "why": why},
+            "accounts": {},
+        }
+
+
+class _FakeUpstreamHandler(BaseHTTPRequestHandler):
+    def __init__(self, recorder: list[dict[str, Any]], *args: Any, **kwargs: Any):
+        self.recorder = recorder
+        super().__init__(*args, **kwargs)
+
+    def log_message(self, format: str, *args: Any) -> None:
+        return
+
+    def _handle(self, method: str) -> None:
+        raw_len = self.headers.get("Content-Length")
+        length = int(raw_len) if raw_len else 0
+        body = self.rfile.read(length) if length > 0 else b""
+        self.recorder.append(
+            {
+                "method": method,
+                "path": self.path,
+                "headers": {k: v for k, v in self.headers.items()},
+                "body": body,
+            }
+        )
+        if self.path == "/v1/error":
+            out = json.dumps({"error": {"message": "upstream err"}}).encode("utf-8")
+            self.send_response(429)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(out)))
+            self.end_headers()
+            self.wfile.write(out)
+            return
+
+        if self.path == "/v1/redirect":
+            out = b"redirecting"
+            self.send_response(302)
+            self.send_header("Location", "/v1/redirect-target")
+            self.send_header("X-Redirect-Flag", "kept")
+            self.send_header("Content-Type", "text/plain")
+            self.send_header("Content-Length", str(len(out)))
+            self.end_headers()
+            self.wfile.write(out)
+            return
+
+        if self.path == "/v1/hop-resp":
+            out = b'{"ok":true}'
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Connection", "X-Resp-Hop, X-Resp-Two")
+            self.send_header("Keep-Alive", "timeout=5, max=100")
+            self.send_header("Proxy-Authenticate", "Basic realm=\"p\"")
+            self.send_header("Proxy-Authorization", "Basic abc")
+            self.send_header("TE", "trailers")
+            self.send_header("Trailer", "X-End")
+            self.send_header("Upgrade", "h2c")
+            self.send_header("X-Resp-Hop", "drop-1")
+            self.send_header("X-Resp-Two", "drop-2")
+            self.send_header("X-Keep-Resp", "preserved")
+            self.send_header("Content-Length", str(len(out)))
+            self.end_headers()
+            self.wfile.write(out)
+            return
+
+        if method == "GET" and self.path.startswith("/v1/models"):
+            out = json.dumps({"data": [{"id": "ag/gemini-3.8-flash"}]}).encode("utf-8")
+        else:
+            out = json.dumps(
+                {
+                    "id": "upstream-1",
+                    "object": "chat.completion",
+                    "model": "9router/flash",
+                    "choices": [{"index": 0, "message": {"role": "assistant", "content": "from-9router"}}],
+                }
+            ).encode("utf-8")
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("X-Upstream-Seen", "yes")
+        self.send_header("Content-Length", str(len(out)))
+        self.end_headers()
+        self.wfile.write(out)
+
+    def do_GET(self) -> None:
+        self._handle("GET")
+
+    def do_POST(self) -> None:
+        self._handle("POST")
+
+
+class _UpstreamFixture:
+    def __init__(self) -> None:
+        self.requests: list[dict[str, Any]] = []
+        handler = partial(_FakeUpstreamHandler, self.requests)
+        self._httpd = ThreadingHTTPServer(("127.0.0.1", 0), handler)
+        self.port = int(self._httpd.server_address[1])
+        self.base_url = f"http://127.0.0.1:{self.port}"
+        self._thread = threading.Thread(target=self._httpd.serve_forever, daemon=True)
+        self._thread.start()
+
+    def close(self) -> None:
+        self._httpd.shutdown()
+        self._httpd.server_close()
+
+
+def _http_call(
+    port: int,
+    method: str,
+    path: str,
+    *,
+    headers: dict[str, str] | None = None,
+    body: bytes | None = None,
+) -> tuple[int, dict[str, str], bytes]:
+    url = f"http://127.0.0.1:{port}{path}"
+    req = urllib.request.Request(url, data=body, method=method)
+    for k, v in (headers or {}).items():
+        req.add_header(k, v)
+    try:
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            return int(resp.status), dict(resp.headers.items()), resp.read()
+    except urllib.error.HTTPError as exc:
+        try:
+            return int(exc.code), dict(exc.headers.items()), exc.read()
+        finally:
+            exc.close()
+
+
+def _make_cfg(
+    tmp_path,
+    upstream_url: str,
+    accounts: list[tuple[str, str]] | None = None,
+    *,
+    queue_wait_s: float = 12.0,
+) -> ServerConfig:
+    if accounts is None:
+        accounts = [("app1", str(tmp_path / "homes" / "app1"))]
+    return ServerConfig(
+        bind="127.0.0.1",
+        port=0,
+        upstream_base=upstream_url,
+        allowed_keys=("secret-key-1", "secret-key-2"),
+        agy_bin="/usr/local/bin/agy",
+        state_dir=str(tmp_path / "state"),
+        accounts=accounts,
+        model="gemini-4-hydrogen-low",
+        timeout_s=45,
+        queue_wait_s=queue_wait_s,
+        max_images=6,
+        max_body_bytes=5000,
+        forward_models=("cx/gpt-6-luna",),
+        work_dir=str(tmp_path / "work"),
+        log_path=str(tmp_path / "logs" / "requests.jsonl"),
+        usage_refresh_s=300.0,
+        conv_clean_every_s=1800.0,
+    )
+
+
+@pytest.fixture()
+def env_setup(tmp_path):
+    upstream = _UpstreamFixture()
+    cfg = _make_cfg(tmp_path, upstream.base_url)
+    policy = FakePolicy()
+    scheduler = FakeScheduler(("app1", "agy_block"), probe_accounts=["app1"])
+    gw = GatewayServer(cfg, {"app1": policy}, scheduler)
+    gw.start_background(maintenance=False)
+    try:
+        yield gw, cfg, policy, scheduler, upstream
+    finally:
+        gw.shutdown()
+        upstream.close()
+
+
+def test_eligible_and_acquired_runs_agy_and_releases_once(env_setup, monkeypatch):
+    gw, cfg, policy, scheduler, upstream = env_setup
+    seen_workdirs: list[Path] = []
+    seen_homes: list[str] = []
+
+    def fake_run_agy(job, workdir, c, home):
+        seen_workdirs.append(Path(workdir))
+        seen_homes.append(str(home))
+        assert Path(workdir).exists()
+        assert "SECRET_PROMPT_MARKER" in job.prompt
+        return runner.AgyResult(
+            ok=True,
+            text="Gateway answer",
+            outcome="ok",
+            input_tokens=120,
+            output_tokens=30,
+            duration_s=1.4,
+            error_text="",
+        )
+
+    monkeypatch.setattr(runner, "run_agy", fake_run_agy)
+
+    payload = {
+        "model": "ag/gemini-3.8-flash",
+        "messages": [{"role": "user", "content": "SECRET_PROMPT_MARKER hello"}],
+    }
+    raw_body = json.dumps(payload).encode("utf-8")
+    status, headers, resp_body = _http_call(
+        gw.port,
+        "POST",
+        "/v1/chat/completions",
+        headers={"Authorization": "Bearer secret-key-1", "Content-Type": "application/json"},
+        body=raw_body,
+    )
+
+    assert status == 200
+    assert headers.get("X-Engine") == "agy"
+    data = json.loads(resp_body)
+    assert data["id"].startswith("agygw-")
+    assert data["object"] == "chat.completion"
+    assert isinstance(data["created"], int)
+    assert data["model"] == "agy/gemini-4-hydrogen-low"
+    assert data["choices"] == [
+        {
+            "index": 0,
+            "message": {"role": "assistant", "content": "Gateway answer"},
+            "finish_reason": "stop",
+        }
+    ]
+    assert data["usage"] == {
+        "prompt_tokens": 120,
+        "completion_tokens": 30,
+        "total_tokens": 150,
+    }
+    assert scheduler.calls == [{"probed": {"app1": True}}]
+    assert seen_homes == [cfg.accounts[0][1]]
+    assert policy.acquire_calls == 1
+    assert len(policy.releases) == 1
+    assert policy.releases[0] == {
+        "outcome": "ok",
+        "tokens": 150,
+        "duration_s": 1.4,
+        "error_text": "",
+    }
+    assert upstream.requests == []
+    assert len(seen_workdirs) == 1
+    assert not seen_workdirs[0].exists()
+
+    log_lines = Path(cfg.log_path).read_text(encoding="utf-8").splitlines()
+    assert len(log_lines) == 1
+    entry = json.loads(log_lines[0])
+    assert entry["path"] == "/v1/chat/completions"
+    assert entry["engine"] == "agy"
+    assert entry["reason"] == "ok"
+    assert entry["account"] == "app1"
+    assert entry["model"] == "ag/gemini-3.8-flash"
+    assert entry["images"] == 0
+    assert entry["status"] == 200
+    assert entry["tokens"] == 150
+    assert entry["waited_ms"] == 0
+    assert "Authorization" not in log_lines[0]
+    assert "secret-key-1" not in log_lines[0]
+    assert "SECRET_PROMPT_MARKER" not in log_lines[0]
+
+
+def test_scheduler_picks_app2_runs_with_app2_home_and_releases_on_app2(tmp_path, monkeypatch):
+    upstream = _UpstreamFixture()
+    home1 = str(tmp_path / "homes" / "app1")
+    home2 = str(tmp_path / "homes" / "app2")
+    cfg = _make_cfg(tmp_path, upstream.base_url, [("app1", home1), ("app2", home2)])
+    p1 = FakePolicy()
+    p2 = FakePolicy()
+    scheduler = FakeScheduler(("app2", "agy_block"), probe_accounts=["app1", "app2"])
+    gw = GatewayServer(cfg, {"app1": p1, "app2": p2}, scheduler)
+    gw.start_background(maintenance=False)
+
+    seen_homes: list[str] = []
+
+    def fake_run_agy(job, workdir, c, home):
+        seen_homes.append(str(home))
+        return runner.AgyResult(
+            ok=True,
+            text="From app2",
+            outcome="ok",
+            input_tokens=40,
+            output_tokens=10,
+            duration_s=0.9,
+            error_text="",
+        )
+
+    monkeypatch.setattr(runner, "run_agy", fake_run_agy)
+    try:
+        raw_body = json.dumps({"model": "flash", "messages": [{"role": "user", "content": "hi"}]}).encode("utf-8")
+        status, headers, resp_body = _http_call(
+            gw.port,
+            "POST",
+            "/v1/chat/completions",
+            headers={"Authorization": "Bearer secret-key-1", "Content-Type": "application/json"},
+            body=raw_body,
+        )
+
+        assert status == 200
+        assert headers.get("X-Engine") == "agy"
+        assert json.loads(resp_body)["choices"][0]["message"]["content"] == "From app2"
+        assert seen_homes == [home2]
+        assert p1.acquire_calls == 0
+        assert p1.releases == []
+        assert p2.acquire_calls == 1
+        assert len(p2.releases) == 1
+        assert p2.releases[0]["outcome"] == "ok"
+        assert upstream.requests == []
+
+        entry = json.loads(Path(cfg.log_path).read_text(encoding="utf-8").strip())
+        assert entry["account"] == "app2"
+        assert entry["engine"] == "agy"
+    finally:
+        gw.shutdown()
+        upstream.close()
+
+
+def test_scheduler_returns_none_codex_block_forwards_with_codex_block_reason(tmp_path):
+    upstream = _UpstreamFixture()
+    cfg = _make_cfg(
+        tmp_path,
+        upstream.base_url,
+        [("app1", str(tmp_path / "h1")), ("app2", str(tmp_path / "h2"))],
+    )
+    p1 = FakePolicy()
+    p2 = FakePolicy()
+    scheduler = FakeScheduler((None, "codex_block"))
+    gw = GatewayServer(cfg, {"app1": p1, "app2": p2}, scheduler)
+    gw.start_background(maintenance=False)
+    try:
+        raw_body = b'{"model":"flash","messages":[{"role":"user","content":"hi"}]}'
+        status, headers, _ = _http_call(
+            gw.port,
+            "POST",
+            "/v1/chat/completions",
+            headers={"Authorization": "Bearer secret-key-1", "Content-Type": "application/json"},
+            body=raw_body,
+        )
+
+        assert status == 200
+        assert headers.get("X-Engine") == "9router"
+        assert p1.acquire_calls == 0
+        assert p2.acquire_calls == 0
+        assert len(upstream.requests) == 1
+        assert upstream.requests[0]["body"] == raw_body
+
+        entry = json.loads(Path(cfg.log_path).read_text(encoding="utf-8").strip())
+        assert entry["engine"] == "9router"
+        assert entry["reason"] == "codex_block"
+        assert entry["account"] is None
+    finally:
+        gw.shutdown()
+        upstream.close()
+
+
+def test_scheduler_picks_app1_refuses_break_forwards_without_trying_app2(tmp_path):
+    upstream = _UpstreamFixture()
+    cfg = _make_cfg(
+        tmp_path,
+        upstream.base_url,
+        [("app1", str(tmp_path / "h1")), ("app2", str(tmp_path / "h2"))],
+    )
+    p1 = FakePolicy(acquire_result=(False, "break"), availability_result=(True, "ok"))
+    p2 = FakePolicy(acquire_result=(True, "ok"))
+    scheduler = FakeScheduler(("app1", "agy_block"))
+    gw = GatewayServer(cfg, {"app1": p1, "app2": p2}, scheduler)
+    gw.start_background(maintenance=False)
+    try:
+        raw_body = b'{"model":"flash","messages":[{"role":"user","content":"hi"}]}'
+        t0 = time.monotonic()
+        status, headers, _ = _http_call(
+            gw.port,
+            "POST",
+            "/v1/chat/completions",
+            headers={"Authorization": "Bearer secret-key-1", "Content-Type": "application/json"},
+            body=raw_body,
+        )
+        elapsed = time.monotonic() - t0
+
+        assert status == 200
+        assert headers.get("X-Engine") == "9router"
+        assert elapsed < 0.25
+        assert p1.acquire_calls == 1
+        assert p2.acquire_calls == 0
+        assert len(upstream.requests) == 1
+        assert upstream.requests[0]["body"] == raw_body
+
+        entry = json.loads(Path(cfg.log_path).read_text(encoding="utf-8").strip())
+        assert entry["engine"] == "9router"
+        assert entry["reason"] == "break"
+        assert entry["account"] == "app1"
+        assert entry["waited_ms"] == 0
+    finally:
+        gw.shutdown()
+        upstream.close()
+
+
+def test_queue_wait_gap_twice_then_accepts(tmp_path, monkeypatch):
+    upstream = _UpstreamFixture()
+    home1 = str(tmp_path / "h1")
+    home2 = str(tmp_path / "h2")
+    cfg = _make_cfg(tmp_path, upstream.base_url, [("app1", home1), ("app2", home2)], queue_wait_s=5.0)
+    p1 = FakePolicy(
+        availability_result=(True, "ok"),
+        acquire_sequence=[(False, "gap"), (False, "gap"), (True, "ok")],
+    )
+    p2 = FakePolicy(acquire_result=(True, "ok"))
+    scheduler = FakeScheduler(("app1", "agy_block"))
+    gw = GatewayServer(cfg, {"app1": p1, "app2": p2}, scheduler)
+    gw.start_background(maintenance=False)
+
+    monkeypatch.setattr(
+        runner,
+        "run_agy",
+        lambda job, wd, c, home: runner.AgyResult(
+            ok=True,
+            text=f"ok:{home}",
+            outcome="ok",
+            input_tokens=10,
+            output_tokens=5,
+            duration_s=0.2,
+            error_text="",
+        ),
+    )
+
+    try:
+        raw_body = json.dumps({"model": "flash", "messages": [{"role": "user", "content": "hi"}]}).encode("utf-8")
+        status, headers, resp_body = _http_call(
+            gw.port,
+            "POST",
+            "/v1/chat/completions",
+            headers={"Authorization": "Bearer secret-key-1", "Content-Type": "application/json"},
+            body=raw_body,
+        )
+
+        assert status == 200
+        assert headers.get("X-Engine") == "agy"
+        assert json.loads(resp_body)["choices"][0]["message"]["content"] == f"ok:{home1}"
+        assert len(scheduler.calls) == 1
+        assert p1.acquire_calls == 3
+        assert p2.acquire_calls == 0
+        assert len(p1.releases) == 1
+        assert upstream.requests == []
+
+        entry = json.loads(Path(cfg.log_path).read_text(encoding="utf-8").strip())
+        assert entry["engine"] == "agy"
+        assert entry["reason"] == "ok"
+        assert entry["account"] == "app1"
+        assert isinstance(entry["waited_ms"], int)
+        assert entry["waited_ms"] > 0
+    finally:
+        gw.shutdown()
+        upstream.close()
+
+
+def test_queue_wait_busy_timeout_forwards(tmp_path):
+    upstream = _UpstreamFixture()
+    cfg = _make_cfg(
+        tmp_path,
+        upstream.base_url,
+        [("app1", str(tmp_path / "h1")), ("app2", str(tmp_path / "h2"))],
+        queue_wait_s=0.5,
+    )
+    p1 = FakePolicy(acquire_result=(False, "busy"), availability_result=(True, "ok"))
+    p2 = FakePolicy(acquire_result=(True, "ok"))
+    scheduler = FakeScheduler(("app1", "agy_block"))
+    gw = GatewayServer(cfg, {"app1": p1, "app2": p2}, scheduler)
+    gw.start_background(maintenance=False)
+    try:
+        raw_body = b'{"model":"flash","messages":[{"role":"user","content":"hi"}]}'
+        t0 = time.monotonic()
+        status, headers, _ = _http_call(
+            gw.port,
+            "POST",
+            "/v1/chat/completions",
+            headers={"Authorization": "Bearer secret-key-1", "Content-Type": "application/json"},
+            body=raw_body,
+        )
+        elapsed = time.monotonic() - t0
+
+        assert status == 200
+        assert headers.get("X-Engine") == "9router"
+        assert 0.45 <= elapsed <= 1.5
+        assert len(scheduler.calls) == 1
+        assert p1.acquire_calls >= 2
+        assert p2.acquire_calls == 0
+        assert len(upstream.requests) == 1
+        assert upstream.requests[0]["body"] == raw_body
+
+        entry = json.loads(Path(cfg.log_path).read_text(encoding="utf-8").strip())
+        assert entry["engine"] == "9router"
+        assert entry["reason"] == "busy_timeout"
+        assert entry["account"] == "app1"
+        assert entry["waited_ms"] >= 450
+    finally:
+        gw.shutdown()
+        upstream.close()
+
+
+@pytest.mark.parametrize("bypass_val", ["1", "true", "TRUE", " True "])
+def test_bypass_header_forwards_and_is_stripped(env_setup, bypass_val):
+    gw, cfg, policy, scheduler, upstream = env_setup
+    raw_body = json.dumps({"model": "flash", "messages": [{"role": "user", "content": "hi"}]}).encode("utf-8")
+
+    status, headers, resp_body = _http_call(
+        gw.port,
+        "POST",
+        "/v1/chat/completions",
+        headers={
+            "Authorization": "Bearer secret-key-1",
+            "Content-Type": "application/json",
+            "X-Agy-Bypass": bypass_val,
+        },
+        body=raw_body,
+    )
+
+    assert status == 200
+    assert headers.get("X-Engine") == "9router"
+    assert json.loads(resp_body)["choices"][0]["message"]["content"] == "from-9router"
+    assert scheduler.calls == []
+    assert policy.acquire_calls == 0
+    assert len(upstream.requests) == 1
+    assert upstream.requests[0]["body"] == raw_body
+    forwarded_keys = {k.lower() for k in upstream.requests[0]["headers"].keys()}
+    assert "x-agy-bypass" not in forwarded_keys
+
+    entry = json.loads(Path(cfg.log_path).read_text(encoding="utf-8").strip())
+    assert entry["engine"] == "9router"
+    assert entry["reason"] == "bypass"
+    assert entry["account"] is None
+
+
+def test_bypass_header_zero_does_not_bypass_and_is_stripped_on_forward(env_setup):
+    gw, _cfg, policy, _scheduler, upstream = env_setup
+    policy.acquire_result = (False, "break")
+
+    raw_body = json.dumps({"model": "flash", "messages": [{"role": "user", "content": "hi"}]}).encode("utf-8")
+    status, headers, _ = _http_call(
+        gw.port,
+        "POST",
+        "/v1/chat/completions",
+        headers={
+            "Authorization": "Bearer secret-key-1",
+            "Content-Type": "application/json",
+            "X-Agy-Bypass": "0",
+        },
+        body=raw_body,
+    )
+
+    assert status == 200
+    assert headers.get("X-Engine") == "9router"
+    assert policy.acquire_calls == 1
+    forwarded_keys = {k.lower() for k in upstream.requests[0]["headers"].keys()}
+    assert "x-agy-bypass" not in forwarded_keys
+
+
+def test_policy_refusal_forwards_byte_identical_body_and_auth(env_setup):
+    gw, cfg, policy, _scheduler, upstream = env_setup
+    policy.acquire_result = (False, "break")
+
+    raw_body = b'{"model":"ag/gemini-3.8-flash",  "messages":[{"role":"user","content":"PROMPT_TXT"}]}'
+    status, headers, resp_body = _http_call(
+        gw.port,
+        "POST",
+        "/v1/chat/completions",
+        headers={"Authorization": "Bearer secret-key-2", "Content-Type": "application/json"},
+        body=raw_body,
+    )
+
+    assert status == 200
+    assert headers.get("X-Engine") == "9router"
+    assert json.loads(resp_body)["choices"][0]["message"]["content"] == "from-9router"
+    assert len(upstream.requests) == 1
+    assert upstream.requests[0]["body"] == raw_body
+    assert upstream.requests[0]["headers"].get("Authorization") == "Bearer secret-key-2"
+    assert policy.releases == []
+
+    log_text = Path(cfg.log_path).read_text(encoding="utf-8")
+    entry = json.loads(log_text.strip())
+    assert entry["engine"] == "9router"
+    assert entry["reason"] == "break"
+    assert entry["waited_ms"] == 0
+    assert "Authorization" not in log_text
+    assert "secret-key-2" not in log_text
+    assert "PROMPT_TXT" not in log_text
+
+
+def test_disallowed_key_on_chat_completions_forwards_to_upstream(env_setup):
+    gw, _cfg, policy, _scheduler, upstream = env_setup
+    raw_body = json.dumps({"model": "flash", "messages": [{"role": "user", "content": "hi"}]}).encode("utf-8")
+
+    status, headers, _ = _http_call(
+        gw.port,
+        "POST",
+        "/v1/chat/completions",
+        headers={"Authorization": "Bearer other-caller-key", "Content-Type": "application/json"},
+        body=raw_body,
+    )
+
+    assert status == 200
+    assert headers.get("X-Engine") == "9router"
+    assert policy.acquire_calls == 0
+    assert len(upstream.requests) == 1
+    assert upstream.requests[0]["headers"].get("Authorization") == "Bearer other-caller-key"
+    assert upstream.requests[0]["body"] == raw_body
+
+
+def test_agy_failure_releases_and_forwards_original_body(env_setup, monkeypatch):
+    gw, cfg, policy, _scheduler, upstream = env_setup
+    seen_workdirs: list[Path] = []
+
+    def fake_run_agy(job, workdir, c, home):
+        seen_workdirs.append(Path(workdir))
+        return runner.AgyResult(
+            ok=False,
+            text="",
+            outcome="quota",
+            input_tokens=5,
+            output_tokens=0,
+            duration_s=0.8,
+            error_text="429 quota hit",
+        )
+
+    monkeypatch.setattr(runner, "run_agy", fake_run_agy)
+
+    raw_body = json.dumps({"model": "flash", "messages": [{"role": "user", "content": "hi"}]}).encode("utf-8")
+    status, headers, resp_body = _http_call(
+        gw.port,
+        "POST",
+        "/v1/chat/completions",
+        headers={"Authorization": "Bearer secret-key-1", "Content-Type": "application/json"},
+        body=raw_body,
+    )
+
+    assert status == 200
+    assert headers.get("X-Engine") == "9router"
+    assert json.loads(resp_body)["choices"][0]["message"]["content"] == "from-9router"
+    assert len(policy.releases) == 1
+    assert policy.releases[0]["outcome"] == "quota"
+    assert policy.releases[0]["tokens"] == 5
+    assert len(upstream.requests) == 1
+    assert upstream.requests[0]["body"] == raw_body
+    assert not seen_workdirs[0].exists()
+
+    entry = json.loads(Path(cfg.log_path).read_text(encoding="utf-8").strip())
+    assert entry["engine"] == "9router"
+    assert entry["reason"] == "quota"
+    assert entry["account"] == "app1"
+
+
+def test_unexpected_exception_in_agy_path_releases_error_and_forwards(env_setup, monkeypatch):
+    gw, _cfg, policy, _scheduler, upstream = env_setup
+
+    def fake_run_agy(job, workdir, c, home):
+        raise RuntimeError("unexpected crash")
+
+    monkeypatch.setattr(runner, "run_agy", fake_run_agy)
+
+    raw_body = json.dumps({"model": "flash", "messages": [{"role": "user", "content": "hi"}]}).encode("utf-8")
+    status, headers, _ = _http_call(
+        gw.port,
+        "POST",
+        "/v1/chat/completions",
+        headers={"Authorization": "Bearer secret-key-1", "Content-Type": "application/json"},
+        body=raw_body,
+    )
+
+    assert status == 200
+    assert headers.get("X-Engine") == "9router"
+    assert len(policy.releases) == 1
+    assert policy.releases[0]["outcome"] == "error"
+    assert len(upstream.requests) == 1
+    assert upstream.requests[0]["body"] == raw_body
+
+
+def test_stream_request_is_forwarded(env_setup):
+    gw, _cfg, policy, _scheduler, upstream = env_setup
+    raw_body = json.dumps(
+        {"model": "flash", "stream": True, "messages": [{"role": "user", "content": "hi"}]}
+    ).encode("utf-8")
+
+    status, headers, _ = _http_call(
+        gw.port,
+        "POST",
+        "/v1/chat/completions",
+        headers={"Authorization": "Bearer secret-key-1", "Content-Type": "application/json"},
+        body=raw_body,
+    )
+
+    assert status == 200
+    assert headers.get("X-Engine") == "9router"
+    assert policy.acquire_calls == 0
+    assert len(upstream.requests) == 1
+    assert upstream.requests[0]["body"] == raw_body
+
+
+def test_get_models_and_other_paths_forwarded(env_setup):
+    gw, _cfg, policy, _scheduler, upstream = env_setup
+    status, headers, resp_body = _http_call(
+        gw.port,
+        "GET",
+        "/v1/models?filter=text",
+        headers={"Authorization": "Bearer secret-key-1"},
+    )
+
+    assert status == 200
+    assert headers.get("X-Engine") == "9router"
+    assert headers.get("X-Upstream-Seen") == "yes"
+    assert json.loads(resp_body)["data"][0]["id"] == "ag/gemini-3.8-flash"
+    assert len(upstream.requests) == 1
+    assert upstream.requests[0]["method"] == "GET"
+    assert upstream.requests[0]["path"] == "/v1/models?filter=text"
+    assert policy.acquire_calls == 0
+
+
+def test_body_over_max_bytes_forwarded_without_parsing(env_setup):
+    gw, cfg, policy, _scheduler, upstream = env_setup
+    raw_body = b"{" + b"x" * 6000
+    status, headers, _ = _http_call(
+        gw.port,
+        "POST",
+        "/v1/chat/completions",
+        headers={"Authorization": "Bearer secret-key-1", "Content-Type": "application/json"},
+        body=raw_body,
+    )
+
+    assert status == 200
+    assert headers.get("X-Engine") == "9router"
+    assert policy.acquire_calls == 0
+    assert len(upstream.requests) == 1
+    assert upstream.requests[0]["body"] == raw_body
+    entry = json.loads(Path(cfg.log_path).read_text(encoding="utf-8").strip())
+    assert entry["reason"] == "body_too_large"
+
+
+def test_status_and_health_auth_and_sessions_shape(tmp_path):
+    upstream = _UpstreamFixture()
+    cfg = _make_cfg(
+        tmp_path,
+        upstream.base_url,
+        [("app1", str(tmp_path / "h1")), ("app2", str(tmp_path / "h2"))],
+    )
+    p1 = FakePolicy((True, "ok"))
+    p2 = FakePolicy((False, "cooldown"))
+    scheduler = FakeScheduler(("app1", "agy_block"))
+    gw = GatewayServer(cfg, {"app1": p1, "app2": p2}, scheduler)
+    gw.start_background(maintenance=False)
+    try:
+        s1, _, _ = _http_call(gw.port, "GET", "/status")
+        assert s1 == 401
+
+        s2, _, _ = _http_call(gw.port, "GET", "/status", headers={"Authorization": "Bearer wrong"})
+        assert s2 == 401
+
+        s3, _, b3 = _http_call(gw.port, "GET", "/status", headers={"Authorization": "Bearer secret-key-1"})
+        assert s3 == 200
+        d3 = json.loads(b3)
+        assert d3 == {
+            "model": "gemini-4-hydrogen-low",
+            "accounts": {
+                "app1": p1.status(),
+                "app2": p2.status(),
+            },
+            "sessions": scheduler.status(),
+        }
+
+        h1, _, _ = _http_call(gw.port, "GET", "/health")
+        assert h1 == 401
+
+        h2, _, hb = _http_call(gw.port, "GET", "/health", headers={"Authorization": "Bearer secret-key-2"})
+        assert h2 == 200
+        assert json.loads(hb) == {"ok": True}
+        assert upstream.requests == []
+    finally:
+        gw.shutdown()
+        upstream.close()
+
+
+def test_upstream_http_error_and_unreachable_502(env_setup):
+    gw, _cfg, _policy, _scheduler, upstream = env_setup
+    s_err, h_err, b_err = _http_call(gw.port, "GET", "/v1/error")
+    assert s_err == 429
+    assert h_err.get("X-Engine") == "9router"
+    assert json.loads(b_err)["error"]["message"] == "upstream err"
+
+    upstream.close()
+    s_down, h_down, b_down = _http_call(gw.port, "GET", "/v1/models")
+    assert s_down == 502
+    assert h_down.get("X-Engine") == "9router"
+    assert json.loads(b_down) == {"error": {"message": "upstream unreachable", "type": "agy_gateway"}}
+
+
+def test_server_config_from_env_defaults_and_accounts_parsing(caplog):
+    cfg = ServerConfig.from_env({})
+    assert cfg.bind == "172.17.0.1"
+    assert cfg.port == 8097
+    assert cfg.upstream_base == "http://127.0.0.1:20128"
+    assert cfg.allowed_keys == ()
+    assert cfg.agy_bin == "/usr/local/bin/agy"
+    assert cfg.state_dir == "/var/lib/agy-gateway/state"
+    assert cfg.accounts == [("app1", "/opt/agy-gateway/homes/app1")]
+    assert cfg.model == "gemini-4-hydrogen-low"
+    assert cfg.timeout_s == 45
+    assert cfg.queue_wait_s == 12.0
+    assert cfg.max_images == 6
+    assert cfg.max_body_bytes == 25000000
+    assert cfg.forward_models == ()
+    assert cfg.work_dir == "/var/lib/agy-gateway/work"
+    assert cfg.log_path == "/var/log/agy-gateway/requests.jsonl"
+    assert cfg.usage_refresh_s == 300
+    assert cfg.conv_clean_every_s == 1800
+
+    cfg_blank = ServerConfig.from_env(
+        {"AGY_GW_PORT": "", "AGY_TIMEOUT_S": "  ", "AGY_QUEUE_WAIT_S": "", "AGY_ACCOUNTS": ""}
+    )
+    assert cfg_blank.port == 8097
+    assert cfg_blank.timeout_s == 45
+    assert cfg_blank.queue_wait_s == 12.0
+    assert cfg_blank.accounts == []
+
+    cfg_custom = ServerConfig.from_env({"AGY_QUEUE_WAIT_S": "0.5"})
+    assert cfg_custom.queue_wait_s == 0.5
+
+    with caplog.at_level(logging.ERROR):
+        parsed = parse_accounts(
+            " app1:/opt/h1 , , bad name:/opt/bad, app-2_ok:/opt/h2, missingcolon, emptyhome:, too$bad:/x, "
+            + ("x" * 41)
+            + ":/long"
+        )
+    assert parsed == [("app1", "/opt/h1"), ("app-2_ok", "/opt/h2")]
+    assert any("bad name" in rec.message for rec in caplog.records)
+
+
+def test_refresh_all_usage_and_clean_all_conversations(monkeypatch):
+    cfg = ServerConfig.from_env({})
+    p1 = FakePolicy()
+    p2 = FakePolicy()
+    accounts = [
+        AccountEntry(name="app1", home="/tmp/h1", policy=p1),
+        AccountEntry(name="app2", home="/tmp/h2", policy=p2),
+    ]
+    fetched_homes: list[str] = []
+    cleaned_homes: list[str] = []
+
+    monkeypatch.setattr(
+        runner,
+        "fetch_usage",
+        lambda _cfg, home: (fetched_homes.append(str(home)) or "Weekly\t90%\t2026-12-15T05:11:32Z\n"),
+    )
+    monkeypatch.setattr(
+        runner,
+        "clean_conversations",
+        lambda _cfg, home: cleaned_homes.append(str(home)),
+    )
+    monkeypatch.setattr(
+        server,
+        "quota",
+        type("Q", (), {"parse_usage": staticmethod(lambda txt, *, now: {"txt": txt, "now": now})})(),
+    )
+
+    server.refresh_all_usage(accounts, cfg, pause_range=(0.0, 0.0))
+    server.clean_all_conversations(accounts, cfg, pause_range=(0.0, 0.0))
+
+    assert fetched_homes == ["/tmp/h1", "/tmp/h2"]
+    assert cleaned_homes == ["/tmp/h1", "/tmp/h2"]
+    assert len(p1.quota_updates) == 1
+    assert len(p2.quota_updates) == 1
+
+
+def test_invalid_json_and_accept_encoding_stripped_on_forward(env_setup):
+    gw, cfg, policy, _scheduler, upstream = env_setup
+    raw_body = b"{not-valid-json"
+
+    status, headers, _ = _http_call(
+        gw.port,
+        "POST",
+        "/v1/chat/completions",
+        headers={
+            "Authorization": "Bearer secret-key-1",
+            "Content-Type": "application/json",
+            "Accept-Encoding": "gzip, deflate",
+        },
+        body=raw_body,
+    )
+
+    assert status == 200
+    assert headers.get("X-Engine") == "9router"
+    assert policy.acquire_calls == 0
+    assert len(upstream.requests) == 1
+    assert upstream.requests[0]["body"] == raw_body
+    # Client's "gzip, deflate" must be stripped (urllib only sends "identity" when absent).
+    assert upstream.requests[0]["headers"].get("Accept-Encoding") in (None, "identity")
+    assert upstream.requests[0]["headers"].get("Host") == f"127.0.0.1:{upstream.port}"
+    entry = json.loads(Path(cfg.log_path).read_text(encoding="utf-8").strip())
+    assert entry["reason"] == "invalid_json"
+    assert entry["account"] is None
+
+
+@pytest.mark.parametrize(
+    "exc_to_raise",
+    [
+        http.client.IncompleteRead(b"partial"),
+        TimeoutError("timed out reading error body"),
+        socket.timeout("socket read timed out"),
+        OSError("connection reset"),
+    ],
+)
+def test_forward_http_error_read_failure_returns_502(monkeypatch, exc_to_raise):
+    class FakeHTTPError(urllib.error.HTTPError):
+        def __init__(self):
+            super().__init__("http://127.0.0.1:20128/v1/chat/completions", 500, "err", {}, None)
+            self.closed = False
+
+        def read(self, amt=None):
+            raise exc_to_raise
+
+        def close(self):
+            self.closed = True
+            super().close()
+
+    fake_exc = FakeHTTPError()
+
+    def fake_open(_req, timeout=None):
+        raise fake_exc
+
+    monkeypatch.setattr(forward._OPENER, "open", fake_open)
+    cfg = SimpleNamespace(upstream_base="http://127.0.0.1:20128")
+    status, headers, body = forward.forward("POST", "/v1/chat/completions", "", {}, b"{}", cfg)
+
+    assert status == 502
+    assert headers == [("Content-Type", "application/json")]
+    assert body == forward._BAD_GATEWAY_BODY
+    assert fake_exc.closed is True
+
+
+def test_hop_by_hop_headers_dropped_on_request_and_response(env_setup):
+    gw, _cfg, _policy, _scheduler, upstream = env_setup
+    conn = http.client.HTTPConnection("127.0.0.1", gw.port, timeout=10)
+    try:
+        conn.request(
+            "GET",
+            "/v1/hop-resp",
+            headers={
+                "Connection": "X-Custom-Hop, X-Second-Hop",
+                "Keep-Alive": "timeout=10",
+                "Proxy-Authenticate": "Basic",
+                "Proxy-Authorization": "Basic secret",
+                "TE": "trailers",
+                "Trailer": "X-Check",
+                "Upgrade": "websocket",
+                "X-Custom-Hop": "secret-1",
+                "X-Second-Hop": "secret-2",
+                "X-Agy-Bypass": "1",
+                "Accept-Encoding": "gzip",
+                "X-Keep-Req": "ok",
+            },
+        )
+        resp = conn.getresponse()
+        resp_body = resp.read()
+        resp_headers = {k.lower(): v for k, v in resp.getheaders()}
+    finally:
+        conn.close()
+
+    assert resp.status == 200
+    assert json.loads(resp_body) == {"ok": True}
+    assert resp_headers.get("x-engine") == "9router"
+    assert resp_headers.get("x-keep-resp") == "preserved"
+    for dropped in (
+        "keep-alive",
+        "proxy-authenticate",
+        "proxy-authorization",
+        "te",
+        "trailer",
+        "transfer-encoding",
+        "upgrade",
+        "x-resp-hop",
+        "x-resp-two",
+    ):
+        assert dropped not in resp_headers
+
+    assert len(upstream.requests) == 1
+    up_headers = {k.lower(): v for k, v in upstream.requests[0]["headers"].items()}
+    assert up_headers.get("x-keep-req") == "ok"
+    for dropped_req in (
+        "keep-alive",
+        "proxy-authenticate",
+        "proxy-authorization",
+        "te",
+        "trailer",
+        "transfer-encoding",
+        "upgrade",
+        "x-custom-hop",
+        "x-second-hop",
+        "x-agy-bypass",
+    ):
+        assert dropped_req not in up_headers
+
+
+def _raw_http_exchange(port: int, raw_request: bytes) -> tuple[int, dict[str, str], bytes]:
+    with socket.create_connection(("127.0.0.1", port), timeout=10) as sock:
+        sock.sendall(raw_request)
+        chunks = []
+        while True:
+            data = sock.recv(4096)
+            if not data:
+                break
+            chunks.append(data)
+    raw_resp = b"".join(chunks)
+    head, _, body = raw_resp.partition(b"\r\n\r\n")
+    lines = head.decode("latin1").split("\r\n")
+    status = int(lines[0].split(" ", 2)[1])
+    hdrs: dict[str, str] = {}
+    for line in lines[1:]:
+        k, _, v = line.partition(":")
+        hdrs[k.lower()] = v.strip()
+    return status, hdrs, body
+
+
+def _encode_chunked(chunks: list[bytes], *, ext: bool = False, trailer: bool = False) -> bytes:
+    parts = []
+    for idx, chunk in enumerate(chunks):
+        size_line = f"{len(chunk):x}"
+        if ext and idx == 0:
+            size_line += ";ext=1"
+        parts.append(size_line.encode("ascii") + b"\r\n" + chunk + b"\r\n")
+    parts.append(b"0\r\n")
+    if trailer:
+        parts.append(b"X-Trailer: done\r\n")
+    parts.append(b"\r\n")
+    return b"".join(parts)
+
+
+def test_chunked_request_decoded_and_respects_max_body_bytes(env_setup, monkeypatch):
+    gw, cfg, policy, _scheduler, upstream = env_setup
+    monkeypatch.setattr(
+        runner,
+        "run_agy",
+        lambda job, wd, c, home: runner.AgyResult(
+            ok=True,
+            text="chunked ok",
+            outcome="ok",
+            input_tokens=12,
+            output_tokens=4,
+            duration_s=0.3,
+            error_text="",
+        ),
+    )
+
+    payload = json.dumps({"model": "flash", "messages": [{"role": "user", "content": "chunked hi"}]}).encode("utf-8")
+    chunked_body = _encode_chunked([payload[:15], payload[15:]], ext=True, trailer=True)
+    req = (
+        b"POST /v1/chat/completions HTTP/1.1\r\n"
+        b"Host: 127.0.0.1\r\n"
+        b"Authorization: Bearer secret-key-1\r\n"
+        b"Content-Type: application/json\r\n"
+        b"Transfer-Encoding: chunked\r\n"
+        b"Connection: close\r\n"
+        b"\r\n"
+        + chunked_body
+    )
+    status, hdrs, body = _raw_http_exchange(gw.port, req)
+    assert status == 200
+    assert hdrs.get("x-engine") == "agy"
+    assert json.loads(body)["choices"][0]["message"]["content"] == "chunked ok"
+    assert policy.acquire_calls == 1
+    assert upstream.requests == []
+
+    # Oversized chunked request must be detected via AGY_MAX_BODY_BYTES and forwarded.
+    big_payload = b'{"model":"flash","messages":[{"role":"user","content":"' + (b"x" * 6000) + b'"}]}'
+    big_chunked = _encode_chunked([big_payload[:2500], big_payload[2500:]])
+    big_req = (
+        b"POST /v1/chat/completions HTTP/1.1\r\n"
+        b"Host: 127.0.0.1\r\n"
+        b"Authorization: Bearer secret-key-1\r\n"
+        b"Content-Type: application/json\r\n"
+        b"Transfer-Encoding: chunked\r\n"
+        b"Connection: close\r\n"
+        b"\r\n"
+        + big_chunked
+    )
+    s2, h2, _ = _raw_http_exchange(gw.port, big_req)
+    assert s2 == 200
+    assert h2.get("x-engine") == "9router"
+    assert policy.acquire_calls == 1
+    assert len(upstream.requests) == 1
+    assert upstream.requests[0]["body"] == big_payload
+    up_hdrs = {k.lower() for k in upstream.requests[0]["headers"].keys()}
+    assert "transfer-encoding" not in up_hdrs
+
+    log_lines = [json.loads(line) for line in Path(cfg.log_path).read_text(encoding="utf-8").splitlines()]
+    assert log_lines[-1]["reason"] == "body_too_large"
+
+
+def test_double_slash_path_preserved_and_handler_timeout_set(env_setup, monkeypatch):
+    gw, _cfg, _policy, _scheduler, _upstream = env_setup
+    assert server._RequestHandler.timeout == 120
+
+    s1, s2 = socket.socketpair()
+    try:
+        sock_handler = server._RequestHandler.__new__(server._RequestHandler)
+        sock_handler.request = s1
+        sock_handler.rbufsize = -1
+        sock_handler.wbufsize = 0
+        sock_handler.disable_nagle_algorithm = False
+        sock_handler.setup()
+        assert s1.gettimeout() == 120.0
+    finally:
+        s1.close()
+        s2.close()
+
+    forwarded: list[tuple[str, str, str]] = []
+    monkeypatch.setattr(
+        forward,
+        "forward",
+        lambda method, path, query, headers, body, cfg: (
+            forwarded.append((method, path, query)) or (200, [], b"ok")
+        ),
+    )
+
+    h = server._RequestHandler.__new__(server._RequestHandler)
+    h.gateway = gw
+    h.path = "//v1/models?filter=text"
+    h.headers = http.client.HTTPMessage()
+    h.rfile = io.BytesIO(b"")
+    h.wfile = io.BytesIO()
+    monkeypatch.setattr(h, "_send_bytes", lambda *a, **kw: None)
+
+    h._handle_any("GET")
+
+    assert forwarded == [("GET", "//v1/models", "filter=text")]
+
+
+def test_upstream_redirect_not_followed_and_returned_as_is(env_setup):
+    gw, _cfg, _policy, _scheduler, upstream = env_setup
+    conn = http.client.HTTPConnection("127.0.0.1", gw.port, timeout=10)
+    try:
+        conn.request("GET", "/v1/redirect")
+        resp = conn.getresponse()
+        body = resp.read()
+        hdrs = {k.lower(): v for k, v in resp.getheaders()}
+    finally:
+        conn.close()
+
+    assert resp.status == 302
+    assert hdrs.get("location") == "/v1/redirect-target"
+    assert hdrs.get("x-redirect-flag") == "kept"
+    assert hdrs.get("x-engine") == "9router"
+    assert body == b"redirecting"
+    assert len(upstream.requests) == 1
+    assert upstream.requests[0]["path"] == "/v1/redirect"
+
+
+@pytest.mark.parametrize("queue_wait_s", [0.0, -1.0])
+@pytest.mark.parametrize("refusal_reason", ["gap", "busy"])
+def test_zero_or_negative_queue_wait_logs_plain_reason(tmp_path, queue_wait_s, refusal_reason):
+    upstream = _UpstreamFixture()
+    cfg = _make_cfg(tmp_path, upstream.base_url, queue_wait_s=queue_wait_s)
+    policy = FakePolicy(acquire_result=(False, refusal_reason), availability_result=(True, "ok"))
+    scheduler = FakeScheduler(("app1", "agy_block"))
+    gw = GatewayServer(cfg, {"app1": policy}, scheduler)
+    gw.start_background(maintenance=False)
+    try:
+        raw_body = b'{"model":"flash","messages":[{"role":"user","content":"hi"}]}'
+        status, headers, _ = _http_call(
+            gw.port,
+            "POST",
+            "/v1/chat/completions",
+            headers={"Authorization": "Bearer secret-key-1", "Content-Type": "application/json"},
+            body=raw_body,
+        )
+        assert status == 200
+        assert headers.get("X-Engine") == "9router"
+        assert policy.acquire_calls == 1
+        entry = json.loads(Path(cfg.log_path).read_text(encoding="utf-8").strip())
+        assert entry["reason"] == refusal_reason
+        assert entry["waited_ms"] == 0
+    finally:
+        gw.shutdown()
+        upstream.close()
+
+
+def test_server_redacts_secrets_in_exception_logs_and_release(env_setup, monkeypatch, caplog):
+    gw, _cfg, policy, _scheduler, _upstream = env_setup
+
+    def fake_run_agy(job, workdir, c, home):
+        raise RuntimeError("boom with Bearer super-secret-bearer and key sk-proj-VerySecret123")
+
+    monkeypatch.setattr(runner, "run_agy", fake_run_agy)
+    raw_body = json.dumps({"model": "flash", "messages": [{"role": "user", "content": "hi"}]}).encode("utf-8")
+
+    with caplog.at_level(logging.ERROR):
+        status, headers, _ = _http_call(
+            gw.port,
+            "POST",
+            "/v1/chat/completions",
+            headers={"Authorization": "Bearer secret-key-1", "Content-Type": "application/json"},
+            body=raw_body,
+        )
+
+    assert status == 200
+    assert headers.get("X-Engine") == "9router"
+    assert len(policy.releases) == 1
+    err_txt = policy.releases[0]["error_text"]
+    assert "super-secret-bearer" not in err_txt
+    assert "sk-proj-VerySecret123" not in err_txt
+    assert "<redacted>" in err_txt
+    assert "super-secret-bearer" not in caplog.text
+    assert "sk-proj-VerySecret123" not in caplog.text
+    assert "<redacted>" in caplog.text
+
+
+def test_broken_base64_image_forwarded_as_bad_image_without_account_error(env_setup):
+    gw, cfg, policy, _scheduler, upstream = env_setup
+    raw_body = json.dumps(
+        {
+            "model": "flash",
+            "messages": [
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": "check"},
+                        {"type": "image_url", "image_url": {"url": "data:image/png;base64,"}},
+                    ],
+                }
+            ],
+        }
+    ).encode("utf-8")
+
+    status, headers, _ = _http_call(
+        gw.port,
+        "POST",
+        "/v1/chat/completions",
+        headers={"Authorization": "Bearer secret-key-1", "Content-Type": "application/json"},
+        body=raw_body,
+    )
+
+    assert status == 200
+    assert headers.get("X-Engine") == "9router"
+    assert policy.acquire_calls == 0
+    assert policy.releases == []
+    assert len(upstream.requests) == 1
+    entry = json.loads(Path(cfg.log_path).read_text(encoding="utf-8").strip())
+    assert entry["reason"] == "bad_image"

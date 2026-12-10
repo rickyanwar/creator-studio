@@ -51,6 +51,7 @@ celery_app = Celery(
         "app.tasks.phone_watchdog",
         "app.tasks.queue_watchdog",
         "app.tasks.prompt_polish_watchdog",
+        "app.tasks.agy_gateway_watchdog",
         "app.tasks.ai_video_alerts",
         "app.tasks.fb_share",
     ],
@@ -412,6 +413,12 @@ celery_app.conf.beat_schedule = {
     # Prompt polish watchdog: every 10m
     "check-prompt-polish": {
         "task": "app.tasks.prompt_polish_watchdog.check_prompt_polish",
+        "schedule": 600,
+        "options": {"expires": 590},
+    },
+    # Agy gateway watchdog: every 10m
+    "check-agy-gateway": {
+        "task": "app.tasks.agy_gateway_watchdog.check_agy_gateway",
         "schedule": 600,
         "options": {"expires": 590},
     },

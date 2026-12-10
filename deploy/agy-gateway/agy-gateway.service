@@ -1,0 +1,18 @@
+[Unit]
+Description=agy-gateway — Antigravity CLI primary gateway with 9Router fallback
+After=network-online.target docker.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 /opt/agy-gateway/server.py
+EnvironmentFile=/etc/agy-gateway.env
+Restart=always
+RestartSec=10
+MemoryMax=600M
+User=root
+StandardOutput=append:/var/log/agy-gateway/service.log
+StandardError=append:/var/log/agy-gateway/service.log
+
+[Install]
+WantedBy=multi-user.target

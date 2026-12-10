@@ -593,7 +593,12 @@ def _generate_with_fallback(
         from app.services.nine_router import get_nine_router_config
         preferred_router_model = get_nine_router_config().discussion_model
 
-    raw, provider = generate_caption(prompt, force_provider=force_provider, preferred_router_model=preferred_router_model)
+    raw, provider = generate_caption(
+        prompt,
+        force_provider=force_provider,
+        preferred_router_model=preferred_router_model,
+        bypass_agy=True,
+    )
     models_tried.append(provider)
     try:
         result = parse_fn(raw)
@@ -626,7 +631,7 @@ def _generate_with_fallback(
             logger.warning("Groq output failed to parse — retrying via Gemini: %s", parse_exc)
             models_tried.append("gemini")
             try:
-                raw, recovered_provider = generate_caption(prompt, force_provider="gemini")
+                raw, recovered_provider = generate_caption(prompt, force_provider="gemini", bypass_agy=True)
                 result = parse_fn(raw)
                 _log_ai_copy_event(
                     context=context, fanpage_id=fanpage_id, article_id=article_id,
@@ -663,7 +668,7 @@ def _generate_with_fallback(
         for model in _live_fallbacks:
             models_tried.append(model)
             try:
-                raw = call_router_model(prompt, model)
+                raw = call_router_model(prompt, model, bypass_agy=True)
                 result = parse_fn(raw)
                 _log_ai_copy_event(
                     context=context, fanpage_id=fanpage_id, article_id=article_id,
@@ -679,7 +684,7 @@ def _generate_with_fallback(
         logger.warning("All 9Router models failed to produce parseable output — retrying via Gemini")
         models_tried.append("gemini")
         try:
-            raw, provider = generate_caption(prompt, force_provider="gemini")
+            raw, provider = generate_caption(prompt, force_provider="gemini", bypass_agy=True)
             result = parse_fn(raw)
             _log_ai_copy_event(
                 context=context, fanpage_id=fanpage_id, article_id=article_id,
