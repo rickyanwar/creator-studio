@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import html
+import logging
 import re
 import time
 from typing import Any
@@ -60,6 +61,10 @@ MORE_OPTIONS_DESCS = ("more options", "more options for")
 COPY_LINK_LABELS = ("Copy link",)
 DISCARD_POST_LABEL = "Discard post"
 DISCARD_LABELS = ("Discard post", "DISCARD", "Discard")
+COMPOSER_ACTION_LABELS = frozenset({"Next", "Post", "POST", "Share", "SHARE"})
+DISCARD_MAX_BACKS = 4
+
+logger = logging.getLogger(__name__)
 SHARE_INTENT_COMPONENT = "com.facebook.katana/com.facebook.composer.shareintent.ImplicitShareIntentHandlerDefaultAlias"
 
 CAPTION_MATCH_PREFIX_CHARS = 30
@@ -422,27 +427,46 @@ def reel_settings_state(xml: str) -> dict[str, Any]:
     }
 
 
+def _composer_still_visible(tree: ET.Element) -> bool:
+    """True while a composer screen (Close + Next/Post/Share) is still on top."""
+    labels = set()
+    for node in tree.iter("node"):
+        labels.add((node.attrib.get("text") or "").strip())
+        labels.add((node.attrib.get("content-desc") or "").strip())
+    return "Close" in labels and bool(labels & COMPOSER_ACTION_LABELS)
+
+
 def discard_composer(serial: str) -> None:
-    """Leaves the composer by Back + Discard post (never Save as draft)."""
-    for _ in range(2):
+    """Leaves the composer by Back + Discard post (never Save as draft).
+
+    Back is pressed at least twice (as before). While the composer is still on top
+    (an open keyboard or the post settings screen eats a Back) it keeps pressing Back,
+    up to DISCARD_MAX_BACKS, until the Discard dialog shows. Stopping early left a
+    filled draft that Facebook restored on the next cold start (rehearsal, 2026-12-10).
+    """
+    for attempt in range(DISCARD_MAX_BACKS):
         run_adb(["shell", "input", "keyevent", "4"], serial=serial)
         time.sleep(1.0)
         ui_res = query_ui_hierarchy(serial)
-        if ui_res.returncode == 0 and ui_res.stdout:
-            try:
-                tree = ET.fromstring(ui_res.stdout.strip())
-                for node in tree.iter("node"):
-                    txt = (node.attrib.get("text") or "").strip()
-                    desc = (node.attrib.get("content-desc") or "").strip()
-                    if txt in DISCARD_LABELS or desc in DISCARD_LABELS:
-                        b = parse_bounds(node.attrib.get("bounds", ""))
-                        if b:
-                            cx, cy = get_center(b)
-                            run_adb(["shell", "input", "tap", str(cx), str(cy)], serial=serial)
-                            time.sleep(1.0)
-                            return
-            except Exception:
-                pass
+        if ui_res.returncode != 0 or not ui_res.stdout:
+            continue
+        try:
+            tree = ET.fromstring(ui_res.stdout.strip())
+        except ET.ParseError:
+            continue
+        for node in tree.iter("node"):
+            txt = (node.attrib.get("text") or "").strip()
+            desc = (node.attrib.get("content-desc") or "").strip()
+            if txt in DISCARD_LABELS or desc in DISCARD_LABELS:
+                b = parse_bounds(node.attrib.get("bounds", ""))
+                if b:
+                    cx, cy = get_center(b)
+                    run_adb(["shell", "input", "tap", str(cx), str(cy)], serial=serial)
+                    time.sleep(1.0)
+                    return
+        if attempt >= 1 and not _composer_still_visible(tree):
+            return
+    logger.warning("discard_composer: no Discard dialog after %s Back presses", DISCARD_MAX_BACKS)
 
 
 def open_share_intent_composer(

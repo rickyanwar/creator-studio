@@ -1134,3 +1134,58 @@ def test_profile_reload_selects_all_tab_scrolls_top_and_pulls_to_refresh(monkeyp
     swipes = [c for c in cmds if "swipe" in c]
     assert len(swipes) == mc.PROFILE_TOP_SWIPES + 1
     assert all(int(c[4]) < int(c[6]) for c in swipes)  # every swipe goes DOWN (to the top / pull to refresh)
+
+
+COMPOSER_KEYBOARD_XML = """<hierarchy rotation="0">
+  <node content-desc="Close" bounds="[30,108][138,216]" clickable="true" />
+  <node content-desc="Next" bounds="[810,96][1068,204]" clickable="true" />
+  <node text="Rehearsal check" bounds="[0,690][1080,792]" />
+</hierarchy>"""
+PROFILE_XML = """<hierarchy rotation="0">
+  <node content-desc="Edit profile" bounds="[708,266][816,374]" clickable="true" />
+</hierarchy>"""
+DISCARD_ONLY_XML = """<hierarchy rotation="0">
+  <node text="Discard changes?" bounds="[159,987][921,1060]" />
+  <node text="KEEP EDITING" bounds="[369,1240][713,1402]" clickable="true" />
+  <node text="DISCARD" bounds="[713,1240][957,1402]" clickable="true" />
+</hierarchy>"""
+
+
+def _discard_harness(monkeypatch, screens):
+    taps, backs = [], []
+    seq = iter(screens)
+
+    def mock_run_adb(args, serial=None):
+        if "keyevent" in args:
+            backs.append(args[-1])
+        if "tap" in args:
+            taps.append((int(args[-2]), int(args[-1])))
+        return AdbResult(0, "OK", "")
+
+    monkeypatch.setattr("phone_runner.modern_composer.run_adb", mock_run_adb)
+    monkeypatch.setattr("phone_runner.modern_composer.time.sleep", lambda s: None)
+    monkeypatch.setattr("phone_runner.modern_composer.query_ui_hierarchy", lambda s: AdbResult(0, next(seq), ""))
+    return taps, backs
+
+
+def test_discard_composer_keeps_pressing_back_while_keyboard_hides_dialog(monkeypatch):
+    # Rehearsal end: Back 1 leaves post settings, Back 2 only closes the keyboard, Back 3 shows the dialog.
+    taps, backs = _discard_harness(monkeypatch, [COMPOSER_KEYBOARD_XML, COMPOSER_KEYBOARD_XML, DISCARD_ONLY_XML])
+    discard_composer(TEST_SERIAL)
+    assert backs == ["4", "4", "4"]
+    assert taps == [(835, 1321)]
+
+
+def test_discard_composer_stops_after_two_backs_once_composer_is_gone(monkeypatch):
+    # Empty proof composer: Back leaves it without a dialog; keep the old two-Back behaviour, no more.
+    taps, backs = _discard_harness(monkeypatch, [PROFILE_XML, PROFILE_XML, PROFILE_XML, PROFILE_XML])
+    discard_composer(TEST_SERIAL)
+    assert backs == ["4", "4"]
+    assert taps == []
+
+
+def test_discard_composer_gives_up_after_max_backs(monkeypatch):
+    taps, backs = _discard_harness(monkeypatch, [COMPOSER_KEYBOARD_XML] * 6)
+    discard_composer(TEST_SERIAL)
+    assert len(backs) == 4
+    assert taps == []
