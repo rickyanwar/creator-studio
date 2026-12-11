@@ -33,6 +33,7 @@ const TYPE_META: Record<string, { icon: string; label: string }> = {
   publish_failed: { icon: "solar:close-circle-bold-duotone", label: "Failed Post" },
   ai_failed: { icon: "solar:cpu-bolt-bold-duotone", label: "AI Post Lost" },
   ai_recovered: { icon: "solar:refresh-circle-bold-duotone", label: "9Router Degraded" },
+  stb_fallback: { icon: "solar:refresh-circle-bold-duotone", label: "STB Fallback" },
   login_failed: { icon: "solar:shield-warning-bold-duotone", label: "Failed Login" },
   login_success: { icon: "solar:shield-check-bold-duotone", label: "Login" },
 };

@@ -782,6 +782,42 @@ def _session_for(*objs):
     return None
 
 
+_STB_NEWS_CONTEXTS = ("news_copy", "news_copy_retry")
+
+
+def _try_stb(
+    endpoint,
+    prompt: str,
+    parse_fn,
+    invalid_output_reason: str,
+    event: dict,
+):
+    """Run one opt-in STB news-copy attempt and log its AI copy event."""
+    import time
+    from app.services.stb_copywriter import StbCopywriterUnavailable, generate_stb_copy
+
+    start = time.monotonic()
+    try:
+        raw = generate_stb_copy(endpoint, prompt)
+        result = parse_fn(raw)
+    except (StbCopywriterUnavailable, ValueError, TypeError, AttributeError) as exc:
+        reason = (
+            (getattr(exc, "kind", None) or "stb_unavailable")
+            if isinstance(exc, StbCopywriterUnavailable)
+            else invalid_output_reason
+        )
+        _log_ai_copy_event(
+            **event, outcome="fallback", final_provider=None, error_message=reason,
+            latency_ms=int((time.monotonic() - start) * 1000),
+        )
+        return False, None
+    _log_ai_copy_event(
+        **event, outcome="success", final_provider="stb", error_message=None,
+        latency_ms=int((time.monotonic() - start) * 1000),
+    )
+    return True, result
+
+
 def _try_chatgpt(
     endpoint: GptcliTextEndpoint,
     full_prompt: str,
@@ -824,6 +860,30 @@ def _generate_news_with_fallback(
     fanpage_id = fanpage.id
     article_id = article.id
     session = db if db is not None else _session_for(fanpage, article)
+    if force_provider is None and context in _STB_NEWS_CONTEXTS:
+        from app.services.stb_copywriter import StbCopywriterUnavailable, get_stb_copywriter_endpoint
+
+        stb_event = {
+            "context": f"{context}_stb", "fanpage_id": fanpage_id, "article_id": article_id,
+            "models_tried": ["stb:auto"],
+        }
+        try:
+            stb_endpoint = get_stb_copywriter_endpoint()
+        except StbCopywriterUnavailable as exc:
+            _log_ai_copy_event(
+                **stb_event, outcome="fallback", final_provider=None,
+                error_message=getattr(exc, "kind", None) or "stb_misconfigured",
+                latency_ms=0,
+            )
+            stb_endpoint = None
+        if stb_endpoint is not None:
+            release_read_tx(session)
+            ok, result = _try_stb(
+                stb_endpoint, prompt, parse_fn, invalid_output_reason, stb_event,
+            )
+            if ok:
+                # PublishJob.ai_provider_used is a legacy enum. The event stores the actual engine.
+                return result, None
     if endpoint is not None and thread is not None and force_provider is None:
         from app.services.gptcli_client import wait_for_text_slot
         from app.services.prompt_polish import PolishUnavailable

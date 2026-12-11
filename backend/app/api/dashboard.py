@@ -224,7 +224,14 @@ def get_dashboard_stats(db: DB, _: CurrentUser):
 
     # AI copy-generation health (rolling 24h)
     ai_cutoff = now_naive - timedelta(hours=24)
-    ai_window = db.query(AICopyEvent).filter(AICopyEvent.created_at >= ai_cutoff).all()
+    ai_window = (
+        db.query(AICopyEvent)
+        .filter(
+            AICopyEvent.created_at >= ai_cutoff,
+            AICopyEvent.outcome != "fallback",
+        )
+        .all()
+    )
     ai_total = len(ai_window)
     ai_success = sum(1 for e in ai_window if e.outcome == "success")
     ai_recovered = sum(1 for e in ai_window if e.outcome == "recovered")

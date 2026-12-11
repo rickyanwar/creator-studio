@@ -1,6 +1,7 @@
 from functools import lru_cache
 from typing import Optional
 
+from pydantic import SecretStr
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -65,6 +66,10 @@ class Settings(BaseSettings):
     # equivalent-tier replacement, confirmed working directly against a real
     # photo the same day (~2.5s).
     nine_router_vision_model: str = "FlashFast"   # owner rule 2026-10-17: FlashFast combo = gemini-3.8-flash
+
+    # ── STB Copywriter (Mode 2 pilot) ─────────────
+    stb_copywriter_base_url: str = ""
+    stb_copywriter_api_key: SecretStr = SecretStr("")
 
     # ── AI Providers (fallback) ───────────────────
     gemini_api_key: str = ""

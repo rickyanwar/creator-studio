@@ -26,6 +26,9 @@ class AICopyEvent(Base):
     # "recovered" — primary model/provider failed, but a fallback produced a
     #               usable result (the pipeline didn't lose the post, but
     #               9Router is degraded and worth a look)
+    # "fallback"  — opt-in pilot (e.g. STB) failed or was misconfigured and
+    #               handed off to the legacy fallback chain (nonterminal;
+    #               excluded from success-rate denominator and failure counts)
     # "failed"    — every model and every provider was exhausted; this
     #               (article, fanpage) pair produced no post
     outcome = Column(String(16), nullable=False, index=True)

@@ -78,7 +78,7 @@ def get_logs(
         ai_query = (
             db.query(AICopyEvent)
             .filter(
-                AICopyEvent.outcome.in_(["recovered", "failed"]),
+                AICopyEvent.outcome.in_(["recovered", "fallback", "failed"]),
                 AICopyEvent.created_at >= cutoff,
             )
         )
@@ -94,6 +94,8 @@ def get_logs(
 
         _AI_CONTEXT_META = {
             "news_copy":               {"label": "News post",           "is_text": True},
+            "news_copy_stb":           {"label": "News post (STB)",     "is_text": True},
+            "news_copy_retry_stb":     {"label": "News post retry (STB)", "is_text": True},
             "discussion_copy":         {"label": "Discussion card",     "is_text": True},
             "yt_highlight":            {"label": "YouTube clip highlights", "is_text": True},
             "vision_focus_point":      {"label": "Photo crop focus",    "is_text": False},
@@ -146,6 +148,26 @@ def get_logs(
                     "title": f"{context_label} fell back to default — {fanpage_name}",
                     "message": f"All vision models failed (tried: {ev.models_tried}) — used an automatic fallback, no post was lost. "
                                f"{ev.error_message or ''}".strip(),
+                    "account": fanpage_name,
+                    "occurred_at": created.isoformat(),
+                    "link": "/settings",
+                    "handled": is_handled,
+                })
+            elif ev.outcome == "fallback":
+                reason_detail = f" Reason: {ev.error_message}." if ev.error_message else ""
+                items.append({
+                    "id": f"ai_fallback_{ev.id}",
+                    "kind": "ai",
+                    "entry_kind": "ai",
+                    "entry_id": ev.id,
+                    "category": "ai",
+                    "type": "stb_fallback",
+                    "severity": "warning",
+                    "title": f"STB fallback attempted — {fanpage_name}",
+                    "message": (
+                        f"STB copywriter attempt failed (tried: {ev.models_tried or 'stb:auto'}) — "
+                        f"provider fallback was attempted.{reason_detail}"
+                    ),
                     "account": fanpage_name,
                     "occurred_at": created.isoformat(),
                     "link": "/settings",
@@ -227,7 +249,10 @@ def get_logs(
     warning_count = sum(1 for i in items if i["severity"] == "warning" and not i.get("handled"))
 
     # ── AI success-rate summary (always computed, for the dashboard stat row) ──
-    ai_window_q = db.query(AICopyEvent).filter(AICopyEvent.created_at >= cutoff)
+    ai_window_q = db.query(AICopyEvent).filter(
+        AICopyEvent.created_at >= cutoff,
+        AICopyEvent.outcome != "fallback",
+    )
     if fanpage_id is not None:
         ai_window_q = ai_window_q.filter(AICopyEvent.fanpage_id == fanpage_id)
     ai_window = ai_window_q.all()
