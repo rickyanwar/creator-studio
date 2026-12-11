@@ -451,11 +451,86 @@ class GatewayServer:
                 pass
 
 
-def _is_bypass_header(headers: Any) -> bool:
-    val = headers.get("X-Agy-Bypass")
+def _is_truthy_header(headers: Any, name: str) -> bool:
+    val = headers.get(name)
     if val is None:
         return False
     return str(val).strip().lower() in _BYPASS_VALUES
+
+
+def _is_bypass_header(headers: Any) -> bool:
+    return _is_truthy_header(headers, "X-Agy-Bypass")
+
+
+def _is_agy_only_header(headers: Any) -> bool:
+    return _is_truthy_header(headers, "X-Agy-Only")
+
+
+_STRICT_BAD_REQUEST_REASONS = frozenset({
+    "invalid_request_body",
+    "invalid_json",
+    "invalid_body",
+    "stream",
+    "tools",
+    "functions",
+    "tool_choice",
+    "n",
+    "invalid_model",
+    "image_model",
+    "forward_model",
+    "no_messages",
+    "invalid_message",
+    "invalid_content",
+    "invalid_part",
+    "invalid_text_part",
+    "non_data_image_url",
+    "invalid_image_url",
+    "non_base64_image_url",
+    "unsupported_image_type",
+    "bad_image",
+    "too_many_images",
+    "unsupported_part_type",
+})
+
+_STRICT_RATE_LIMIT_REASONS = frozenset({
+    "busy",
+    "busy_timeout",
+    "gap",
+    "gap_timeout",
+    "break",
+    "weekly_pace",
+    "quota",
+})
+
+_STRICT_UNAVAILABLE_REASONS = frozenset({
+    "codex_block",
+    "all_unavailable",
+    "no_accounts",
+    "unknown_account",
+    "disabled",
+    "banned",
+    "cooldown",
+    "quiet",
+    "five_hour_floor",
+    "timeout",
+    "error",
+})
+
+
+def _resolve_strict_error(reason: str) -> tuple[int, str, str, str]:
+    """Map an internal gateway/policy/runner reason to a safe OpenAI-style error tuple."""
+    if reason == "unauthorized_key":
+        return 401, "authentication_error", "unauthorized", "Invalid or missing API key"
+    if reason == "bypass_conflict":
+        return 400, "invalid_request_error", "bypass_conflict", "Conflicting X-Agy-Only and X-Agy-Bypass headers"
+    if reason == "body_too_large":
+        return 413, "invalid_request_error", "body_too_large", "Request body exceeds maximum allowed size"
+    if reason in _STRICT_BAD_REQUEST_REASONS:
+        return 400, "invalid_request_error", reason, "Invalid or ineligible request for agy"
+    if reason in _STRICT_RATE_LIMIT_REASONS:
+        return 429, "rate_limit_error", reason, "AGY capacity or pacing limit active"
+    code = reason if reason in _STRICT_UNAVAILABLE_REASONS else "agy_unavailable"
+    return 503, "service_unavailable_error", code, "AGY is currently unavailable"
 
 
 class _RequestHandler(BaseHTTPRequestHandler):
@@ -651,6 +726,7 @@ class _RequestHandler(BaseHTTPRequestHandler):
         else:
             payload = {
                 "model": self.gateway.cfg.model,
+                "agy_only_supported": True,
                 "accounts": {acc.name: acc.policy.status() for acc in self.gateway.accounts},
                 "sessions": self.gateway.scheduler.status(),
             }
@@ -669,6 +745,97 @@ class _RequestHandler(BaseHTTPRequestHandler):
         )
         self._send_json(200, payload)
 
+    def _send_strict_error(
+        self,
+        path: str,
+        reason: str,
+        *,
+        t0: float,
+        account: str | None = None,
+        model: str = "",
+        images: int = 0,
+        waited_ms: int | None = 0,
+    ) -> None:
+        status, err_type, err_code, message = _resolve_strict_error(reason)
+        duration_ms = int(round((time.monotonic() - t0) * 1000))
+        self.gateway.append_log(
+            path=path,
+            engine="gateway",
+            reason=reason,
+            account=account,
+            model=model,
+            images=images,
+            duration_ms=duration_ms,
+            status=status,
+            tokens=0,
+            waited_ms=waited_ms,
+        )
+        self._send_json(
+            status,
+            {"error": {"message": message, "type": err_type, "code": err_code}},
+        )
+
+    def _handle_strict_chat_completions(
+        self,
+        path: str,
+        body_bytes: bytes,
+        too_large: bool,
+        *,
+        bypass: bool,
+        t0: float,
+    ) -> None:
+        if not self.gateway.is_allowed_auth(self.headers.get("Authorization")):
+            self._send_strict_error(path, "unauthorized_key", t0=t0)
+            return
+
+        if bypass:
+            self._send_strict_error(path, "bypass_conflict", t0=t0)
+            return
+
+        if too_large:
+            self._send_strict_error(path, "body_too_large", t0=t0)
+            return
+
+        body_obj: dict[str, Any] | None = None
+        try:
+            parsed = json.loads(body_bytes.decode("utf-8"))
+            if isinstance(parsed, dict):
+                body_obj = parsed
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            body_obj = None
+
+        if body_obj is None:
+            self._send_strict_error(path, "invalid_json", t0=t0)
+            return
+
+        req_model = (
+            str(body_obj.get("model") or "")
+            if isinstance(body_obj.get("model"), str)
+            else ""
+        )
+        img_count = translate.count_request_images(body_obj)
+
+        agy_status, account, waited_ms = self._try_agy_chat_completions(
+            path,
+            body_obj,
+            req_model,
+            img_count,
+            t0=t0,
+            allow_wait=False,
+        )
+        if agy_status == "served":
+            return
+
+        self._send_strict_error(
+            path,
+            agy_status,
+            t0=t0,
+            account=account,
+            model=req_model,
+            images=img_count,
+            waited_ms=waited_ms,
+        )
+
     def _handle_chat_completions(
         self,
         path: str,
@@ -679,6 +846,15 @@ class _RequestHandler(BaseHTTPRequestHandler):
         t0: float,
     ) -> None:
         bypass = _is_bypass_header(self.headers)
+        if _is_agy_only_header(self.headers):
+            self._handle_strict_chat_completions(
+                path,
+                body_bytes,
+                too_large,
+                bypass=bypass,
+                t0=t0,
+            )
+            return
         if too_large:
             self._forward_and_send(
                 "POST",
@@ -863,6 +1039,7 @@ class _RequestHandler(BaseHTTPRequestHandler):
         img_count: int,
         *,
         t0: float,
+        allow_wait: bool = True,
     ) -> tuple[str, str | None, int]:
         eligible, elig_reason = translate.is_eligible(body_obj, self.gateway.cfg)
         if not eligible:
@@ -885,7 +1062,7 @@ class _RequestHandler(BaseHTTPRequestHandler):
         acquired = False
         acq_reason = "error"
         wait_t0 = time.monotonic()
-        max_wait = max(0.0, float(self.gateway.cfg.queue_wait_s))
+        max_wait = max(0.0, float(self.gateway.cfg.queue_wait_s)) if allow_wait else 0.0
         slept = False
 
         while True:
@@ -1026,6 +1203,12 @@ class _RequestHandler(BaseHTTPRequestHandler):
             body_bytes, too_large = self._read_body()
         except ValueError as exc:
             log.warning("Invalid request body on %s %s: %s", method, path, runner.redact(str(exc)))
+            if method == "POST" and path == "/v1/chat/completions" and _is_agy_only_header(self.headers):
+                if not self.gateway.is_allowed_auth(self.headers.get("Authorization")):
+                    self._send_strict_error(path, "unauthorized_key", t0=t0)
+                else:
+                    self._send_strict_error(path, "invalid_request_body", t0=t0)
+                return
             self._send_json(400, {"error": "invalid request body"})
             return
 

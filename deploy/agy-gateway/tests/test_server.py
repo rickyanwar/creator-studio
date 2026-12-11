@@ -11,6 +11,7 @@ import threading
 import time
 import urllib.error
 import urllib.request
+from dataclasses import replace
 from functools import partial
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -864,6 +865,7 @@ def test_status_and_health_auth_and_sessions_shape(tmp_path):
         d3 = json.loads(b3)
         assert d3 == {
             "model": "gemini-4-hydrogen-low",
+            "agy_only_supported": True,
             "accounts": {
                 "app1": p1.status(),
                 "app2": p2.status(),
@@ -1059,6 +1061,7 @@ def test_hop_by_hop_headers_dropped_on_request_and_response(env_setup):
                 "X-Custom-Hop": "secret-1",
                 "X-Second-Hop": "secret-2",
                 "X-Agy-Bypass": "1",
+                "X-Agy-Only": "0",
                 "Accept-Encoding": "gzip",
                 "X-Keep-Req": "ok",
             },
@@ -1100,6 +1103,7 @@ def test_hop_by_hop_headers_dropped_on_request_and_response(env_setup):
         "x-custom-hop",
         "x-second-hop",
         "x-agy-bypass",
+        "x-agy-only",
     ):
         assert dropped_req not in up_headers
 
@@ -1957,3 +1961,596 @@ def test_server_config_upstream_first_models_env_parsing():
 
     cfg_empty = ServerConfig.from_env({"AGY_UPSTREAM_FIRST_MODELS": "   "})
     assert cfg_empty.upstream_first_models == ()
+
+
+def _forbid_forwarding(monkeypatch) -> None:
+    def _fail(name: str):
+        return lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError(f"{name} must not be called"))
+
+    monkeypatch.setattr(forward, "forward", _fail("forward.forward"))
+    monkeypatch.setattr(server._RequestHandler, "_forward_and_send", _fail("_forward_and_send"))
+    monkeypatch.setattr(
+        server._RequestHandler,
+        "_handle_upstream_first_chat_completions",
+        _fail("_handle_upstream_first_chat_completions"),
+    )
+
+
+def _assert_openai_error_payload(
+    raw_body: bytes,
+    *,
+    expected_type: str | None = None,
+    expected_code: str | None = None,
+    forbidden_substrings: tuple[str, ...] = (),
+) -> dict[str, Any]:
+    data = json.loads(raw_body)
+    assert isinstance(data, dict)
+    err = data.get("error")
+    assert isinstance(err, dict)
+    assert isinstance(err.get("message"), str) and err["message"].strip()
+    assert isinstance(err.get("type"), str) and err["type"].strip()
+    if expected_type is not None:
+        assert err.get("type") == expected_type
+    if expected_code is not None:
+        assert err.get("code") == expected_code
+    body_text = raw_body.decode("utf-8", errors="replace")
+    for secret in forbidden_substrings:
+        assert secret not in body_text
+    return data
+
+
+@pytest.mark.parametrize(
+    "extra_headers",
+    [
+        {"X-Agy-Only": "1"},
+        {"X-Agy-Only": "true"},
+        {"X-Agy-Only": "TRUE"},
+        {"X-Agy-Only": " True "},
+        {"X-Agy-Only": "1", "X-Agy-Bypass": "0"},
+    ],
+)
+def test_strict_agy_only_success_never_forwards(env_setup, monkeypatch, extra_headers):
+    gw, cfg, policy, scheduler, upstream = env_setup
+    _forbid_forwarding(monkeypatch)
+    monkeypatch.setattr(
+        runner,
+        "run_agy",
+        lambda job, wd, c, home: runner.AgyResult(
+            ok=True,
+            text="Strict AGY answer",
+            outcome="ok",
+            input_tokens=30,
+            output_tokens=12,
+            duration_s=0.4,
+            error_text="",
+        ),
+    )
+
+    payload = {
+        "model": "ag/gemini-3.8-flash",
+        "messages": [{"role": "user", "content": "STRICT_PROMPT_MARKER hello"}],
+    }
+    status, headers, resp_body = _http_call(
+        gw.port,
+        "POST",
+        "/v1/chat/completions",
+        headers={"Authorization": "Bearer secret-key-1", "Content-Type": "application/json", **extra_headers},
+        body=json.dumps(payload).encode("utf-8"),
+    )
+
+    assert status == 200
+    assert headers.get("X-Engine") == "agy"
+    data = json.loads(resp_body)
+    assert data["id"].startswith("agygw-")
+    assert data["object"] == "chat.completion"
+    assert data["model"] == "agy/gemini-4-hydrogen-low"
+    assert data["choices"][0]["message"]["content"] == "Strict AGY answer"
+    assert len(scheduler.calls) == 1
+    assert policy.acquire_calls == 1
+    assert len(policy.releases) == 1 and policy.releases[0]["outcome"] == "ok"
+    assert upstream.requests == []
+
+    entries = _read_log_entries(cfg)
+    assert len(entries) == 1
+    assert entries[0]["engine"] == "agy"
+    assert entries[0]["reason"] == "ok"
+    assert entries[0]["status"] == 200
+
+
+@pytest.mark.parametrize(
+    ("sched_result", "expected_status", "expected_engine", "expected_reason"),
+    [
+        (("app1", "agy_block"), 200, "agy", "ok"),
+        ((None, "codex_block"), 503, "gateway", "codex_block"),
+    ],
+)
+def test_strict_agy_only_upstream_first_model_never_reaches_upstream(
+    env_setup, monkeypatch, sched_result, expected_status, expected_engine, expected_reason
+):
+    gw, cfg, policy, scheduler, upstream = env_setup
+    monkeypatch.setattr(gw, "cfg", replace(cfg, upstream_first_models=("cx/gpt-6-luna[1m]",)))
+    scheduler.result = sched_result
+    _forbid_forwarding(monkeypatch)
+    monkeypatch.setattr(
+        runner,
+        "run_agy",
+        lambda job, wd, c, home: runner.AgyResult(
+            ok=True,
+            text="Strict bypassed upstream-first",
+            outcome="ok",
+            input_tokens=18,
+            output_tokens=7,
+            duration_s=0.3,
+            error_text="",
+        ),
+    )
+
+    req_body = json.dumps(
+        {"model": "cx/gpt-6-luna[1m]", "messages": [{"role": "user", "content": "STRICT_PROMPT"}]}
+    ).encode("utf-8")
+    status, headers, resp_body = _http_call(
+        gw.port,
+        "POST",
+        "/v1/chat/completions",
+        headers={"Authorization": "Bearer secret-key-1", "Content-Type": "application/json", "X-Agy-Only": "1"},
+        body=req_body,
+    )
+
+    assert status == expected_status
+    assert upstream.requests == []
+    assert len(scheduler.calls) == 1
+    if expected_status == 200:
+        assert headers.get("X-Engine") == "agy"
+        data = json.loads(resp_body)
+        assert data["model"] == "agy/gemini-4-hydrogen-low"
+        assert data["choices"][0]["message"]["content"] == "Strict bypassed upstream-first"
+        assert policy.acquire_calls == 1
+    else:
+        assert headers.get("X-Engine") != "9router"
+        _assert_openai_error_payload(
+            resp_body,
+            expected_type="service_unavailable_error",
+            expected_code=expected_reason,
+            forbidden_substrings=("STRICT_PROMPT", "secret-key-1"),
+        )
+        assert policy.acquire_calls == 0
+
+    entries = _read_log_entries(cfg)
+    assert len(entries) == 1
+    assert entries[0]["engine"] == expected_engine
+    assert entries[0]["reason"] == expected_reason
+    assert entries[0]["status"] == expected_status
+
+
+@pytest.mark.parametrize(
+    ("sched_result", "acquire_result", "expected_status", "expected_type"),
+    [
+        ((None, "codex_block"), (True, "ok"), 503, "service_unavailable_error"),
+        ((None, "all_unavailable"), (True, "ok"), 503, "service_unavailable_error"),
+        ((None, "no_accounts"), (True, "ok"), 503, "service_unavailable_error"),
+        (("app1", "agy_block"), (False, "quiet"), 503, "service_unavailable_error"),
+        (("app1", "agy_block"), (False, "banned"), 503, "service_unavailable_error"),
+        (("app1", "agy_block"), (False, "disabled"), 503, "service_unavailable_error"),
+        (("app1", "agy_block"), (False, "cooldown"), 503, "service_unavailable_error"),
+        (("app1", "agy_block"), (False, "five_hour_floor"), 503, "service_unavailable_error"),
+        (("app1", "agy_block"), (False, "busy"), 429, "rate_limit_error"),
+        (("app1", "agy_block"), (False, "gap"), 429, "rate_limit_error"),
+        (("app1", "agy_block"), (False, "break"), 429, "rate_limit_error"),
+        (("app1", "agy_block"), (False, "weekly_pace"), 429, "rate_limit_error"),
+    ],
+)
+def test_strict_agy_only_scheduler_and_policy_refusals_never_forward(
+    env_setup, monkeypatch, sched_result, acquire_result, expected_status, expected_type
+):
+    gw, cfg, policy, scheduler, upstream = env_setup
+    monkeypatch.setattr(gw, "cfg", replace(cfg, queue_wait_s=0.0))
+    scheduler.result = sched_result
+    policy.acquire_result = acquire_result
+    policy.availability_result = (True, "ok")
+    _forbid_forwarding(monkeypatch)
+
+    req_body = json.dumps(
+        {"model": "flash", "messages": [{"role": "user", "content": "SECRET_USER_PROMPT"}]}
+    ).encode("utf-8")
+    status, headers, resp_body = _http_call(
+        gw.port,
+        "POST",
+        "/v1/chat/completions",
+        headers={"Authorization": "Bearer secret-key-1", "Content-Type": "application/json", "X-Agy-Only": "1"},
+        body=req_body,
+    )
+
+    expected_reason = sched_result[1] if sched_result[0] is None else acquire_result[1]
+    assert status == expected_status
+    assert headers.get("X-Engine") != "9router"
+    _assert_openai_error_payload(
+        resp_body,
+        expected_type=expected_type,
+        expected_code=expected_reason,
+        forbidden_substrings=("SECRET_USER_PROMPT", "secret-key-1"),
+    )
+    assert upstream.requests == []
+
+    entries = _read_log_entries(cfg)
+    assert len(entries) == 1
+    assert entries[0]["engine"] == "gateway"
+    assert entries[0]["reason"] == expected_reason
+    assert entries[0]["status"] == expected_status
+
+
+@pytest.mark.parametrize("refusal_reason", ["busy", "gap"])
+def test_strict_agy_only_busy_or_gap_fails_immediately_without_waiting_or_forwarding(
+    env_setup, monkeypatch, refusal_reason
+):
+    gw, cfg, policy, _scheduler, upstream = env_setup
+    monkeypatch.setattr(gw, "cfg", replace(cfg, queue_wait_s=5.0))
+    policy.acquire_sequence = [(False, refusal_reason), (True, "ok")]
+    policy.availability_result = (True, "ok")
+    _forbid_forwarding(monkeypatch)
+
+    wait_calls: list[float] = []
+    real_wait = gw._stop_event.wait
+
+    def spy_wait(timeout=None):
+        wait_calls.append(float(timeout or 0.0))
+        return real_wait(timeout)
+
+    monkeypatch.setattr(gw._stop_event, "wait", spy_wait)
+
+    t0 = time.monotonic()
+    status, headers, resp_body = _http_call(
+        gw.port,
+        "POST",
+        "/v1/chat/completions",
+        headers={"Authorization": "Bearer secret-key-1", "Content-Type": "application/json", "X-Agy-Only": "1"},
+        body=b'{"model":"flash","messages":[{"role":"user","content":"hi"}]}',
+    )
+    elapsed = time.monotonic() - t0
+
+    assert status == 429
+    assert headers.get("X-Engine") != "9router"
+    _assert_openai_error_payload(resp_body, expected_type="rate_limit_error", expected_code=refusal_reason)
+    assert elapsed < 0.25
+    assert wait_calls == []
+    assert policy.acquire_calls == 1
+    assert upstream.requests == []
+
+    entries = _read_log_entries(cfg)
+    assert len(entries) == 1
+    assert entries[0]["engine"] == "gateway"
+    assert entries[0]["reason"] == refusal_reason
+    assert entries[0]["account"] == "app1"
+    assert entries[0]["waited_ms"] == 0
+    assert entries[0]["status"] == 429
+
+
+@pytest.mark.parametrize(
+    ("outcome", "raise_exc", "expected_status", "expected_type", "expected_code"),
+    [
+        ("quota", False, 429, "rate_limit_error", "quota"),
+        ("error", False, 503, "service_unavailable_error", "error"),
+        ("timeout", False, 503, "service_unavailable_error", "timeout"),
+        ("banned", False, 503, "service_unavailable_error", "banned"),
+        ("error", True, 503, "service_unavailable_error", "error"),
+    ],
+)
+def test_strict_agy_only_runner_failures_return_safe_error_no_forward(
+    env_setup, monkeypatch, outcome, raise_exc, expected_status, expected_type, expected_code
+):
+    gw, cfg, policy, _scheduler, upstream = env_setup
+    _forbid_forwarding(monkeypatch)
+
+    def fake_run_agy(*_a, **_kw):
+        if raise_exc:
+            raise RuntimeError("RAW_CRASH Bearer tok-abc sk-proj-SecretXYZ")
+        return runner.AgyResult(
+            ok=False,
+            text="",
+            outcome=outcome,
+            input_tokens=4,
+            output_tokens=0,
+            duration_s=0.5,
+            error_text="RAW_PROVIDER_ERR Bearer secret-tok sk-proj-Leak999",
+        )
+
+    monkeypatch.setattr(runner, "run_agy", fake_run_agy)
+
+    req_body = json.dumps(
+        {"model": "flash", "messages": [{"role": "user", "content": "PRIVATE_PROMPT"}]}
+    ).encode("utf-8")
+    status, headers, resp_body = _http_call(
+        gw.port,
+        "POST",
+        "/v1/chat/completions",
+        headers={"Authorization": "Bearer secret-key-1", "Content-Type": "application/json", "X-Agy-Only": "1"},
+        body=req_body,
+    )
+
+    assert status == expected_status
+    assert headers.get("X-Engine") != "9router"
+    _assert_openai_error_payload(
+        resp_body,
+        expected_type=expected_type,
+        expected_code=expected_code,
+        forbidden_substrings=(
+            "RAW_PROVIDER_ERR",
+            "RAW_CRASH",
+            "secret-tok",
+            "tok-abc",
+            "sk-proj-Leak999",
+            "sk-proj-SecretXYZ",
+            "PRIVATE_PROMPT",
+        ),
+    )
+    assert len(policy.releases) == 1
+    assert policy.releases[0]["outcome"] == expected_code
+    assert upstream.requests == []
+
+    entries = _read_log_entries(cfg)
+    assert len(entries) == 1
+    assert entries[0]["engine"] == "gateway"
+    assert entries[0]["reason"] == expected_code
+    assert entries[0]["account"] == "app1"
+    assert entries[0]["status"] == expected_status
+
+
+@pytest.mark.parametrize(
+    ("auth_headers", "allowed_keys", "extra_headers", "body_size"),
+    [
+        ({}, ("secret-key-1",), {}, 64),
+        ({"Authorization": "Bearer wrong-key"}, ("secret-key-1",), {}, 64),
+        ({"Authorization": "Basic dXNlcjpwYXNz"}, ("secret-key-1",), {}, 64),
+        ({"Authorization": "Bearer "}, ("secret-key-1",), {}, 64),
+        ({"Authorization": "Bearer wrong-key"}, ("secret-key-1",), {"X-Agy-Bypass": "1"}, 6000),
+        ({"Authorization": "Bearer any-key"}, (), {"X-Agy-Bypass": "1"}, 6000),
+    ],
+)
+def test_strict_agy_only_invalid_credentials_return_401_without_forward(
+    env_setup, monkeypatch, auth_headers, allowed_keys, extra_headers, body_size
+):
+    gw, cfg, policy, scheduler, upstream = env_setup
+    monkeypatch.setattr(gw, "cfg", replace(cfg, allowed_keys=allowed_keys))
+    _forbid_forwarding(monkeypatch)
+
+    body = (
+        b'{"model":"flash","messages":[{"role":"user","content":"' + (b"x" * body_size) + b'"}]}'
+    )
+    status, headers, resp_body = _http_call(
+        gw.port,
+        "POST",
+        "/v1/chat/completions",
+        headers={"Content-Type": "application/json", "X-Agy-Only": "1", **extra_headers, **auth_headers},
+        body=body,
+    )
+
+    assert status == 401
+    assert headers.get("X-Engine") != "9router"
+    _assert_openai_error_payload(
+        resp_body,
+        expected_type="authentication_error",
+        expected_code="unauthorized",
+        forbidden_substrings=("secret-key-1", "secret-key-2", "wrong-key", "any-key"),
+    )
+    assert scheduler.calls == []
+    assert policy.acquire_calls == 0
+    assert upstream.requests == []
+
+    entries = _read_log_entries(cfg)
+    assert len(entries) == 1
+    assert entries[0]["engine"] == "gateway"
+    assert entries[0]["reason"] == "unauthorized_key"
+    assert entries[0]["status"] == 401
+
+
+@pytest.mark.parametrize(
+    ("case", "expected_status", "expected_code"),
+    [
+        ("bypass_conflict", 400, "bypass_conflict"),
+        ("oversized_content_length", 413, "body_too_large"),
+        ("oversized_chunked", 413, "body_too_large"),
+        ("malformed_chunked", 400, "invalid_request_body"),
+    ],
+)
+def test_strict_agy_only_conflict_oversized_and_framing_errors_never_forward(
+    env_setup, monkeypatch, case, expected_status, expected_code
+):
+    gw, cfg, policy, scheduler, upstream = env_setup
+    _forbid_forwarding(monkeypatch)
+
+    if case == "bypass_conflict":
+        status, hdrs, resp_body = _http_call(
+            gw.port,
+            "POST",
+            "/v1/chat/completions",
+            headers={
+                "Authorization": "Bearer secret-key-1",
+                "Content-Type": "application/json",
+                "X-Agy-Only": "1",
+                "X-Agy-Bypass": "1",
+            },
+            body=b'{"model":"flash","messages":[{"role":"user","content":"hi"}]}',
+        )
+    elif case == "oversized_content_length":
+        big_payload = b'{"model":"flash","messages":[{"role":"user","content":"' + (b"x" * 6000) + b'"}]}'
+        status, hdrs, resp_body = _http_call(
+            gw.port,
+            "POST",
+            "/v1/chat/completions",
+            headers={"Authorization": "Bearer secret-key-1", "Content-Type": "application/json", "X-Agy-Only": "1"},
+            body=big_payload,
+        )
+    else:
+        if case == "oversized_chunked":
+            big_payload = b'{"model":"flash","messages":[{"role":"user","content":"' + (b"x" * 6000) + b'"}]}'
+            chunked_payload = _encode_chunked([big_payload[:2500], big_payload[2500:]])
+        else:
+            chunked_payload = b"ZZZ\r\n"
+        raw_req = (
+            b"POST /v1/chat/completions HTTP/1.1\r\n"
+            b"Host: 127.0.0.1\r\n"
+            b"Authorization: Bearer secret-key-1\r\n"
+            b"Content-Type: application/json\r\n"
+            b"Transfer-Encoding: chunked\r\n"
+            b"X-Agy-Only: 1\r\n"
+            b"Connection: close\r\n"
+            b"\r\n"
+            + chunked_payload
+        )
+        status, hdrs, resp_body = _raw_http_exchange(gw.port, raw_req)
+
+    assert status == expected_status
+    assert {k.lower(): v for k, v in hdrs.items()}.get("x-engine") != "9router"
+    _assert_openai_error_payload(resp_body, expected_type="invalid_request_error", expected_code=expected_code)
+    assert scheduler.calls == []
+    assert policy.acquire_calls == 0
+    assert upstream.requests == []
+
+    entries = _read_log_entries(cfg)
+    assert len(entries) == 1
+    assert entries[0]["engine"] == "gateway"
+    assert entries[0]["reason"] == expected_code
+    assert entries[0]["status"] == expected_status
+
+
+def _chat_body(**overrides: Any) -> bytes:
+    payload: dict[str, Any] = {"model": "flash", "messages": [{"role": "user", "content": "hi"}]}
+    payload.update(overrides)
+    return json.dumps(payload).encode("utf-8")
+
+
+@pytest.mark.parametrize(
+    ("raw_body", "expected_code"),
+    [
+        (b"{not-valid-json", "invalid_json"),
+        (b"[]", "invalid_json"),
+        (b"", "invalid_json"),
+        (_chat_body(stream=True), "stream"),
+        (_chat_body(tools=[{"type": "function"}]), "tools"),
+        (_chat_body(n=2), "n"),
+        (_chat_body(messages=[]), "no_messages"),
+        (_chat_body(model="cx/gpt-6-luna"), "forward_model"),
+        (_chat_body(model="dall-e-image"), "image_model"),
+        (
+            _chat_body(
+                messages=[{"role": "user", "content": [{"type": "image_url", "image_url": {"url": "data:image/png;base64,"}}]}]
+            ),
+            "bad_image",
+        ),
+        (
+            _chat_body(
+                messages=[
+                    {
+                        "role": "user",
+                        "content": [
+                            {"type": "image_url", "image_url": {"url": "data:image/png;base64,iVBORw=="}}
+                            for _ in range(7)
+                        ],
+                    }
+                ]
+            ),
+            "too_many_images",
+        ),
+    ],
+)
+def test_strict_agy_only_invalid_or_ineligible_requests_return_400_before_selection(
+    env_setup, monkeypatch, raw_body, expected_code
+):
+    gw, cfg, policy, scheduler, upstream = env_setup
+    _forbid_forwarding(monkeypatch)
+    status, headers, resp_body = _http_call(
+        gw.port,
+        "POST",
+        "/v1/chat/completions",
+        headers={"Authorization": "Bearer secret-key-1", "Content-Type": "application/json", "X-Agy-Only": "1"},
+        body=raw_body,
+    )
+
+    assert status == 400
+    assert headers.get("X-Engine") != "9router"
+    _assert_openai_error_payload(resp_body, expected_type="invalid_request_error", expected_code=expected_code)
+    assert scheduler.calls == []
+    assert policy.acquire_calls == 0
+    assert upstream.requests == []
+
+    entries = _read_log_entries(cfg)
+    assert len(entries) == 1
+    assert entries[0]["engine"] == "gateway"
+    assert entries[0]["reason"] == expected_code
+    assert entries[0]["status"] == 400
+
+
+def test_non_truthy_agy_only_header_keeps_ordinary_forwarding_unchanged(env_setup):
+    gw, _cfg, policy, _scheduler, upstream = env_setup
+    policy.acquire_result = (False, "break")
+
+    raw_body = b'{"model":"flash","messages":[{"role":"user","content":"hi"}]}'
+    status, headers, resp_body = _http_call(
+        gw.port,
+        "POST",
+        "/v1/chat/completions",
+        headers={"Authorization": "Bearer secret-key-1", "Content-Type": "application/json", "X-Agy-Only": "0"},
+        body=raw_body,
+    )
+    assert status == 200
+    assert headers.get("X-Engine") == "9router"
+    assert json.loads(resp_body)["choices"][0]["message"]["content"] == "from-9router"
+    assert len(upstream.requests) == 1
+    assert upstream.requests[0]["body"] == raw_body
+    up_headers = {k.lower() for k in upstream.requests[0]["headers"].keys()}
+    assert "x-agy-only" not in up_headers
+
+
+def test_ordinary_upstream_first_fallthrough_honors_queue_wait(tmp_path, monkeypatch):
+    policy = FakePolicy(
+        availability_result=(True, "ok"),
+        acquire_sequence=[(False, "gap"), (False, "gap"), (True, "ok")],
+    )
+    gw, cfg, _policy, _scheduler, upstream = _make_upstream_first_gw(
+        tmp_path,
+        [(429, {"Content-Type": "application/json"}, b'{"error":"rate limit"}')],
+        policy=policy,
+    )
+    wait_calls: list[float] = []
+    monkeypatch.setattr(
+        gw._stop_event,
+        "wait",
+        lambda timeout=None: (wait_calls.append(float(timeout or 0.0)) or False),
+    )
+    monkeypatch.setattr(
+        runner,
+        "run_agy",
+        lambda job, wd, c, home: runner.AgyResult(
+            ok=True,
+            text="upstream-first-waited-agy",
+            outcome="ok",
+            input_tokens=15,
+            output_tokens=6,
+            duration_s=0.2,
+            error_text="",
+        ),
+    )
+    try:
+        req_body = json.dumps(
+            {"model": "cx/gpt-6-luna[1m]", "messages": [{"role": "user", "content": "hi"}]}
+        ).encode("utf-8")
+        status, headers, resp_body = _http_call(
+            gw.port,
+            "POST",
+            "/v1/chat/completions",
+            headers={"Authorization": "Bearer secret-key-1", "Content-Type": "application/json"},
+            body=req_body,
+        )
+        assert status == 200
+        assert headers.get("X-Engine") == "agy"
+        assert json.loads(resp_body)["choices"][0]["message"]["content"] == "upstream-first-waited-agy"
+        assert len(upstream.requests) == 1
+        assert policy.acquire_calls == 3
+        assert len(wait_calls) == 2
+        assert all(0.0 < w <= 0.25 for w in wait_calls)
+        assert len(policy.releases) == 1 and policy.releases[0]["outcome"] == "ok"
+
+        entries = _read_log_entries(cfg)
+        assert [e["reason"] for e in entries] == ["upstream_failed_429", "ok"]
+    finally:
+        gw.shutdown()
+        upstream.close()

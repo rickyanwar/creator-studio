@@ -28,6 +28,7 @@ _DROP_REQ_HEADERS = _HOP_BY_HOP_HEADERS | frozenset({
     "content-length",
     "accept-encoding",
     "x-agy-bypass",
+    "x-agy-only",
 })
 
 _DROP_RESP_HEADERS = _HOP_BY_HOP_HEADERS | frozenset({

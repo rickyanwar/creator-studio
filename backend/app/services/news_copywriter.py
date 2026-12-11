@@ -560,6 +560,7 @@ def _generate_with_fallback(
     context: str,
     fanpage_id: int | None = None,
     article_id: int | None = None,
+    skip_codex: bool = False,
 ):
     """Call generate_caption and parse the result. A 9Router response can come
     back HTTP 200 but truncated (reasoning-heavy routes like My-Combo can burn
@@ -593,12 +594,14 @@ def _generate_with_fallback(
         from app.services.nine_router import get_nine_router_config
         preferred_router_model = get_nine_router_config().discussion_model
 
-    raw, provider = generate_caption(
-        prompt,
-        force_provider=force_provider,
-        preferred_router_model=preferred_router_model,
-        bypass_agy=True,
-    )
+    caption_kwargs: dict = {
+        "force_provider": force_provider,
+        "preferred_router_model": preferred_router_model,
+        "bypass_agy": True,
+    }
+    if skip_codex:
+        caption_kwargs["skip_codex"] = True
+    raw, provider = generate_caption(prompt, **caption_kwargs)
     models_tried.append(provider)
     try:
         result = parse_fn(raw)
@@ -659,10 +662,15 @@ def _generate_with_fallback(
         from app.services.ai_caption import ROUTER_MODEL_FALLBACKS, call_router_model
         from app.services.model_health import is_dead as _is_dead
 
+        fallback_candidates = (
+            [m for m in ROUTER_MODEL_FALLBACKS if not m.startswith("cx/")]
+            if skip_codex
+            else list(ROUTER_MODEL_FALLBACKS)
+        )
         # Skip known-dead models; fall back to full list if all would be skipped.
-        _live_fallbacks = [m for m in ROUTER_MODEL_FALLBACKS if not _is_dead(m)]
+        _live_fallbacks = [m for m in fallback_candidates if not _is_dead(m)]
         if not _live_fallbacks:
-            _live_fallbacks = list(ROUTER_MODEL_FALLBACKS)
+            _live_fallbacks = fallback_candidates
 
         last_error: Exception = parse_exc
         for model in _live_fallbacks:
@@ -849,6 +857,98 @@ def _try_chatgpt(
     return True, result, None
 
 
+def _run_pilot_attempt(caller_fn, parse_fn, invalid_output_reason: str, *, prefix: str):
+    """Run one single-shot pilot fallback attempt and parse its output."""
+    from app.services.ai_caption import AgyOnlyUnavailable, classify_router_error
+
+    try:
+        raw = caller_fn()
+    except AgyOnlyUnavailable as exc:
+        return False, None, exc.kind
+    except Exception as exc:
+        return False, None, classify_router_error(exc, prefix=prefix)
+
+    try:
+        return True, parse_fn(raw), None
+    except (ValueError, TypeError, AttributeError):
+        return False, None, invalid_output_reason
+
+
+def _generate_stb_pilot_fallback(
+    prompt: str,
+    parse_fn,
+    invalid_output_reason: str,
+    *,
+    context: str,
+    fanpage_id: int | None,
+    article_id: int | None,
+):
+    """Post-STB fallback chain: one 9Router Codex attempt, one strict AGY-only
+    attempt, then immediate emergency fallback via _generate_with_fallback(..., skip_codex=True).
+    """
+    import time
+    from app.services.ai_caption import call_agy_only, call_router_model
+    from app.services.nine_router import CODEX_FALLBACK_MODEL
+
+    start = time.monotonic()
+    models_tried = [CODEX_FALLBACK_MODEL]
+
+    ok, result, codex_reason = _run_pilot_attempt(
+        lambda: call_router_model(prompt, CODEX_FALLBACK_MODEL, bypass_agy=True),
+        parse_fn,
+        invalid_output_reason,
+        prefix="codex",
+    )
+    if ok:
+        _log_ai_copy_event(
+            context=context,
+            fanpage_id=fanpage_id,
+            article_id=article_id,
+            outcome="success",
+            models_tried=models_tried,
+            final_provider="codex",
+            error_message=None,
+            latency_ms=int((time.monotonic() - start) * 1000),
+        )
+        return result, "router"
+
+    logger.warning("STB pilot Codex fallback failed (%s) — trying AGY-only once", codex_reason)
+    models_tried.append("agy")
+
+    ok, result, agy_reason = _run_pilot_attempt(
+        lambda: call_agy_only(prompt),
+        parse_fn,
+        invalid_output_reason,
+        prefix="agy",
+    )
+    if ok:
+        _log_ai_copy_event(
+            context=context,
+            fanpage_id=fanpage_id,
+            article_id=article_id,
+            outcome="recovered",
+            models_tried=models_tried,
+            final_provider="agy",
+            error_message=codex_reason,
+            latency_ms=int((time.monotonic() - start) * 1000),
+        )
+        return result, "router"
+
+    logger.warning(
+        "STB pilot AGY fallback failed (%s) — continuing immediately to emergency fallback",
+        agy_reason,
+    )
+    return _generate_with_fallback(
+        prompt,
+        parse_fn,
+        None,
+        context=context,
+        fanpage_id=fanpage_id,
+        article_id=article_id,
+        skip_codex=True,
+    )
+
+
 def _generate_news_with_fallback(
     prompt: str, force_provider: AIProviderName | None, *, fanpage, article, context: str,
     endpoint: GptcliTextEndpoint | None, thread: str | None,
@@ -867,9 +967,11 @@ def _generate_news_with_fallback(
             "context": f"{context}_stb", "fanpage_id": fanpage_id, "article_id": article_id,
             "models_tried": ["stb:auto"],
         }
+        stb_pilot_enabled = False
         try:
             stb_endpoint = get_stb_copywriter_endpoint()
         except StbCopywriterUnavailable as exc:
+            stb_pilot_enabled = True
             _log_ai_copy_event(
                 **stb_event, outcome="fallback", final_provider=None,
                 error_message=getattr(exc, "kind", None) or "stb_misconfigured",
@@ -877,6 +979,7 @@ def _generate_news_with_fallback(
             )
             stb_endpoint = None
         if stb_endpoint is not None:
+            stb_pilot_enabled = True
             release_read_tx(session)
             ok, result = _try_stb(
                 stb_endpoint, prompt, parse_fn, invalid_output_reason, stb_event,
@@ -884,6 +987,12 @@ def _generate_news_with_fallback(
             if ok:
                 # PublishJob.ai_provider_used is a legacy enum. The event stores the actual engine.
                 return result, None
+        if stb_pilot_enabled:
+            release_read_tx(session)
+            return _generate_stb_pilot_fallback(
+                prompt, parse_fn, invalid_output_reason,
+                context=context, fanpage_id=fanpage_id, article_id=article_id,
+            )
     if endpoint is not None and thread is not None and force_provider is None:
         from app.services.gptcli_client import wait_for_text_slot
         from app.services.prompt_polish import PolishUnavailable

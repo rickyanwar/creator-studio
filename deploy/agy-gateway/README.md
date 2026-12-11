@@ -9,10 +9,34 @@ otherwise. Standard library only (Python 3.12, no pip dependencies).
 
 For `POST /v1/chat/completions`:
 
-1. **Bypass header:** if the request has `X-Agy-Bypass: 1` (or `true`), the
-   header is stripped and the request is always forwarded to 9Router (the news
-   copywriter uses this so it stays on Codex).
-2. If the caller's bearer key is in `AGY_GW_ALLOWED_KEYS`, the request is
+1. **Strict AGY-only header (`X-Agy-Only: 1` or `true`):** never forwards to
+   9Router (`AGY_UPSTREAM_BASE`) and skips `AGY_UPSTREAM_FIRST_MODELS`
+   handling.
+   - Rejects unauthorized or missing bearer keys with `401`.
+   - Rejects conflicting `X-Agy-Bypass: 1`/`true` headers with `400`.
+   - Rejects bodies exceeding `AGY_MAX_BODY_BYTES` with `413`.
+   - Validates JSON shape and `agy` eligibility (non-streaming, no tools,
+     `n <= 1`, valid messages/images within `AGY_MAX_IMAGES`, model not
+     `image`/`AGY_FORWARD_MODELS`) before AGY account selection, returning `400`
+     on invalid or ineligible requests.
+   - Runs `agy` using the ordinary `SessionScheduler` and `Policy` limits,
+     declining immediately on `busy` or `gap` without waiting out
+     `AGY_QUEUE_WAIT_S`, and returning the normal `200` OpenAI reply with
+     `model: "agy/<model>"` and `X-Engine: agy` on success.
+   - If `agy` cannot serve, returns an explicit non-2xx OpenAI-style error JSON
+     without forwarding (`429` for pacing/busy/quota outcomes such as `busy`,
+     `gap`, `break`, `weekly_pace`, `quota`;
+     `503` for scheduled rest or unavailable/failed `agy` such as `codex_block`,
+     `all_unavailable`, `no_accounts`, `disabled`, `banned`, `cooldown`,
+     `quiet`, `five_hour_floor`, `timeout`, `error`). Callers such as Studio
+     treat this non-2xx error as a strict decline and immediately fall through
+     to their configured emergency backup path rather than waiting or retrying
+     on 9Router through the gateway. Error responses never expose secrets,
+     prompts, or raw provider errors.
+2. **Bypass header:** if the request has `X-Agy-Bypass: 1` (or `true`) without
+   `X-Agy-Only`, the header is stripped and the request is always forwarded to
+   9Router (the news copywriter uses this so it stays on Codex).
+3. If the caller's bearer key is in `AGY_GW_ALLOWED_KEYS`, the request is
    eligible (non-streaming, no `tools`/`functions`/`tool_choice`, `n <= 1`,
    text and data-URI images only within `AGY_MAX_IMAGES` and body size within
    `AGY_MAX_BODY_BYTES` — broken images and larger bodies are forwarded, model
@@ -24,7 +48,7 @@ For `POST /v1/chat/completions`:
      (inline images written to disk).
    - Returns an OpenAI-shaped JSON response with `model: "agy/<model>"` and
      response header `X-Engine: agy`.
-3. Otherwise (currently in a Codex rest block, no eligible account available,
+4. Otherwise (currently in a Codex rest block, no eligible account available,
    pacing refuses `gap`/`break`/`busy`, or `agy` fails):
    - Forwards the original request byte-for-byte to 9Router
      (`AGY_UPSTREAM_BASE`) with response header `X-Engine: 9router`.
@@ -137,13 +161,24 @@ HOME=/opt/agy-gateway/homes/app1 agy usage
 curl -s -H "Authorization: Bearer <key>" http://172.17.0.1:8097/status
 ```
 
-The JSON response returns `model`, `accounts` (keyed by account name, e.g.
-`"accounts": {"app1": {...}, "app2": {...}}`), and `sessions`
-(`SessionScheduler` state). Each account reports `enabled`, `banned`,
+The JSON response returns `model`, `agy_only_supported` (`true`), `accounts`
+(keyed by account name, e.g. `"accounts": {"app1": {...}, "app2": {...}}`), and
+`sessions` (`SessionScheduler` state). Each account reports `enabled`, `banned`,
 `banned_at`, `banned_reason`, `cooldown_until`, `break_until`,
 `next_allowed_at`, `in_flight`, `consecutive_errors`, `calls_since_break`,
 `break_after`, `quota`, `today_date`, `today`, and `would_refuse` (`"ok"` if
 ready, otherwise the active refusal reason).
+
+## Rollout
+
+Update and verify the host-managed `agy-gateway` service first — the Studio
+Docker deploy is separate:
+
+1. Deploy the updated files to `/opt/agy-gateway`, restart `agy-gateway`, and
+   verify that an authorized `GET /status` returns `"agy_only_supported": true`.
+2. Deploy Studio afterward. If Studio sees an older gateway without
+   `"agy_only_supported": true`, it skips the strict `X-Agy-Only: 1` `POST`
+   and immediately uses its emergency fallback path.
 
 ## Clearing a ban flag
 

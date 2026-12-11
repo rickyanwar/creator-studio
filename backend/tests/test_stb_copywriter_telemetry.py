@@ -7,6 +7,8 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import bcrypt
+import httpx
+import openai
 import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import create_engine, text
@@ -28,7 +30,7 @@ from app.models.publish_jobs import PublishJob
 from app.models.social_publishing import DeliveryEvent, PublishDelivery, SocialDestination
 from app.models.target_fanpages import TargetFanpage
 from app.models.users import User
-from app.services import news_copywriter, stb_copywriter
+from app.services import ai_caption, news_copywriter, stb_copywriter
 from app.services.stb_copywriter import StbCopywriterUnavailable
 
 
@@ -104,7 +106,10 @@ def client(db_session):
     app.dependency_overrides.clear()
 
 
-def test_stb_failure_with_router_fallback_is_nonterminal_and_scores_once(db_session, client, monkeypatch):
+@pytest.mark.parametrize("recovery_mode", ["codex", "agy", "emergency"])
+def test_stb_failure_with_router_fallback_is_nonterminal_and_scores_once(
+    db_session, client, monkeypatch, recovery_mode,
+):
     session, SessionFactory = db_session
 
     fp = TargetFanpage(name="Formula News", timezone="Europe/London", is_active=True)
@@ -113,7 +118,13 @@ def test_stb_failure_with_router_fallback_is_nonterminal_and_scores_once(db_sess
 
     article = SimpleNamespace(id=None)
     stb_ep = SimpleNamespace(url="http://stb.local/v1/chat/completions")
+    valid_json = '{"type":"news","is_breaking":false,"title":"Router **Headline**","subtitle":"Sub","caption":"Router caption"}'
 
+    def _no_network(*args, **kwargs):
+        raise AssertionError("Telemetry test must not perform network I/O")
+
+    monkeypatch.setattr(httpx, "Client", _no_network)
+    monkeypatch.setattr(openai, "OpenAI", _no_network)
     monkeypatch.setattr(app_database, "SessionLocal", SessionFactory)
     monkeypatch.setattr(stb_copywriter, "get_stb_copywriter_endpoint", lambda: stb_ep)
     monkeypatch.setattr(
@@ -123,16 +134,39 @@ def test_stb_failure_with_router_fallback_is_nonterminal_and_scores_once(db_sess
     )
     monkeypatch.setattr(
         "app.services.nine_router.get_nine_router_config",
-        lambda: SimpleNamespace(discussion_model="FlashFast"),
-    )
-    monkeypatch.setattr(
-        news_copywriter,
-        "generate_caption",
-        lambda *args, **kwargs: (
-            '{"type":"news","is_breaking":false,"title":"Router **Headline**","subtitle":"Sub","caption":"Router caption"}',
-            "router",
+        lambda: SimpleNamespace(
+            enabled=True,
+            base_url="http://gw.internal:8097/v1",
+            api_key="gw-secret",
+            model="FlashFast",
+            discussion_model="FlashFast",
         ),
     )
+
+    if recovery_mode == "codex":
+        codex_mock = MagicMock(return_value=valid_json)
+        agy_mock = MagicMock(side_effect=AssertionError("AGY must not run when Codex succeeds"))
+        gen_cap_mock = MagicMock(side_effect=AssertionError("Emergency must not run when Codex succeeds"))
+        expected_outcome, expected_provider = "success", "codex"
+        expected_success, expected_recovered, expected_warnings = 1, 0, 1
+    elif recovery_mode == "agy":
+        codex_mock = MagicMock(side_effect=TimeoutError("codex timeout"))
+        agy_mock = MagicMock(return_value=valid_json)
+        gen_cap_mock = MagicMock(side_effect=AssertionError("Emergency must not run when AGY recovers"))
+        expected_outcome, expected_provider = "recovered", "agy"
+        expected_success, expected_recovered, expected_warnings = 0, 1, 2
+    else:
+        codex_mock = MagicMock(side_effect=TimeoutError("codex timeout"))
+        agy_mock = MagicMock(
+            side_effect=ai_caption.AgyOnlyUnavailable("agy_only_unsupported", "AGY unsupported")
+        )
+        gen_cap_mock = MagicMock(return_value=(valid_json, "router"))
+        expected_outcome, expected_provider = "success", "router"
+        expected_success, expected_recovered, expected_warnings = 1, 0, 1
+
+    monkeypatch.setattr(ai_caption, "call_router_model", codex_mock)
+    monkeypatch.setattr(ai_caption, "call_agy_only", agy_mock)
+    monkeypatch.setattr(news_copywriter, "generate_caption", gen_cap_mock)
 
     parsed, provider = news_copywriter._generate_news_with_fallback(
         "prompt",
@@ -147,6 +181,18 @@ def test_stb_failure_with_router_fallback_is_nonterminal_and_scores_once(db_sess
 
     assert parsed[2] == "Router **Headline**"
     assert provider == "router"
+    codex_mock.assert_called_once()
+    if recovery_mode == "codex":
+        agy_mock.assert_not_called()
+        gen_cap_mock.assert_not_called()
+    elif recovery_mode == "agy":
+        agy_mock.assert_called_once()
+        gen_cap_mock.assert_not_called()
+    else:
+        agy_mock.assert_called_once()
+        gen_cap_mock.assert_called_once()
+        assert gen_cap_mock.call_args.kwargs["skip_codex"] is True
+        assert gen_cap_mock.call_args.kwargs["bypass_agy"] is True
 
     events = session.query(AICopyEvent).order_by(AICopyEvent.id.asc()).all()
     assert len(events) == 2
@@ -155,26 +201,25 @@ def test_stb_failure_with_router_fallback_is_nonterminal_and_scores_once(db_sess
     assert events[0].final_provider is None
     assert events[0].error_message == "busy"
     assert events[1].context == "news_copy"
-    assert events[1].outcome == "success"
-    assert events[1].final_provider == "router"
+    assert events[1].outcome == expected_outcome
+    assert events[1].final_provider == expected_provider
 
     # /logs: STB fallback is a nonterminal warning, not an error, and AI stats score only the final result
     logs_res = client.get("/logs?category=all")
     assert logs_res.status_code == 200
     logs_data = logs_res.json()
     assert logs_data["error_count"] == 0
-    assert logs_data["warning_count"] == 1
+    assert logs_data["warning_count"] == expected_warnings
     assert logs_data["ai_stats"] == {
         "total": 1,
-        "success": 1,
-        "recovered": 0,
+        "success": expected_success,
+        "recovered": expected_recovered,
         "failed": 0,
         "success_rate": 100.0,
     }
-    assert len(logs_data["logs"]) == 1
-    warn_entry = logs_data["logs"][0]
+    assert len(logs_data["logs"]) == expected_warnings
+    warn_entry = next(item for item in logs_data["logs"] if item["type"] == "stb_fallback")
     assert warn_entry["category"] == "ai"
-    assert warn_entry["type"] == "stb_fallback"
     assert warn_entry["severity"] == "warning"
     assert warn_entry["entry_kind"] == "ai"
     assert warn_entry["entry_id"] == events[0].id
@@ -183,14 +228,18 @@ def test_stb_failure_with_router_fallback_is_nonterminal_and_scores_once(db_sess
     assert "busy" in warn_entry["message"].lower()
     assert "no post was lost" not in warn_entry["message"].lower()
     assert "succeeded" not in warn_entry["message"].lower()
+    if recovery_mode == "agy":
+        rec_entry = next(item for item in logs_data["logs"] if item["type"] == "ai_recovered")
+        assert rec_entry["severity"] == "warning"
+        assert "agy" in rec_entry["message"].lower()
 
     # /dashboard/stats: excludes outcome=="fallback" from denominator and failure counts
     dash_res = client.get("/dashboard/stats")
     assert dash_res.status_code == 200
     assert dash_res.json()["ai_stats"] == {
         "total": 1,
-        "success": 1,
-        "recovered": 0,
+        "success": expected_success,
+        "recovered": expected_recovered,
         "failed": 0,
         "success_rate": 100.0,
     }
@@ -210,11 +259,11 @@ def test_stb_failure_with_router_fallback_is_nonterminal_and_scores_once(db_sess
 
     logs_after_fail = client.get("/logs?category=ai").json()
     assert logs_after_fail["error_count"] == 1
-    assert logs_after_fail["warning_count"] == 1
+    assert logs_after_fail["warning_count"] == expected_warnings
     assert logs_after_fail["ai_stats"] == {
         "total": 2,
-        "success": 1,
-        "recovered": 0,
+        "success": expected_success,
+        "recovered": expected_recovered,
         "failed": 1,
         "success_rate": 50.0,
     }
@@ -225,8 +274,8 @@ def test_stb_failure_with_router_fallback_is_nonterminal_and_scores_once(db_sess
     dash_after_fail = client.get("/dashboard/stats").json()
     assert dash_after_fail["ai_stats"] == {
         "total": 2,
-        "success": 1,
-        "recovered": 0,
+        "success": expected_success,
+        "recovered": expected_recovered,
         "failed": 1,
         "success_rate": 50.0,
     }
@@ -235,7 +284,7 @@ def test_stb_failure_with_router_fallback_is_nonterminal_and_scores_once(db_sess
     handled_res = client.post("/logs/handled", json={"entry_kind": "ai", "entry_id": events[0].id})
     assert handled_res.status_code == 200
     logs_after_handle = client.get("/logs?category=ai").json()
-    assert logs_after_handle["warning_count"] == 0
+    assert logs_after_handle["warning_count"] == expected_warnings - 1
     assert logs_after_handle["error_count"] == 1
 
 

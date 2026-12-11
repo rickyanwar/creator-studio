@@ -8,6 +8,7 @@ Failover logic (from spec §7.D):
 import logging
 from typing import Literal
 
+import httpx
 import redis as _redis
 
 from app.config import get_settings
@@ -238,6 +239,104 @@ ROUTER_MODEL_FALLBACKS = [
 
 _ROUTER_TIMEOUT_S = 75.0
 _ROUTER_TEMPERATURE = 0.7
+_AGY_STATUS_TIMEOUT_S = 3.0
+_AGY_ALLOWED_SCHEMES = frozenset({"http", "https"})
+
+
+class AgyOnlyUnavailable(RuntimeError):
+    """Safe coarse error raised when AGY-only execution is unavailable or rejected."""
+
+    def __init__(self, kind: str, reason: str = "") -> None:
+        self.kind = kind
+        self.reason = reason or kind
+        super().__init__(self.reason)
+
+
+def classify_router_error(exc: Exception, *, prefix: str = "router") -> str:
+    """Translate router/SDK transport exceptions into safe coarse error codes."""
+    import openai  # type: ignore
+
+    if isinstance(exc, (TimeoutError, httpx.TimeoutException, openai.APITimeoutError)):
+        return f"{prefix}_timeout"
+    status_code = getattr(exc, "status_code", None)
+    if status_code == 429 or isinstance(exc, openai.RateLimitError):
+        return f"{prefix}_rate_limited"
+    if status_code in (401, 403) or isinstance(exc, (openai.AuthenticationError, openai.PermissionDeniedError)):
+        return f"{prefix}_auth_error"
+    if isinstance(status_code, int) and 100 <= status_code <= 599:
+        return f"{prefix}_http_{status_code}"
+    if isinstance(exc, (openai.APIConnectionError, httpx.RequestError, ConnectionError, OSError)):
+        return f"{prefix}_unavailable"
+    if isinstance(exc, RuntimeError) and "empty response" in str(exc).lower():
+        return f"{prefix}_empty_response"
+    return f"{prefix}_error"
+
+
+def _agy_status_url(base_url: str) -> str:
+    """Derive and validate the AGY Gateway GET /status URL from cfg.base_url."""
+    candidate = (base_url or "").strip()
+    if not candidate:
+        raise AgyOnlyUnavailable("agy_unconfigured", "AGY gateway base URL is not configured")
+    if any(ch.isspace() or ord(ch) < 32 for ch in candidate) or "?" in candidate or "#" in candidate:
+        raise AgyOnlyUnavailable("agy_invalid_url", "AGY gateway base URL is invalid")
+    try:
+        parsed = httpx.URL(candidate)
+    except httpx.InvalidURL:
+        raise AgyOnlyUnavailable("agy_invalid_url", "AGY gateway base URL is invalid") from None
+
+    if (
+        parsed.scheme not in _AGY_ALLOWED_SCHEMES
+        or not parsed.host
+        or parsed.userinfo
+        or "@" in parsed.netloc.decode("ascii", "ignore")
+        or parsed.query
+        or parsed.fragment
+        or "//" in parsed.path
+    ):
+        raise AgyOnlyUnavailable("agy_invalid_url", "AGY gateway base URL is invalid")
+
+    clean_path = parsed.path.rstrip("/")
+    if clean_path == "":
+        status_path = "/status"
+    elif clean_path == "/v1" or clean_path.endswith("/v1"):
+        status_path = f"{clean_path[:-3]}/status"
+    else:
+        status_path = f"{clean_path}/status"
+    return str(parsed.copy_with(path=status_path, query=None, fragment=None))
+
+
+def _probe_agy_only_supported(status_url: str, secret: str) -> None:
+    """Verify the gateway advertises agy_only_supported=true via GET /status."""
+    headers = {"Authorization": f"Bearer {secret}"} if secret else {}
+    timeout = httpx.Timeout(_AGY_STATUS_TIMEOUT_S, connect=2.0, read=_AGY_STATUS_TIMEOUT_S)
+    try:
+        with httpx.Client(timeout=timeout, follow_redirects=False, trust_env=False) as client:
+            resp = client.get(status_url, headers=headers)
+    except httpx.TimeoutException:
+        raise AgyOnlyUnavailable("agy_status_timeout", "AGY gateway status probe timed out") from None
+    except httpx.InvalidURL:
+        raise AgyOnlyUnavailable("agy_invalid_url", "AGY gateway status URL is invalid") from None
+    except UnicodeEncodeError:
+        raise AgyOnlyUnavailable("agy_invalid_credentials", "AGY gateway credentials are invalid") from None
+    except httpx.RequestError:
+        raise AgyOnlyUnavailable("agy_status_unavailable", "AGY gateway status probe failed") from None
+
+    if 300 <= resp.status_code < 400:
+        raise AgyOnlyUnavailable("agy_status_redirect", f"AGY gateway status probe returned HTTP {resp.status_code}")
+    if resp.status_code != 200:
+        raise AgyOnlyUnavailable(
+            f"agy_status_http_{resp.status_code}",
+            f"AGY gateway status probe returned HTTP {resp.status_code}",
+        )
+
+    try:
+        payload = resp.json()
+    except ValueError:
+        raise AgyOnlyUnavailable("agy_status_malformed", "AGY gateway status returned invalid JSON") from None
+    if not isinstance(payload, dict):
+        raise AgyOnlyUnavailable("agy_status_malformed", "AGY gateway status returned malformed payload")
+    if payload.get("agy_only_supported") is not True:
+        raise AgyOnlyUnavailable("agy_only_unsupported", "AGY gateway does not advertise agy_only_supported")
 
 
 def _call_router(
@@ -245,6 +344,7 @@ def _call_router(
     timeout: float = _ROUTER_TIMEOUT_S, temperature: float = _ROUTER_TEMPERATURE,
     *,
     bypass_agy: bool = False,
+    agy_only: bool = False,
 ) -> str:
     """`timeout`/`temperature` default to what every text mode has always
     used; Mode 7's highlight search overrides them (a 30k-120k-char
@@ -287,10 +387,26 @@ def _call_router(
         "temperature": temperature,
         "timeout": timeout,
     }
-    if bypass_agy:
+    if agy_only:
+        create_kwargs["extra_headers"] = {"X-Agy-Only": "1"}
+    elif bypass_agy:
         create_kwargs["extra_headers"] = {"X-Agy-Bypass": "1"}
     completion = client.chat.completions.create(**create_kwargs)
-    text = (completion.choices[0].message.content or "").strip()
+    if agy_only:
+        response_model = getattr(completion, "model", None)
+        if (
+            not isinstance(response_model, str)
+            or not response_model.startswith("agy/")
+            or not response_model[4:].strip()
+        ):
+            raise AgyOnlyUnavailable(
+                "agy_invalid_response_model",
+                "AGY-only response did not come from an agy/ model",
+            )
+    choices = getattr(completion, "choices", None)
+    if not choices:
+        raise RuntimeError("empty response from 9Router")
+    text = (choices[0].message.content or "").strip()
     if not text:
         raise RuntimeError("empty response from 9Router")
     return text
@@ -307,6 +423,43 @@ def call_router_model(
     return _call_router(
         prompt, model=model, timeout=timeout, temperature=temperature, bypass_agy=bypass_agy,
     )
+
+
+def call_agy_only(
+    prompt: str,
+    timeout: float = _ROUTER_TIMEOUT_S,
+    temperature: float = _ROUTER_TEMPERATURE,
+) -> str:
+    """Execute one strict AGY-only completion after confirming capability via GET /status."""
+    from app.services.nine_router import get_nine_router_config
+
+    cfg = get_nine_router_config()
+    status_url = _agy_status_url(getattr(cfg, "base_url", "") or "")
+    model_id = (getattr(cfg, "model", "") or "").strip()
+    if not model_id:
+        raise AgyOnlyUnavailable("agy_unconfigured", "AGY model is not configured")
+    secret = (getattr(cfg, "api_key", "") or "").strip()
+    if secret:
+        try:
+            secret.encode("ascii")
+        except UnicodeEncodeError:
+            raise AgyOnlyUnavailable("agy_invalid_credentials", "AGY gateway credentials are invalid") from None
+
+    _probe_agy_only_supported(status_url, secret)
+
+    try:
+        return _call_router(
+            prompt,
+            model=model_id,
+            timeout=timeout,
+            temperature=temperature,
+            agy_only=True,
+        )
+    except AgyOnlyUnavailable:
+        raise
+    except Exception as exc:
+        kind = classify_router_error(exc, prefix="agy")
+        raise AgyOnlyUnavailable(kind, f"AGY-only completion failed ({kind})") from None
 
 
 def _call_gemini(prompt: str) -> str:
@@ -361,6 +514,7 @@ def _call_groq(prompt: str) -> str:
 def generate_caption(
     prompt: str, force_provider: AIProviderName | None = None, preferred_router_model: str | None = None,
     bypass_agy: bool = False,
+    skip_codex: bool = False,
 ) -> tuple[str, AIProviderName]:
     """
     Generate a caption. Returns (caption_text, provider_used).
@@ -400,6 +554,11 @@ def generate_caption(
         models_to_try = [None, *ROUTER_MODEL_FALLBACKS]
         if preferred_router_model and not preferred_router_model.startswith("cx/"):
             models_to_try.insert(0, preferred_router_model)
+        if skip_codex:
+            models_to_try = [
+                model for model in models_to_try
+                if not (model or default_model).startswith("cx/")
+            ]
 
         # Health is advisory and fail-open. Keep the original chain as a
         # safety net when every configured model is marked dead.
