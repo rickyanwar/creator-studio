@@ -244,6 +244,20 @@ IF "type" is "quote":
 OUTPUT: only a raw JSON object {{"type": "news|quote", "is_breaking": true|false, "title": "...", "subtitle": "...", "caption": "..."}} — no markdown fences, no explanation."""
 
 
+def _normalize_news_copy_data(data: dict, *, raw_preview: str = "") -> tuple[str, bool, str, str, str]:
+    """Normalize a parsed Mode 2 JSON dict into (category, is_breaking, title, subtitle, caption)."""
+    category = str(data.get("type") or "news").strip().lower()
+    if category not in ("news", "quote"):
+        category = "news"
+    is_breaking = bool(data.get("is_breaking") is True)
+    title = str(data.get("title") or "").strip()
+    subtitle = str(data.get("subtitle") or "").strip()
+    caption = str(data.get("caption") or "").strip()
+    if not title or not caption:
+        raise ValueError(f"AI output missing title/caption: {raw_preview!r}")
+    return category, is_breaking, title, subtitle, caption
+
+
 def _parse_news_copy(raw: str) -> tuple[str, bool, str, str, str]:
     """Parse the model's JSON output, tolerating markdown fences and stray text.
     Returns (category, is_breaking, title, subtitle, caption); subtitle may be empty."""
@@ -253,16 +267,7 @@ def _parse_news_copy(raw: str) -> tuple[str, bool, str, str, str]:
     if not match:
         raise ValueError(f"no JSON object in AI output: {raw[:200]!r}")
     data = json.loads(match.group(0), strict=False)
-    category = str(data.get("type") or "news").strip().lower()
-    if category not in ("news", "quote"):
-        category = "news"
-    is_breaking = bool(data.get("is_breaking") is True)
-    title = str(data.get("title") or "").strip()
-    subtitle = str(data.get("subtitle") or "").strip()
-    caption = str(data.get("caption") or "").strip()
-    if not title or not caption:
-        raise ValueError(f"AI output missing title/caption: {raw[:200]!r}")
-    return category, is_breaking, title, subtitle, caption
+    return _normalize_news_copy_data(data, raw_preview=raw[:200])
 
 
 # ── Mode 4: Discussion / hot-take cards ──────────────────────────────────────
@@ -791,6 +796,74 @@ def _session_for(*objs):
 
 
 _STB_NEWS_CONTEXTS = ("news_copy", "news_copy_retry")
+_JSON_OPEN_RE = re.compile(r"[{\[]")
+_MODE2_COPY_KEYS = frozenset({"type", "is_breaking", "title", "subtitle", "caption"})
+_TEMPLATE_ELLIPSIS_RE = re.compile(r"\.{2,}|…+")
+
+
+class _StbParseDiagnostic(ValueError):
+    """Sanitized STB parse failure carrying only a fixed category code."""
+
+
+def _is_valid_mode2_candidate(obj: object) -> bool:
+    """Return True when obj is a complete Mode 2 dict with concrete fields."""
+    if not isinstance(obj, dict) or not _MODE2_COPY_KEYS.issubset(obj.keys()):
+        return False
+    category = obj["type"]
+    if not isinstance(category, str) or category.strip().lower() not in ("news", "quote"):
+        return False
+    if not isinstance(obj["is_breaking"], bool):
+        return False
+    fields = (obj["title"], obj["subtitle"], obj["caption"])
+    if not all(isinstance(f, str) for f in fields):
+        return False
+    if not obj["title"].strip() or not obj["caption"].strip():
+        return False
+    return not any(_TEMPLATE_ELLIPSIS_RE.fullmatch(f.strip()) for f in fields if f.strip())
+
+
+def _looks_like_structured_json(text: str, pos: int, decode_exc: json.JSONDecodeError) -> bool:
+    """Return True when a failed raw_decode looks like malformed JSON rather than prose braces."""
+    rest = text[pos + 1 :].lstrip()
+    if text[pos] == "{":
+        return rest.startswith('"')
+    return rest[:1] in ("{", "[", '"') or (decode_exc.pos > pos + 1 and "," in text[pos : decode_exc.pos])
+
+
+def _recover_stb_news_copy(raw: str) -> tuple[str, bool, str, str, str]:
+    """Narrow STB-only recovery of one complete top-level Mode 2 JSON object."""
+    if not isinstance(raw, str):
+        raise _StbParseDiagnostic("missing_object")
+    decoder = json.JSONDecoder(strict=False)
+    candidate: dict | None = None
+    saw_candidate_like = False
+    index = 0
+
+    while match := _JSON_OPEN_RE.search(raw, index):
+        pos = match.start()
+        try:
+            obj, end = decoder.raw_decode(raw, pos)
+        except RecursionError:
+            raise _StbParseDiagnostic("json_syntax") from None
+        except json.JSONDecodeError as exc:
+            if _looks_like_structured_json(raw, pos, exc):
+                raise _StbParseDiagnostic("json_syntax") from None
+            index = pos + 1
+            continue
+        index = end
+        if isinstance(obj, dict):
+            if _is_valid_mode2_candidate(obj):
+                if candidate is not None:
+                    raise _StbParseDiagnostic("ambiguous_candidates")
+                candidate = obj
+            elif len(_MODE2_COPY_KEYS & obj.keys()) >= 2:
+                saw_candidate_like = True
+
+    if candidate is not None:
+        return _normalize_news_copy_data(candidate)
+    if saw_candidate_like:
+        raise _StbParseDiagnostic("invalid_fields")
+    raise _StbParseDiagnostic("missing_object")
 
 
 def _try_stb(
@@ -807,8 +880,21 @@ def _try_stb(
     start = time.monotonic()
     try:
         raw = generate_stb_copy(endpoint, prompt)
-        result = parse_fn(raw)
+        try:
+            result = parse_fn(raw)
+        except (ValueError, TypeError, AttributeError):
+            if parse_fn is not _parse_news_copy:
+                raise
+            result = _recover_stb_news_copy(raw)
     except (StbCopywriterUnavailable, ValueError, TypeError, AttributeError) as exc:
+        if isinstance(exc, _StbParseDiagnostic):
+            logger.warning(
+                "STB news copy parse failed (context=%s, fanpage_id=%s, article_id=%s, category=%s)",
+                event.get("context"),
+                event.get("fanpage_id"),
+                event.get("article_id"),
+                str(exc),
+            )
         reason = (
             (getattr(exc, "kind", None) or "stb_unavailable")
             if isinstance(exc, StbCopywriterUnavailable)

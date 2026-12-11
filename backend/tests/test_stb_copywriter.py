@@ -1044,3 +1044,136 @@ def test_pilot_telemetry_persists_codex_and_agy_providers_in_sqlite(sqlite_sessi
         ("news_copy_stb", "fallback", None),
         ("news_copy", "recovered", "agy"),
     ]
+
+
+_RECOVERED_COPY_JSON = (
+    '{"type":"news","is_breaking":false,"title":"**Headline**",'
+    '"subtitle":"Supporting line",'
+    '"caption":"First paragraph.\\n\\nActual {brace} and \\"verbatim quote\\"."}'
+)
+_RECOVERED_COPY_TUPLE = (
+    "news",
+    False,
+    "**Headline**",
+    "Supporting line",
+    'First paragraph.\n\nActual {brace} and "verbatim quote".',
+)
+
+
+_RECOVERED_COPY_RAW_NL_JSON = _RECOVERED_COPY_JSON.replace("First paragraph.\\n\\n", "First line.\n")
+
+
+@pytest.mark.parametrize(
+    "raw_reply",
+    [
+        f"Format {{metadata}}.\n<answer>{_RECOVERED_COPY_JSON}</answer>\nNotes {{end}}",
+        f'{{"debug":true}}\n```json\n{_RECOVERED_COPY_JSON}\n```',
+        f"<answer>\n{_RECOVERED_COPY_RAW_NL_JSON}\n</answer>",
+    ],
+)
+def test_stb_recovers_single_top_level_copy_from_wrappers_and_noise(pilot_env, raw_reply):
+    pilot_env.gen_stb.return_value = raw_reply
+
+    parsed, provider = news_copywriter._generate_news_with_fallback(
+        "prompt", None, fanpage=pilot_env.fp, article=pilot_env.art, context="news_copy",
+        endpoint=pilot_env.gptcli_ep, thread="news-copy-motogp",
+    )
+
+    expected = (
+        _RECOVERED_COPY_TUPLE
+        if "First paragraph" in raw_reply
+        else (*_RECOVERED_COPY_TUPLE[:4], 'First line.\nActual {brace} and "verbatim quote".')
+    )
+    assert (parsed, provider) == (expected, None)
+    pilot_env.gen_stb.assert_called_once()
+    for fallback_mock in (pilot_env.codex, pilot_env.agy, pilot_env.chatgpt, pilot_env.router):
+        fallback_mock.assert_not_called()
+    stb_event = pilot_env.events.call_args.kwargs
+    assert (stb_event["context"], stb_event["outcome"], stb_event["final_provider"], stb_event["error_message"]) == (
+        "news_copy_stb", "success", "stb", None,
+    )
+
+
+@pytest.mark.parametrize(
+    ("bad_reply", "expected_category"),
+    [
+        # Incomplete / truncated payload and incomplete recovered fields
+        (
+            'Format {metadata}.\n<answer>{"type":"news","is_breaking":false,"title":"**Headline**","subtitle":"Sub","caption":"SECRET_TRUNCATED',
+            "json_syntax",
+        ),
+        ('{"debug":true}\n{"type":"news","is_breaking":false,"title":"SECRET_ONLY_TITLE"}', "invalid_fields"),
+        # Ambiguous two complete news copies
+        (f"{_RECOVERED_COPY_JSON}\n{_RECOVERED_COPY_JSON}", "ambiguous_candidates"),
+        # Nested copy in structured object/array (surrounding noise exercises recovery)
+        (f'{{"result":{_RECOVERED_COPY_JSON}}}', "missing_object"),
+        (f'Format {{metadata}}.\n[{_RECOVERED_COPY_JSON}]', "missing_object"),
+        (f'[{{"meta":1}},{_RECOVERED_COPY_JSON},{{"broken":', "json_syntax"),
+        ("Format {metadata}.\n" + "[" * 1500 + "0" + "]" * 1500, "json_syntax"),
+        # Schema echoes (syntax-broken true|false and surrounded ellipsis fields)
+        ('{"type":"news|quote","is_breaking":true|false,"title":"...","subtitle":"...","caption":"..."}', "json_syntax"),
+        ('Format {metadata}.\n{"type":"news|quote","is_breaking":false,"title":"...","subtitle":"...","caption":"..."}', "invalid_fields"),
+        # Prose-only output
+        ("Sorry, SECRET_PROSE_ONLY_LEAK cannot generate JSON right now.", "missing_object"),
+    ],
+)
+def test_stb_rejects_ambiguous_nested_truncated_or_schema_echo_with_sanitized_log(
+    pilot_env, caplog, bad_reply, expected_category,
+):
+    secret_prompt = "PROMPT_SECRET_ARTICLE_CONTENT_DO_NOT_LOG"
+    pilot_env.gen_stb.return_value = bad_reply
+    pilot_env.codex.side_effect = TimeoutError("codex timeout")
+
+    with caplog.at_level(logging.WARNING, logger="app.services.news_copywriter"):
+        parsed, provider = news_copywriter._generate_news_with_fallback(
+            secret_prompt, None, fanpage=pilot_env.fp, article=pilot_env.art, context="news_copy",
+            endpoint=pilot_env.gptcli_ep, thread="news-copy-motogp",
+        )
+
+    assert (parsed[2], provider) == ("AGY title", "router")
+    pilot_env.gen_stb.assert_called_once()
+    pilot_env.codex.assert_called_once_with(secret_prompt, nine_router.CODEX_FALLBACK_MODEL, bypass_agy=True)
+    pilot_env.agy.assert_called_once_with(secret_prompt)
+    pilot_env.chatgpt.assert_not_called()
+    pilot_env.router.assert_not_called()
+
+    stb_event = pilot_env.events.call_args_list[0].kwargs
+    assert (stb_event["context"], stb_event["outcome"], stb_event["error_message"]) == (
+        "news_copy_stb", "fallback", "invalid_news_copy",
+    )
+
+    stb_logs = [rec.getMessage() for rec in caplog.records if "STB news copy parse failed" in rec.getMessage()]
+    assert len(stb_logs) == 1
+    diag_msg = stb_logs[0]
+    assert f"category={expected_category}" in diag_msg
+    for forbidden in ("SECRET_", "PROMPT_SECRET", "Marc Marquez dominates", "no JSON object", "AI output missing", "Expecting", "JSONDecodeError"):
+        assert forbidden not in diag_msg
+
+
+def test_stb_custom_parse_fn_and_fallback_parsers_unchanged(pilot_env, caplog):
+    def custom_parser(raw: str):
+        if raw.startswith("CUSTOM:"):
+            return {"raw": raw}
+        raise ValueError("bad custom payload")
+
+    pilot_env.gen_stb.return_value = _RECOVERED_COPY_JSON
+    pilot_env.codex.return_value = "CUSTOM:codex"
+    with caplog.at_level(logging.WARNING, logger="app.services.news_copywriter"):
+        parsed, provider = news_copywriter._generate_news_with_fallback(
+            "prompt", None, fanpage=pilot_env.fp, article=pilot_env.art, context="news_copy",
+            endpoint=pilot_env.gptcli_ep, thread="news-copy-motogp",
+            parse_fn=custom_parser, invalid_output_reason="invalid_custom_copy",
+        )
+    assert (parsed, provider) == ({"raw": "CUSTOM:codex"}, "router")
+    assert pilot_env.events.call_args_list[0].kwargs["error_message"] == "invalid_custom_copy"
+    assert not any("STB news copy parse failed" in r.getMessage() for r in caplog.records)
+
+    # Fallback providers keep legacy _parse_news_copy (no STB recovery on Codex)
+    pilot_env.gen_stb.return_value = "prose only"
+    pilot_env.codex.return_value = f"Format {{metadata}}.\n{_RECOVERED_COPY_JSON}\nNotes {{end}}"
+    pilot_env.agy.return_value = '{"title":"AGY legacy","caption":"AGY legacy cap"}'
+    parsed, provider = news_copywriter._generate_news_with_fallback(
+        "prompt", None, fanpage=pilot_env.fp, article=pilot_env.art, context="news_copy",
+        endpoint=pilot_env.gptcli_ep, thread="news-copy-motogp",
+    )
+    assert (parsed, provider) == (("news", False, "AGY legacy", "", "AGY legacy cap"), "router")
