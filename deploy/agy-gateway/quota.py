@@ -29,9 +29,34 @@ _BANNED_MARKERS = (
     "not eligible",
 )
 
-_QUOTA_MARKERS = (
-    "resource_exhausted",
+_EXPLICIT_QUOTA_MARKERS = (
     "exhausted your quota",
+    "quota exhausted",
+    "insufficient_quota",
+    "insufficient quota",
+    "quota depleted",
+    "out of quota",
+)
+_EXPLICIT_QUOTA_RE = re.compile(
+    r"\b(?:"
+    r"(?:account|daily|weekly|five[- ]hour|5[- ]hour)\s+quota\s+(?:reached|exceeded|exhausted|depleted)"
+    r"|quota\s+(?:has\s+been\s+)?(?:exhausted|depleted)"
+    r"|quota\s+(?:exceeded|reached)\s+for\s+(?:today|the\s+day|this\s+week)"
+    r"|exhausted\s+(?:your\s+)?(?:(?:account|daily|weekly|five[- ]hour|5[- ]hour)\s+)?quota"
+    r")\b",
+    re.IGNORECASE,
+)
+_TRANSIENT_RATE_LIMIT_RE = re.compile(
+    r"\b(?:"
+    r"quota[_\s]+metric"
+    r"|(?:requests?|tokens?|req|tok)\s*(?:per|/)\s*(?:sec(?:ond)?|min(?:ute)?)"
+    r"|per[- ](?:sec(?:ond)?|min(?:ute)?)"
+    r"|rpm|tpm|rps|tps"
+    r")\b",
+    re.IGNORECASE,
+)
+_RATE_LIMIT_MARKERS = (
+    "resource_exhausted",
     "quota",
     "rate limit",
     "too many requests",
@@ -160,8 +185,17 @@ def parse_usage(text: str, *, now: float) -> QuotaSnapshot | None:
     )
 
 
-_FAILURE_TEXT_FIELDS = ("error", "message", "detail", "status", "response")
-_NESTED_ERROR_TEXT_FIELDS = ("message", "status")
+_FAILURE_TEXT_FIELDS = ("error", "message", "detail", "status", "reason", "type")
+_FAILURE_CODE_FIELDS = (
+    "code",
+    "status",
+    "status_code",
+    "statusCode",
+    "http_status",
+    "httpStatus",
+)
+_NESTED_ERROR_CONTAINERS = ("error", "detail")
+_MAX_FAILURE_JSON_DEPTH = 3
 
 
 def _parse_json_object(stdout: str) -> dict | None:
@@ -175,25 +209,55 @@ def _parse_json_object(stdout: str) -> dict | None:
     return data if isinstance(data, dict) else None
 
 
+def _collect_failure_fields(
+    obj: dict,
+    parts: list[str],
+    *,
+    include_response: bool,
+    depth: int = 0,
+) -> None:
+    for key in _FAILURE_TEXT_FIELDS:
+        val = obj.get(key)
+        if isinstance(val, str) and val.strip():
+            parts.append(val)
+    if include_response:
+        resp_val = obj.get("response")
+        if isinstance(resp_val, str) and resp_val.strip():
+            parts.append(resp_val)
+    for key in _FAILURE_CODE_FIELDS:
+        val = obj.get(key)
+        if isinstance(val, int) and not isinstance(val, bool) and val == 429:
+            parts.append("code: 429")
+        elif isinstance(val, str):
+            norm = val.strip()
+            if norm == "429":
+                parts.append("code: 429")
+            elif key == "code" and norm.lower() == "insufficient_quota":
+                parts.append("insufficient_quota")
+    if depth >= _MAX_FAILURE_JSON_DEPTH:
+        return
+    for nested_key in _NESTED_ERROR_CONTAINERS:
+        nested = obj.get(nested_key)
+        if isinstance(nested, dict):
+            _collect_failure_fields(
+                nested,
+                parts,
+                include_response=False,
+                depth=depth + 1,
+            )
+
+
 def _extract_failure_stdout(stdout: str, data: dict | None) -> str:
     if data is None:
         return stdout or ""
     parts: list[str] = []
-    for key in _FAILURE_TEXT_FIELDS:
-        val = data.get(key)
-        if isinstance(val, str):
-            parts.append(val)
-    err_val = data.get("error")
-    if isinstance(err_val, dict):
-        for nested_key in _NESTED_ERROR_TEXT_FIELDS:
-            nested_val = err_val.get(nested_key)
-            if isinstance(nested_val, str):
-                parts.append(nested_val)
+    include_response = data.get("status") != "SUCCESS"
+    _collect_failure_fields(data, parts, include_response=include_response)
     return "\n".join(parts)
 
 
 def classify_failure(exit_code: int | None, stdout: str, stderr: str) -> str:
-    """Classify a failed `agy` invocation as 'banned', 'quota', or 'error'.
+    """Classify a failed `agy` invocation as 'banned', 'quota', 'rate_limit', or 'error'.
 
     Caller contract: this function must ONLY be called on failures (i.e. when
     `exit_code != 0` or the JSON `status` is not `"SUCCESS"`). Normal model output
@@ -211,8 +275,14 @@ def classify_failure(exit_code: int | None, stdout: str, stderr: str) -> str:
         marker in combined for marker in _BANNED_MARKERS
     ):
         return "banned"
-    if _QUOTA_STATUS_RE.search(combined) or any(
-        marker in combined for marker in _QUOTA_MARKERS
+    if _TRANSIENT_RATE_LIMIT_RE.search(combined):
+        return "rate_limit"
+    if _EXPLICIT_QUOTA_RE.search(combined) or any(
+        marker in combined for marker in _EXPLICIT_QUOTA_MARKERS
     ):
         return "quota"
+    if _QUOTA_STATUS_RE.search(combined) or any(
+        marker in combined for marker in _RATE_LIMIT_MARKERS
+    ):
+        return "rate_limit"
     return "error"

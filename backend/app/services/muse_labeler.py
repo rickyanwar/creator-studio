@@ -209,7 +209,16 @@ def merge_label_attributes(existing: dict | None, labelled: dict) -> dict:
     return merged
 
 
+def _is_agy_labeler_active(db) -> bool:
+    from app.models.settings import Settings
+
+    row = db.query(Settings).filter_by(id=1).first()
+    return row is not None and getattr(row, "gallery_new_labeler", None) == "agy"
+
+
 def claim_images(db, limit: int, worker: str, client=None, label: str | None = None) -> list[dict]:
+    if _is_agy_labeler_active(db):
+        return []
     client = client or redis_client()
     if label is not None and label not in CLAIM_LABELS:
         raise ValueError(f"label must be one of {CLAIM_LABELS}")
@@ -254,6 +263,14 @@ def process_results(db, payload: dict, worker: str, client=None) -> dict:
     results = payload.get("results", [])
     if len(results) > 50:
         raise ValueError("results cannot contain more than 50 items")
+    if _is_agy_labeler_active(db):
+        skipped = []
+        for item in results:
+            image_id = item.get("id")
+            if image_id is not None:
+                release_lease(client, image_id, worker)
+            skipped.append(image_id)
+        return {"saved": 0, "failed": 0, "skipped": skipped, "errors": []}
     saved = failed = 0
     skipped, errors = [], []
     for item in results:

@@ -13,6 +13,11 @@ Owner plan: `PLAN.md` (decisions are final there). This page is how to run it.
 - **In-block queue wait (`AGY_QUEUE_WAIT_S=12`)**: inside an `agy` block, a request waits up to `AGY_QUEUE_WAIT_S` seconds for the account's `gap` or `busy` before going to 9Router.
 - **Everything else**: ineligible requests, `agy` failures/timeouts (`AGY_TIMEOUT_S=45`), or any other path/method are forwarded to 9Router (`AGY_UPSTREAM_BASE=http://127.0.0.1:20128`) with header `X-Engine: 9router`.
 
+- **Strict Gallery routing** applies when `gallery_new_labeler="agy"`. Studio verifies `agy_only_supported` on `GET /status` and sends `X-Agy-Only: 1` with `X-Agy-Wait-Gap: 1`.
+  - `X-Agy-Wait-Gap: 1` allows a wait for the inter-call gap up to `AGY_QUEUE_WAIT_S` (12 s by default). Busy accounts and scheduled rest return immediately.
+  - Temporary pacing, rate limits, error cooldowns, positive reserve floors, and scheduled rest leave photos pending for a later sweep. The photo's attempt count stays the same.
+  - An explicit CLI account-quota error records a persistent cooldown marker. For scheduling or cooldown refusals, the gateway returns `429` with `error.code="quota"` when every enabled, unbanned account has that active marker or a fresh usage snapshot showing zero remaining quota in an active window. Studio sends the same image to `cx/gpt-6-luna` once through 9Router on that exact quota response.
+  - Update the host gateway and deploy Studio before selecting `gallery_new_labeler="agy"`. Mode 2 uses the STB copywriter first and sends its own strict AGY fallback without the gap-wait header.
 - **Upstream-first models (`AGY_UPSTREAM_FIRST_MODELS`, comma list)**: these ids go to 9Router FIRST. The 9Router answer is returned when it is a success, or a 400/401/403/404/413/422 whose body does not look like a quota error. On 429, any 5xx, or an error body containing quota/rate-limit/exhausted/usage-limit/limit-reached/no-active-credentials/insufficient, the gateway logs `upstream_failed_<status>` and runs the normal agy path; when agy cannot serve either, the ORIGINAL 9Router answer is returned (logged `upstream_first_no_agy:<why>`, no second forward). The bypass header still wins. Production value since 2026-12-10: `cx/gpt-6.2-sol[1m]` (Mobilerun only; owner: Mobilerun on Codex, agy only when Codex quota is out).
 
 ## 3. Phone runner

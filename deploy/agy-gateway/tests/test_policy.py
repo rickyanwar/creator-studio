@@ -326,6 +326,222 @@ class TestErrorsQuotaBanned:
         assert pol2.status()["banned"] is True
         assert pol2.status()["banned_reason"] == st["banned_reason"]
 
+    def test_quota_cooldown_until_separate_from_error_cooldown_persists_and_expires(
+        self, tmp_path: Path
+    ):
+        clk = FakeClock()
+        state_path = tmp_path / "legacy.json"
+        # Old JSON without quota_cooldown_until restores safely with zero default
+        state_path.write_text(
+            json.dumps(
+                {
+                    "banned": False,
+                    "cooldown_until": clk.now + 300.0,
+                    "consecutive_errors": 2,
+                }
+            ),
+            encoding="utf-8",
+        )
+        pol = Policy(PolicyConfig(gap_min_s=1.0, gap_max_s=1.0), str(state_path), clock=clk, rng=random.Random(1))
+        assert pol.is_quota_exhausted() is False
+        assert pol.try_acquire() == (False, "cooldown")
+
+        # Null quota_cooldown_until in JSON also restores safely to 0.0
+        state_path.write_text(
+            json.dumps({"quota_cooldown_until": None, "cooldown_until": 0.0}),
+            encoding="utf-8",
+        )
+        pol = Policy(PolicyConfig(gap_min_s=1.0, gap_max_s=1.0), str(state_path), clock=clk, rng=random.Random(1))
+        assert pol.is_quota_exhausted() is False
+
+        # Error cooldowns do not set quota_cooldown_until
+        assert pol.try_acquire() == (True, "ok")
+        pol.release("error")
+        clk.advance(2.0)
+        assert pol.try_acquire() == (True, "ok")
+        pol.release("timeout")
+        assert pol.status()["cooldown_until"] == pytest.approx(clk.now + 120.0)
+        assert pol.is_quota_exhausted() is False
+        saved = json.loads(state_path.read_text(encoding="utf-8"))
+        assert saved["quota_cooldown_until"] == 0.0
+
+        # Confirmed runner quota uses active 5h reset, keeps longer quota window across reloads
+        clk.advance(121.0)
+        longer_reset = clk.now + 7200.0
+        pol.update_quota(
+            QuotaSnapshot(
+                five_hour_remaining_pct=20.0,
+                five_hour_reset_epoch=longer_reset,
+                weekly_remaining_pct=80.0,
+                weekly_reset_epoch=clk.now + 500000.0,
+                fetched_at=clk.now,
+            )
+        )
+        assert pol.try_acquire() == (True, "ok")
+        pol.release("quota")
+        assert pol.status()["cooldown_until"] == pytest.approx(longer_reset)
+        assert pol.is_quota_exhausted() is True
+        saved = json.loads(state_path.read_text(encoding="utf-8"))
+        assert saved["quota_cooldown_until"] == pytest.approx(longer_reset)
+
+        # Simulate a subsequent quota hit with shorter fallback: longer window is kept
+        pol.update_quota(
+            QuotaSnapshot(
+                five_hour_remaining_pct=20.0,
+                five_hour_reset_epoch=None,
+                weekly_remaining_pct=80.0,
+                weekly_reset_epoch=clk.now + 500000.0,
+                fetched_at=clk.now,
+            )
+        )
+        pol.release("quota")
+        saved = json.loads(state_path.read_text(encoding="utf-8"))
+        assert saved["quota_cooldown_until"] == pytest.approx(longer_reset)
+
+        # Reload after restart retains active marker until expiry
+        pol_reloaded = Policy(PolicyConfig(), str(state_path), clock=clk, rng=random.Random(1))
+        assert pol_reloaded.is_quota_exhausted() is True
+        clk.now = longer_reset - 1.0
+        assert pol_reloaded.is_quota_exhausted() is True
+        clk.now = longer_reset
+        assert pol_reloaded.is_quota_exhausted() is False
+
+    def test_rate_limit_sets_ordinary_cooldown_without_quota_evidence(self, tmp_path: Path):
+        pol, clk, state_path = _make_policy(tmp_path, gap_min_s=1.0, gap_max_s=1.0)
+        reset_epoch = clk.now + 2400.0
+        pol.update_quota(
+            QuotaSnapshot(
+                five_hour_remaining_pct=60.0,
+                five_hour_reset_epoch=reset_epoch,
+                weekly_remaining_pct=80.0,
+                weekly_reset_epoch=clk.now + 500000.0,
+                fetched_at=clk.now,
+            )
+        )
+        assert pol.try_acquire() == (True, "ok")
+        pol.release("rate_limit")
+
+        assert pol.status()["cooldown_until"] == pytest.approx(reset_epoch)
+        assert pol.status()["today"]["quota"] == 1
+        assert pol.try_acquire() == (False, "cooldown")
+        assert pol.is_quota_exhausted() is False
+        saved = json.loads(state_path.read_text(encoding="utf-8"))
+        assert saved["quota_cooldown_until"] == 0.0
+
+        # Fresh 0% snapshot independently proves quota even without persisted marker
+        pol.update_quota(
+            QuotaSnapshot(
+                five_hour_remaining_pct=0.0,
+                five_hour_reset_epoch=reset_epoch,
+                weekly_remaining_pct=80.0,
+                weekly_reset_epoch=clk.now + 500000.0,
+                fetched_at=clk.now,
+            )
+        )
+        assert pol.is_quota_exhausted() is True
+
+    def test_is_quota_exhausted_snapshot_and_non_quota_boundaries(self, tmp_path: Path):
+        pol, clk, _ = _make_policy(
+            tmp_path,
+            gap_min_s=10.0,
+            gap_max_s=10.0,
+            break_every_min=1,
+            break_every_max=1,
+            break_min_s=300.0,
+            break_max_s=300.0,
+        )
+        # Positive protected-floor reserve (5% < 10% floor) -> not exhausted
+        pol.update_quota(
+            QuotaSnapshot(
+                five_hour_remaining_pct=5.0,
+                five_hour_reset_epoch=clk.now + 1800.0,
+                weekly_remaining_pct=5.0,
+                weekly_reset_epoch=clk.now + 500000.0,
+                fetched_at=clk.now,
+            )
+        )
+        assert pol.availability() == (False, "five_hour_floor")
+        assert pol.is_quota_exhausted() is False
+
+        # Weekly pacing refusal with positive quota -> not exhausted
+        pol.update_quota(
+            QuotaSnapshot(
+                five_hour_remaining_pct=80.0,
+                five_hour_reset_epoch=clk.now + 1800.0,
+                weekly_remaining_pct=50.0,
+                weekly_reset_epoch=clk.now + 0.9 * 604800.0,
+                fetched_at=clk.now,
+            )
+        )
+        assert pol.availability() == (False, "weekly_pace")
+        assert pol.is_quota_exhausted() is False
+
+        # Fresh active five-hour <= 0 -> exhausted
+        pol.update_quota(
+            QuotaSnapshot(
+                five_hour_remaining_pct=0.0,
+                five_hour_reset_epoch=clk.now + 1800.0,
+                weekly_remaining_pct=80.0,
+                weekly_reset_epoch=clk.now + 500000.0,
+                fetched_at=clk.now,
+            )
+        )
+        assert pol.is_quota_exhausted() is True
+
+        # Expired five-hour reset -> not exhausted
+        clk.advance(1800.0)
+        assert pol.is_quota_exhausted() is False
+
+        # Fresh active five-hour <= 0 with None reset_epoch -> exhausted
+        pol.update_quota(
+            QuotaSnapshot(
+                five_hour_remaining_pct=0.0,
+                five_hour_reset_epoch=None,
+                weekly_remaining_pct=80.0,
+                weekly_reset_epoch=clk.now + 500000.0,
+                fetched_at=clk.now,
+            )
+        )
+        assert pol.is_quota_exhausted() is True
+
+        # Stale snapshot (> 3h) with 0% -> not exhausted
+        clk.advance(3 * 3600.0 + 1.0)
+        assert pol.is_quota_exhausted() is False
+
+        # Fresh active weekly <= 0 -> exhausted until weekly reset
+        pol.update_quota(
+            QuotaSnapshot(
+                five_hour_remaining_pct=80.0,
+                five_hour_reset_epoch=clk.now + 1800.0,
+                weekly_remaining_pct=0.0,
+                weekly_reset_epoch=clk.now + 1000.0,
+                fetched_at=clk.now,
+            )
+        )
+        assert pol.is_quota_exhausted() is True
+        clk.advance(1000.0)
+        assert pol.is_quota_exhausted() is False
+
+        # Busy, break, and gap are insufficient
+        pol.update_quota(
+            QuotaSnapshot(
+                five_hour_remaining_pct=80.0,
+                five_hour_reset_epoch=clk.now + 3600.0,
+                weekly_remaining_pct=80.0,
+                weekly_reset_epoch=clk.now + 500000.0,
+                fetched_at=clk.now,
+            )
+        )
+        assert pol.try_acquire() == (True, "ok")
+        assert pol.try_acquire() == (False, "busy")
+        assert pol.is_quota_exhausted() is False
+        pol.release("ok")
+        assert pol.try_acquire() == (False, "break")
+        assert pol.is_quota_exhausted() is False
+        clk.advance(301.0)
+        assert pol.try_acquire() == (True, "ok")
+        assert pol.is_quota_exhausted() is False
+
 
 class TestWeeklyPacingAndStaleness:
     def test_weekly_pacing_boundaries(self, tmp_path: Path):

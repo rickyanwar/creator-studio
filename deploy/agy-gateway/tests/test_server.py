@@ -2554,3 +2554,563 @@ def test_ordinary_upstream_first_fallthrough_honors_queue_wait(tmp_path, monkeyp
     finally:
         gw.shutdown()
         upstream.close()
+
+
+class _MutableFakeClock:
+    def __init__(self, start: float = 1_796_880_000.0) -> None:
+        self.now = start
+
+    def __call__(self) -> float:
+        return self.now
+
+    def advance(self, seconds: float) -> float:
+        self.now += seconds
+        return self.now
+
+
+def _strict_post(
+    port: int,
+    content: str = "STRICT_QUOTA_CHECK",
+    *,
+    extra_headers: dict[str, str] | None = None,
+) -> tuple[int, dict[str, str], bytes]:
+    return _http_call(
+        port,
+        "POST",
+        "/v1/chat/completions",
+        headers={
+            "Authorization": "Bearer secret-key-1",
+            "Content-Type": "application/json",
+            "X-Agy-Only": "1",
+            **(extra_headers or {}),
+        },
+        body=json.dumps(
+            {"model": "flash", "messages": [{"role": "user", "content": content}]}
+        ).encode("utf-8"),
+    )
+
+
+def test_strict_agy_only_runner_quota_persists_across_scheduler_rest_restart_and_expires(
+    tmp_path: Path, monkeypatch
+):
+    from policy import Policy, PolicyConfig
+    from sessions import SessionConfig, SessionScheduler
+
+    _forbid_forwarding(monkeypatch)
+    clk = _MutableFakeClock()
+    upstream = _UpstreamFixture()
+    cfg = _make_cfg(tmp_path, upstream.base_url, queue_wait_s=0.0)
+    state_path = tmp_path / "state" / "app1.json"
+    sess_path = tmp_path / "state" / "_sessions.json"
+    p_cfg = PolicyConfig(gap_min_s=1.0, gap_max_s=1.0)
+    s_cfg = SessionConfig(
+        session_min_s=3600.0,
+        session_max_s=3600.0,
+        rest_min_s=1800.0,
+        rest_max_s=1800.0,
+        sleep_enabled=False,
+    )
+    pol = Policy(p_cfg, str(state_path), clock=clk)
+    sched = SessionScheduler(s_cfg, ["app1"], str(sess_path), clock=clk)
+    gw = GatewayServer(cfg, {"app1": pol}, sched)
+    gw.start_background()
+
+    run_calls = 0
+
+    def fake_run_agy(*_a, **_kw):
+        nonlocal run_calls
+        run_calls += 1
+        if run_calls == 1:
+            return runner.AgyResult(
+                ok=False,
+                text="",
+                outcome="quota",
+                input_tokens=0,
+                output_tokens=0,
+                duration_s=0.1,
+                error_text="429 resource_exhausted",
+            )
+        return runner.AgyResult(
+            ok=True,
+            text="recovered-after-expiry",
+            outcome="ok",
+            input_tokens=10,
+            output_tokens=5,
+            duration_s=0.1,
+            error_text="",
+        )
+
+    monkeypatch.setattr(runner, "run_agy", fake_run_agy)
+
+    try:
+        # 1. Direct runner quota failure -> 429 quota
+        status, hdrs, body = _strict_post(gw.port)
+        assert status == 429
+        assert hdrs.get("X-Engine") != "9router"
+        _assert_openai_error_payload(body, expected_type="rate_limit_error", expected_code="quota")
+        assert run_calls == 1
+
+        # 2. Subsequent strict call hits codex_block in scheduler, mapped to 429 quota via evidence
+        status2, hdrs2, body2 = _strict_post(gw.port)
+        assert status2 == 429
+        assert hdrs2.get("X-Engine") != "9router"
+        _assert_openai_error_payload(body2, expected_type="rate_limit_error", expected_code="quota")
+        assert run_calls == 1
+        assert upstream.requests == []
+    finally:
+        gw.shutdown()
+
+    # 3. Gateway restart: reloaded Policy + SessionScheduler still surface 429 quota
+    pol2 = Policy(p_cfg, str(state_path), clock=clk)
+    sched2 = SessionScheduler(s_cfg, ["app1"], str(sess_path), clock=clk)
+    gw2 = GatewayServer(cfg, {"app1": pol2}, sched2)
+    gw2.start_background()
+    try:
+        clk.advance(600.0)
+        status3, _hdrs3, body3 = _strict_post(gw2.port)
+        assert status3 == 429
+        _assert_openai_error_payload(body3, expected_type="rate_limit_error", expected_code="quota")
+        assert run_calls == 1
+
+        # 4. Expiry after 3600s fallback cooldown + rest block -> agy serves 200
+        clk.advance(3100.0)
+        status4, hdrs4, body4 = _strict_post(gw2.port)
+        assert status4 == 200
+        assert hdrs4.get("X-Engine") == "agy"
+        assert json.loads(body4)["choices"][0]["message"]["content"] == "recovered-after-expiry"
+        assert run_calls == 2
+        assert upstream.requests == []
+    finally:
+        gw2.shutdown()
+        upstream.close()
+
+
+def test_ordinary_forwarding_unchanged_when_all_accounts_quota_exhausted(tmp_path: Path):
+    from policy import Policy, PolicyConfig
+    from sessions import SessionConfig, SessionScheduler
+
+    clk = _MutableFakeClock()
+    upstream = _UpstreamFixture()
+    cfg = _make_cfg(tmp_path, upstream.base_url, queue_wait_s=0.0)
+    pol = Policy(PolicyConfig(), str(tmp_path / "state" / "app1.json"), clock=clk)
+    pol.release("quota")
+    sched = SessionScheduler(SessionConfig(sleep_enabled=False), ["app1"], str(tmp_path / "state" / "_sessions.json"), clock=clk)
+    gw = GatewayServer(cfg, {"app1": pol}, sched)
+    gw.start_background()
+    try:
+        status, hdrs, resp_body = _http_call(
+            gw.port,
+            "POST",
+            "/v1/chat/completions",
+            headers={"Authorization": "Bearer secret-key-1", "Content-Type": "application/json"},
+            body=b'{"model":"flash","messages":[{"role":"user","content":"hi"}]}',
+        )
+        assert status == 200
+        assert hdrs.get("X-Engine") == "9router"
+        assert json.loads(resp_body)["choices"][0]["message"]["content"] == "from-9router"
+        assert len(upstream.requests) == 1
+    finally:
+        gw.shutdown()
+        upstream.close()
+
+
+@pytest.mark.parametrize(
+    ("cli_stderr", "refresh_zero_after_first", "first_code", "second_status", "second_code"),
+    [
+        ("HTTP 429 RESOURCE_EXHAUSTED", False, "rate_limit", 503, "codex_block"),
+        ("HTTP 429 RESOURCE_EXHAUSTED", True, "rate_limit", 429, "quota"),
+        ("You have exhausted your quota for today", False, "quota", 429, "quota"),
+        ("429 daily quota used: 25%", False, "rate_limit", 503, "codex_block"),
+        ("Quota exceeded", False, "rate_limit", 503, "codex_block"),
+        (
+            "Quota exceeded for quota metric 'Generate Content API requests per minute'",
+            False,
+            "rate_limit",
+            503,
+            "codex_block",
+        ),
+    ],
+)
+def test_strict_agy_only_cli_rate_limit_vs_explicit_quota_end_to_end(
+    tmp_path: Path, monkeypatch, cli_stderr, refresh_zero_after_first, first_code, second_status, second_code
+):
+    import subprocess
+    from policy import Policy, PolicyConfig
+    from quota import QuotaSnapshot
+    from sessions import SessionConfig, SessionScheduler
+
+    _forbid_forwarding(monkeypatch)
+    clk = _MutableFakeClock()
+    upstream = _UpstreamFixture()
+    cfg = _make_cfg(tmp_path, upstream.base_url, queue_wait_s=0.0)
+    state_path = tmp_path / "state" / "app1.json"
+    pol = Policy(PolicyConfig(), str(state_path), clock=clk)
+    sched = SessionScheduler(
+        SessionConfig(sleep_enabled=False),
+        ["app1"],
+        str(tmp_path / "state" / "_sessions.json"),
+        clock=clk,
+    )
+    gw = GatewayServer(cfg, {"app1": pol}, sched)
+    gw.start_background()
+
+    sub_calls = 0
+
+    def fake_run(cmd, **_kw):
+        nonlocal sub_calls
+        sub_calls += 1
+        return subprocess.CompletedProcess(
+            cmd, 1, stdout=json.dumps({"status": "ERROR", "response": ""}), stderr=cli_stderr
+        )
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    try:
+        st1, hdrs1, body1 = _strict_post(gw.port)
+        assert st1 == 429
+        assert hdrs1.get("X-Engine") != "9router"
+        _assert_openai_error_payload(body1, expected_type="rate_limit_error", expected_code=first_code)
+        assert sub_calls == 1
+        saved = json.loads(state_path.read_text(encoding="utf-8"))
+        if first_code == "quota":
+            assert saved["quota_cooldown_until"] > clk.now
+        else:
+            assert saved["quota_cooldown_until"] == 0.0
+
+        if refresh_zero_after_first:
+            pol.update_quota(QuotaSnapshot(0.0, clk.now + 1800.0, 80.0, clk.now + 500000.0, clk.now))
+
+        st2, hdrs2, body2 = _strict_post(gw.port)
+        assert st2 == second_status
+        assert hdrs2.get("X-Engine") != "9router"
+        expected_type = "rate_limit_error" if second_status == 429 else "service_unavailable_error"
+        _assert_openai_error_payload(body2, expected_type=expected_type, expected_code=second_code)
+        assert sub_calls == 1
+        assert upstream.requests == []
+    finally:
+        gw.shutdown()
+        upstream.close()
+
+
+def test_ordinary_forwarding_logs_quota_for_ambiguous_cli_429(tmp_path: Path, monkeypatch):
+    import subprocess
+    from policy import Policy, PolicyConfig
+    from sessions import SessionConfig, SessionScheduler
+
+    clk = _MutableFakeClock()
+    upstream = _UpstreamFixture()
+    cfg = _make_cfg(tmp_path, upstream.base_url, queue_wait_s=0.0)
+    pol = Policy(PolicyConfig(), str(tmp_path / "state" / "app1.json"), clock=clk)
+    sched = SessionScheduler(
+        SessionConfig(sleep_enabled=False),
+        ["app1"],
+        str(tmp_path / "state" / "_sessions.json"),
+        clock=clk,
+    )
+    gw = GatewayServer(cfg, {"app1": pol}, sched)
+    gw.start_background()
+    monkeypatch.setattr(
+        subprocess,
+        "run",
+        lambda cmd, **_kw: subprocess.CompletedProcess(
+            cmd, 1, stdout="", stderr="HTTP 429 RESOURCE_EXHAUSTED"
+        ),
+    )
+    try:
+        st, hdrs, _ = _http_call(
+            gw.port,
+            "POST",
+            "/v1/chat/completions",
+            headers={"Authorization": "Bearer secret-key-1", "Content-Type": "application/json"},
+            body=b'{"model":"flash","messages":[{"role":"user","content":"hi"}]}',
+        )
+        assert st == 200
+        assert hdrs.get("X-Engine") == "9router"
+        assert len(upstream.requests) == 1
+        entries = _read_log_entries(cfg)
+        assert entries[0]["reason"] == "quota"
+        assert pol.status()["today"]["quota"] == 1
+        assert pol.is_quota_exhausted() is False
+    finally:
+        gw.shutdown()
+        upstream.close()
+
+
+def test_strict_agy_only_structured_429_json_is_rate_limit_without_quota_marker(
+    tmp_path: Path, monkeypatch
+):
+    import subprocess
+    from policy import Policy, PolicyConfig
+    from sessions import SessionConfig, SessionScheduler
+
+    _forbid_forwarding(monkeypatch)
+    clk = _MutableFakeClock()
+    upstream = _UpstreamFixture()
+    cfg = _make_cfg(tmp_path, upstream.base_url, queue_wait_s=0.0)
+    state_path = tmp_path / "state" / "app1.json"
+    pol = Policy(PolicyConfig(), str(state_path), clock=clk)
+    sched = SessionScheduler(
+        SessionConfig(sleep_enabled=False),
+        ["app1"],
+        str(tmp_path / "state" / "_sessions.json"),
+        clock=clk,
+    )
+    gw = GatewayServer(cfg, {"app1": pol}, sched)
+    gw.start_background()
+    monkeypatch.setattr(
+        subprocess,
+        "run",
+        lambda cmd, **_kw: subprocess.CompletedProcess(
+            cmd,
+            1,
+            stdout=json.dumps(
+                {
+                    "status": "FAILED",
+                    "error": {
+                        "code": 429,
+                        "status": "RESOURCE_EXHAUSTED",
+                        "message": "Quota exceeded for quota metric 'Generate Content API requests per minute'",
+                    },
+                }
+            ),
+            stderr="",
+        ),
+    )
+    try:
+        st1, hdrs1, body1 = _strict_post(gw.port)
+        assert st1 == 429
+        assert hdrs1.get("X-Engine") != "9router"
+        _assert_openai_error_payload(body1, expected_type="rate_limit_error", expected_code="rate_limit")
+        saved = json.loads(state_path.read_text(encoding="utf-8"))
+        assert saved["quota_cooldown_until"] == 0.0
+        assert pol.is_quota_exhausted() is False
+        assert upstream.requests == []
+    finally:
+        gw.shutdown()
+        upstream.close()
+
+
+@pytest.mark.parametrize(
+    ("case", "sched_res", "expected_status", "expected_type", "expected_code"),
+    [
+        ("one_of_two_quota", (None, "codex_block"), 503, "service_unavailable_error", "codex_block"),
+        ("all_two_quota", (None, "all_unavailable"), 429, "rate_limit_error", "quota"),
+        ("ignore_disabled_and_banned", ("app1", "agy_block"), 429, "rate_limit_error", "quota"),
+        ("none_eligible", (None, "all_unavailable"), 503, "service_unavailable_error", "all_unavailable"),
+        ("missing_evidence_conservative", (None, "codex_block"), 503, "service_unavailable_error", "codex_block"),
+    ],
+)
+def test_strict_agy_only_multi_account_quota_checks_all_enabled_usable_accounts(
+    tmp_path: Path, monkeypatch, case, sched_res, expected_status, expected_type, expected_code
+):
+    from policy import Policy, PolicyConfig
+    from quota import QuotaSnapshot
+
+    _forbid_forwarding(monkeypatch)
+    clk = _MutableFakeClock()
+    upstream = _UpstreamFixture()
+
+    p_quota = Policy(PolicyConfig(), str(tmp_path / "q1.json"), clock=clk)
+    p_quota.release("quota")
+    p_snap_zero = Policy(PolicyConfig(), str(tmp_path / "q2.json"), clock=clk)
+    p_snap_zero.update_quota(
+        QuotaSnapshot(0.0, clk.now + 1200.0, 50.0, clk.now + 400000.0, clk.now)
+    )
+    p_fresh = Policy(PolicyConfig(), str(tmp_path / "fresh.json"), clock=clk)
+    p_dis = Policy(PolicyConfig(enabled=False), str(tmp_path / "dis.json"), clock=clk)
+    p_ban = Policy(PolicyConfig(), str(tmp_path / "ban.json"), clock=clk)
+    p_ban.release("banned", error_text="403 suspended")
+
+    accounts_by_case = {
+        "one_of_two_quota": [("app1", p_quota), ("app2", p_fresh)],
+        "all_two_quota": [("app1", p_quota), ("app2", p_snap_zero)],
+        "ignore_disabled_and_banned": [("app1", p_quota), ("app2", p_dis), ("app3", p_ban)],
+        "none_eligible": [("app1", p_dis), ("app2", p_ban)],
+        "missing_evidence_conservative": [
+            ("app1", p_quota),
+            ("app2", FakePolicy(acquire_result=(False, "cooldown"), availability_result=(False, "cooldown"))),
+        ],
+    }
+    specs = accounts_by_case[case]
+    cfg = _make_cfg(
+        tmp_path,
+        upstream.base_url,
+        accounts=[(name, str(tmp_path / "homes" / name)) for name, _ in specs],
+        queue_wait_s=0.0,
+    )
+    gw = GatewayServer(cfg, dict(specs), FakeScheduler(sched_res))
+    gw.start_background()
+    try:
+        status, _, body = _strict_post(gw.port)
+        assert status == expected_status
+        _assert_openai_error_payload(body, expected_type=expected_type, expected_code=expected_code)
+        assert upstream.requests == []
+    finally:
+        gw.shutdown()
+        upstream.close()
+
+
+@pytest.mark.parametrize(
+    ("case", "sched_res", "expected_status", "expected_type", "expected_code"),
+    [
+        ("ordinary_rest", (None, "codex_block"), 503, "service_unavailable_error", "codex_block"),
+        ("busy", ("app1", "agy_block"), 429, "rate_limit_error", "busy"),
+        ("error_cooldown", ("app1", "agy_block"), 503, "service_unavailable_error", "cooldown"),
+        ("positive_floor_reserve", ("app1", "agy_block"), 503, "service_unavailable_error", "five_hour_floor"),
+        ("positive_weekly_pace", ("app1", "agy_block"), 429, "rate_limit_error", "weekly_pace"),
+        ("weekly_zero_quota", ("app1", "agy_block"), 429, "rate_limit_error", "quota"),
+        ("stale_zero_snapshot", (None, "codex_block"), 503, "service_unavailable_error", "codex_block"),
+    ],
+)
+def test_strict_agy_only_non_quota_pacing_error_cooldown_reserve_and_stale_stay_non_quota(
+    tmp_path: Path, monkeypatch, case, sched_res, expected_status, expected_type, expected_code
+):
+    from policy import Policy, PolicyConfig
+    from quota import QuotaSnapshot
+
+    _forbid_forwarding(monkeypatch)
+    clk = _MutableFakeClock()
+    upstream = _UpstreamFixture()
+    cfg = _make_cfg(tmp_path, upstream.base_url, queue_wait_s=0.0)
+    pol = Policy(PolicyConfig(gap_min_s=10.0, gap_max_s=10.0), str(tmp_path / "p.json"), clock=clk)
+
+    if case == "ordinary_rest":
+        pol.update_quota(QuotaSnapshot(60.0, clk.now + 3600.0, 80.0, clk.now + 500000.0, clk.now))
+    elif case == "busy":
+        assert pol.try_acquire() == (True, "ok")
+    elif case == "error_cooldown":
+        assert pol.try_acquire() == (True, "ok")
+        pol.release("error")
+        clk.advance(11.0)
+        assert pol.try_acquire() == (True, "ok")
+        pol.release("timeout")
+    elif case == "positive_floor_reserve":
+        pol.update_quota(QuotaSnapshot(5.0, clk.now + 1800.0, 80.0, clk.now + 500000.0, clk.now))
+    elif case == "positive_weekly_pace":
+        pol.update_quota(QuotaSnapshot(80.0, clk.now + 1800.0, 50.0, clk.now + 0.9 * 604800.0, clk.now))
+    elif case == "weekly_zero_quota":
+        pol.update_quota(QuotaSnapshot(80.0, clk.now + 1800.0, 0.0, clk.now + 500000.0, clk.now))
+    elif case == "stale_zero_snapshot":
+        pol.update_quota(QuotaSnapshot(0.0, clk.now + 3600.0, 0.0, clk.now + 500000.0, clk.now))
+        clk.advance(3 * 3600.0 + 1.0)
+
+    gw = GatewayServer(cfg, {"app1": pol}, FakeScheduler(sched_res))
+    gw.start_background()
+    try:
+        st, _, body = _strict_post(gw.port)
+        assert st == expected_status
+        _assert_openai_error_payload(body, expected_type=expected_type, expected_code=expected_code)
+        assert upstream.requests == []
+    finally:
+        gw.shutdown()
+        upstream.close()
+
+
+def test_strict_agy_only_wait_gap_opt_in_serves_second_photo_after_gap(env_setup, monkeypatch):
+    gw, cfg, policy, _scheduler, upstream = env_setup
+    monkeypatch.setattr(gw, "cfg", replace(cfg, queue_wait_s=5.0))
+    policy.acquire_sequence = [(True, "ok"), (False, "gap"), (False, "gap"), (True, "ok")]
+    policy.availability_result = (True, "ok")
+    _forbid_forwarding(monkeypatch)
+
+    wait_calls: list[float] = []
+    monkeypatch.setattr(
+        gw._stop_event,
+        "wait",
+        lambda timeout=None: (wait_calls.append(float(timeout or 0.0)) or False),
+    )
+    run_calls = 0
+
+    def fake_run_agy(*_a, **_kw):
+        nonlocal run_calls
+        run_calls += 1
+        return runner.AgyResult(
+            ok=True,
+            text=f"photo-{run_calls}",
+            outcome="ok",
+            input_tokens=10,
+            output_tokens=5,
+            duration_s=0.1,
+            error_text="",
+        )
+
+    monkeypatch.setattr(runner, "run_agy", fake_run_agy)
+
+    st1, hdrs1, body1 = _strict_post(gw.port, "photo-1", extra_headers={"X-Agy-Wait-Gap": "1"})
+    st2, hdrs2, body2 = _strict_post(gw.port, "photo-2", extra_headers={"X-Agy-Wait-Gap": "1"})
+
+    assert st1 == 200 and hdrs1.get("X-Engine") == "agy"
+    assert json.loads(body1)["choices"][0]["message"]["content"] == "photo-1"
+    assert st2 == 200 and hdrs2.get("X-Engine") == "agy"
+    assert json.loads(body2)["choices"][0]["message"]["content"] == "photo-2"
+    assert run_calls == 2
+    assert policy.acquire_calls == 4
+    assert len(wait_calls) == 2
+    assert all(0.0 < w <= 0.25 for w in wait_calls)
+    assert upstream.requests == []
+
+    entries = _read_log_entries(cfg)
+    assert [e["reason"] for e in entries] == ["ok", "ok"]
+    assert entries[0]["waited_ms"] == 0
+
+
+@pytest.mark.parametrize(
+    ("sched_res", "acquire_seq", "expected_status", "expected_type", "expected_code", "expected_waits", "expected_acquires"),
+    [
+        (("app1", "agy_block"), [(False, "busy"), (True, "ok")], 429, "rate_limit_error", "busy", 0, 1),
+        (("app1", "agy_block"), [(False, "gap"), (False, "busy"), (True, "ok")], 429, "rate_limit_error", "busy", 1, 2),
+        ((None, "codex_block"), [(True, "ok")], 503, "service_unavailable_error", "codex_block", 0, 0),
+    ],
+)
+def test_strict_agy_only_wait_gap_opt_in_does_not_wait_on_busy_or_rest(
+    env_setup,
+    monkeypatch,
+    sched_res,
+    acquire_seq,
+    expected_status,
+    expected_type,
+    expected_code,
+    expected_waits,
+    expected_acquires,
+):
+    gw, cfg, policy, scheduler, upstream = env_setup
+    monkeypatch.setattr(gw, "cfg", replace(cfg, queue_wait_s=5.0))
+    scheduler.result = sched_res
+    policy.acquire_sequence = acquire_seq
+    policy.availability_result = (True, "ok")
+    _forbid_forwarding(monkeypatch)
+
+    wait_calls: list[float] = []
+    monkeypatch.setattr(
+        gw._stop_event,
+        "wait",
+        lambda timeout=None: (wait_calls.append(float(timeout or 0.0)) or False),
+    )
+
+    st, hdrs, body = _strict_post(gw.port, extra_headers={"X-Agy-Wait-Gap": "1"})
+    assert st == expected_status
+    assert hdrs.get("X-Engine") != "9router"
+    _assert_openai_error_payload(body, expected_type=expected_type, expected_code=expected_code)
+    assert len(wait_calls) == expected_waits
+    assert policy.acquire_calls == expected_acquires
+    assert upstream.requests == []
+
+
+def test_strict_agy_only_wait_gap_opt_in_gap_timeout_returns_429_without_forwarding(env_setup, monkeypatch):
+    gw, cfg, policy, _scheduler, upstream = env_setup
+    monkeypatch.setattr(gw, "cfg", replace(cfg, queue_wait_s=0.05))
+    policy.acquire_result = (False, "gap")
+    policy.availability_result = (True, "ok")
+    _forbid_forwarding(monkeypatch)
+
+    st, hdrs, body = _strict_post(gw.port, extra_headers={"X-Agy-Wait-Gap": "1"})
+    assert st == 429
+    assert hdrs.get("X-Engine") != "9router"
+    _assert_openai_error_payload(body, expected_type="rate_limit_error", expected_code="gap_timeout")
+    assert policy.acquire_calls >= 2
+    assert upstream.requests == []
+
+    entries = _read_log_entries(cfg)
+    assert len(entries) == 1
+    assert entries[0]["engine"] == "gateway"
+    assert entries[0]["reason"] == "gap_timeout"
+    assert entries[0]["waited_ms"] >= 40

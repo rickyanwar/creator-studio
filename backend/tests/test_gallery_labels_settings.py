@@ -42,3 +42,42 @@ def test_settings_cap_validation():
 
     valid = SettingsUpdate(gallery_labeling_daily_cap=2500)
     assert valid.gallery_labeling_daily_cap == 2500
+
+
+@pytest.mark.parametrize("provider", ["app", "muse", "agy"])
+def test_settings_gallery_new_labeler_allows_valid_providers(provider):
+    update = SettingsUpdate(gallery_new_labeler=provider)
+    assert update.gallery_new_labeler == provider
+
+    out = SettingsOut(
+        crawl_interval_minutes=30,
+        ai_provider_primary="gemini",
+        ai_provider_fallback="groq",
+        ai_fallback_after_failures=3,
+        ai_fallback_reset_after_minutes=15,
+        has_gemini_key=False,
+        has_groq_key=False,
+        has_repliz_keys=False,
+        has_telegram_token=False,
+        gallery_new_labeler=provider,
+    )
+    assert out.gallery_new_labeler == provider
+
+
+def test_settings_gallery_new_labeler_rejects_unknown_provider():
+    with pytest.raises(Exception):
+        SettingsUpdate(gallery_new_labeler="other")
+
+    with pytest.raises(Exception):
+        SettingsOut(
+            crawl_interval_minutes=30,
+            ai_provider_primary="gemini",
+            ai_provider_fallback="groq",
+            ai_fallback_after_failures=3,
+            ai_fallback_reset_after_minutes=15,
+            has_gemini_key=False,
+            has_groq_key=False,
+            has_repliz_keys=False,
+            has_telegram_token=False,
+            gallery_new_labeler="other",
+        )

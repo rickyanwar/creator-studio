@@ -340,11 +340,13 @@ def _probe_agy_only_supported(status_url: str, secret: str) -> None:
 
 
 def _call_router(
-    prompt: str, model: str | None = None,
+    prompt: str | list[dict], model: str | None = None,
     timeout: float = _ROUTER_TIMEOUT_S, temperature: float = _ROUTER_TEMPERATURE,
     *,
     bypass_agy: bool = False,
     agy_only: bool = False,
+    max_tokens: int | None = None,
+    wait_for_gap: bool = False,
 ) -> str:
     """`timeout`/`temperature` default to what every text mode has always
     used; Mode 7's highlight search overrides them (a 30k-120k-char
@@ -383,12 +385,15 @@ def _call_router(
         # truncates the actual JSON before it's written. Budget generously
         # for both (see _generate_with_fallback in news_copywriter.py for the
         # second line of defense when this still isn't enough).
-        "max_tokens": 8192,
+        "max_tokens": 8192 if max_tokens is None else max_tokens,
         "temperature": temperature,
         "timeout": timeout,
     }
     if agy_only:
-        create_kwargs["extra_headers"] = {"X-Agy-Only": "1"}
+        headers = {"X-Agy-Only": "1"}
+        if wait_for_gap:
+            headers["X-Agy-Wait-Gap"] = "1"
+        create_kwargs["extra_headers"] = headers
     elif bypass_agy:
         create_kwargs["extra_headers"] = {"X-Agy-Bypass": "1"}
     completion = client.chat.completions.create(**create_kwargs)
@@ -413,22 +418,69 @@ def _call_router(
 
 
 def call_router_model(
-    prompt: str, model: str,
+    prompt: str | list[dict], model: str,
     timeout: float = _ROUTER_TIMEOUT_S, temperature: float = _ROUTER_TEMPERATURE,
     bypass_agy: bool = False,
+    max_tokens: int | None = None,
 ) -> str:
     """Call 9Router with an explicit model, bypassing the configured default.
     Used by news_copywriter._generate_with_fallback to try ROUTER_MODEL_FALLBACKS
     directly when the primary router model's output fails to parse."""
-    return _call_router(
-        prompt, model=model, timeout=timeout, temperature=temperature, bypass_agy=bypass_agy,
+    router_kwargs: dict = {
+        "model": model,
+        "timeout": timeout,
+        "temperature": temperature,
+        "bypass_agy": bypass_agy,
+    }
+    if max_tokens is not None:
+        router_kwargs["max_tokens"] = max_tokens
+    return _call_router(prompt, **router_kwargs)
+
+
+_AGY_INVALID_IMAGE_400_CODES = frozenset({
+    "invalid_image_url",
+    "non_data_image_url",
+    "non_base64_image_url",
+    "unsupported_image_type",
+    "bad_image",
+    "too_many_images",
+})
+
+
+def _is_agy_quota_error(exc: Exception) -> bool:
+    """Return True only for OpenAI SDK HTTP 429 errors carrying structured code='quota'."""
+    import openai  # type: ignore
+
+    return (
+        isinstance(exc, openai.APIStatusError)
+        and getattr(exc, "status_code", None) == 429
+        and getattr(exc, "code", None) == "quota"
+    )
+
+
+def _is_agy_invalid_image_error(exc: Exception) -> bool:
+    """Return True only for OpenAI SDK deterministic image/payload status+code errors."""
+    import openai  # type: ignore
+
+    if not isinstance(exc, openai.APIStatusError):
+        return False
+    status_code = getattr(exc, "status_code", None)
+    code = getattr(exc, "code", None)
+    if not isinstance(code, str):
+        return False
+    return (
+        (status_code == 400 and code in _AGY_INVALID_IMAGE_400_CODES)
+        or (status_code == 413 and code == "body_too_large")
     )
 
 
 def call_agy_only(
-    prompt: str,
+    prompt: str | list[dict],
     timeout: float = _ROUTER_TIMEOUT_S,
     temperature: float = _ROUTER_TEMPERATURE,
+    max_tokens: int | None = None,
+    *,
+    wait_for_gap: bool = False,
 ) -> str:
     """Execute one strict AGY-only completion after confirming capability via GET /status."""
     from app.services.nine_router import get_nine_router_config
@@ -448,16 +500,30 @@ def call_agy_only(
     _probe_agy_only_supported(status_url, secret)
 
     try:
-        return _call_router(
-            prompt,
-            model=model_id,
-            timeout=timeout,
-            temperature=temperature,
-            agy_only=True,
-        )
+        router_kwargs: dict = {
+            "model": model_id,
+            "timeout": timeout,
+            "temperature": temperature,
+            "agy_only": True,
+        }
+        if max_tokens is not None:
+            router_kwargs["max_tokens"] = max_tokens
+        if wait_for_gap:
+            router_kwargs["wait_for_gap"] = True
+        return _call_router(prompt, **router_kwargs)
     except AgyOnlyUnavailable:
         raise
     except Exception as exc:
+        if _is_agy_quota_error(exc):
+            raise AgyOnlyUnavailable(
+                "agy_quota_exhausted",
+                "AGY-only completion failed (agy_quota_exhausted)",
+            ) from None
+        if _is_agy_invalid_image_error(exc):
+            raise AgyOnlyUnavailable(
+                "agy_invalid_image",
+                "AGY-only completion failed (agy_invalid_image)",
+            ) from None
         kind = classify_router_error(exc, prefix="agy")
         raise AgyOnlyUnavailable(kind, f"AGY-only completion failed ({kind})") from None
 

@@ -383,3 +383,736 @@ def test_task_ends_the_transaction_before_each_vision_call(db_session, tmp_path)
         label_new_gallery_images(db=db_session)
 
     assert seen[str(f)] == ("tx-check", False)
+
+
+def _sqlite_session():
+    import json
+    import sqlite3
+    from sqlalchemy import create_engine
+    from sqlalchemy.dialects.postgresql import ARRAY, JSONB
+    from sqlalchemy.ext.compiler import compiles
+    from sqlalchemy.orm import sessionmaker
+    from sqlalchemy.pool import StaticPool
+
+    sqlite3.register_adapter(list, json.dumps)
+    sqlite3.register_adapter(dict, json.dumps)
+
+    @compiles(ARRAY, "sqlite")
+    def _arr(type_, compiler, **kw):
+        return "TEXT"
+
+    @compiles(JSONB, "sqlite")
+    def _jb(type_, compiler, **kw):
+        return "JSON"
+
+    eng = create_engine("sqlite://", connect_args={"check_same_thread": False}, poolclass=StaticPool)
+    for model in (GalleryImage, Settings):
+        model.__table__.create(eng)
+    db = sessionmaker(bind=eng, expire_on_commit=False)()
+    orig_close = db.close
+    db.close = lambda: None
+    return eng, db, orig_close
+
+
+class _FakeLeaseRedis:
+    def __init__(self, initial: dict[str, str] | None = None):
+        self._data = dict(initial or {})
+
+    def set(self, key, value, nx=False, ex=None):
+        if nx and key in self._data:
+            return False
+        self._data[key] = value
+        return True
+
+    def get(self, key):
+        return self._data.get(key)
+
+    def delete(self, key):
+        return int(self._data.pop(key, None) is not None)
+
+
+def test_label_gallery_image_uses_agy_provider_and_skips_pending(tmp_path):
+    eng, db, orig_close = _sqlite_session()
+    try:
+        now = datetime.now(timezone.utc).replace(tzinfo=None)
+        db.add(Settings(
+            id=1,
+            gallery_new_labeler="agy",
+            gallery_labeling_enabled=True,
+            gallery_labeling_daily_cap=10,
+            gallery_labeling_since=now - timedelta(days=1),
+        ))
+        f_ready = tmp_path / "ready.jpg"
+        f_ready.write_bytes(b"img")
+        ready = GalleryImage(
+            keyword="max verstappen", source_image_url=_unique_url("agy-ready"),
+            local_path=str(f_ready), public_url="http://p/ready", width=600, height=600,
+            source_engine="bing", downloaded_at=now, label_pending=False,
+        )
+        f_pend = tmp_path / "pend.jpg"
+        f_pend.write_bytes(b"img")
+        pending = GalleryImage(
+            keyword="max verstappen", source_image_url=_unique_url("agy-pend"),
+            local_path=str(f_pend), public_url="http://p/pend", width=600, height=600,
+            source_engine="bing", downloaded_at=now, label_pending=True,
+        )
+        db.add_all([ready, pending])
+        db.commit()
+
+        lease_client = _FakeLeaseRedis()
+        with patch("app.tasks.gallery_labels.SessionLocal", return_value=db), \
+             patch("app.services.muse_labeler.redis_client", return_value=lease_client), \
+             patch("app.tasks.gallery_labels.label_image", return_value={"shot_type": "portrait"}) as mock_label:
+            label_gallery_image(pending.id)
+            mock_label.assert_not_called()
+            label_gallery_image(ready.id)
+            mock_label.assert_called_once()
+            assert mock_label.call_args.kwargs["provider"] == "agy"
+        assert ready.labeled_at is not None
+        assert lease_client._data == {}
+    finally:
+        orig_close()
+        eng.dispose()
+
+
+def test_label_gallery_image_agy_releases_budget_on_error_and_unavailable(tmp_path, _mock_budget_redis):
+    from app.services.gallery_label_budget import release, reserve
+
+    eng, db, orig_close = _sqlite_session()
+    try:
+        now = datetime.now(timezone.utc).replace(tzinfo=None)
+        db.add(Settings(
+            id=1,
+            gallery_new_labeler="agy",
+            gallery_labeling_enabled=True,
+            gallery_labeling_daily_cap=1,
+            gallery_labeling_since=now - timedelta(days=1),
+        ))
+        f = tmp_path / "err.jpg"
+        f.write_bytes(b"img")
+        img = GalleryImage(
+            keyword="max verstappen", source_image_url=_unique_url("agy-err"),
+            local_path=str(f), public_url="http://p/err", width=600, height=600,
+            source_engine="bing", downloaded_at=now, label_pending=False,
+        )
+        db.add(img)
+        db.commit()
+
+        lease_client = _FakeLeaseRedis()
+        with patch("app.tasks.gallery_labels.SessionLocal", return_value=db), \
+             patch("app.services.muse_labeler.redis_client", return_value=lease_client), \
+             patch("app.tasks.gallery_labels.label_image", side_effect=LabelerError("bad json")):
+            label_gallery_image(img.id)
+        assert img.label_attempts == 1
+        assert reserve(1, db=db, redis_client=_mock_budget_redis) is True
+        assert lease_client._data == {}
+
+        release(redis_client=_mock_budget_redis)
+        with patch("app.tasks.gallery_labels.SessionLocal", return_value=db), \
+             patch("app.services.muse_labeler.redis_client", return_value=lease_client), \
+             patch("app.tasks.gallery_labels.label_image", side_effect=LabelerUnavailable("busy")):
+            label_gallery_image(img.id)
+        assert img.label_attempts == 1
+        assert reserve(1, db=db, redis_client=_mock_budget_redis) is True
+        assert lease_client._data == {}
+    finally:
+        orig_close()
+        eng.dispose()
+
+
+def test_label_new_gallery_images_standalone_uses_agy_provider(tmp_path):
+    eng, db, orig_close = _sqlite_session()
+    try:
+        now = datetime(2026, 11, 7, 12, 0)
+        db.add(Settings(
+            id=1,
+            gallery_new_labeler="agy",
+            gallery_labeling_enabled=True,
+            gallery_labeling_daily_cap=10,
+            gallery_labeling_since=now - timedelta(days=1),
+        ))
+        f = tmp_path / "standalone.jpg"
+        f.write_bytes(b"img")
+        img = GalleryImage(
+            keyword="lewis hamilton", source_image_url=_unique_url("agy-sa"),
+            local_path=str(f), public_url="http://p/sa", width=600, height=600,
+            source_engine="bing", downloaded_at=now - timedelta(minutes=10), label_pending=False,
+        )
+        db.add(img)
+        db.commit()
+
+        lease_client = _FakeLeaseRedis()
+        with patch("app.services.muse_labeler.redis_client", return_value=lease_client), \
+             patch("app.tasks.gallery_labels.label_image", return_value={"shot_type": "portrait"}) as mock_label, \
+             patch("app.tasks.gallery_labels.time.sleep"):
+            processed = label_new_gallery_images(db=db, now=now)
+
+        assert processed == 1
+        mock_label.assert_called_once_with(str(f), provider="agy", keyword="lewis hamilton")
+        assert img.labeled_at is not None
+        assert lease_client._data == {}
+    finally:
+        orig_close()
+        eng.dispose()
+
+
+def test_agy_standalone_overlapping_lease_skips_without_budget_or_model_call(tmp_path, _mock_budget_redis):
+    from app.services import muse_labeler
+    from app.services.gallery_label_budget import _get_today_key
+
+    eng, db, orig_close = _sqlite_session()
+    try:
+        now = datetime(2026, 11, 7, 12, 0)
+        db.add(Settings(
+            id=1,
+            gallery_new_labeler="agy",
+            gallery_labeling_enabled=True,
+            gallery_labeling_daily_cap=5,
+            gallery_labeling_since=now - timedelta(days=1),
+        ))
+        f1 = tmp_path / "leased1.jpg"
+        f2 = tmp_path / "free2.jpg"
+        f1.write_bytes(b"img")
+        f2.write_bytes(b"img")
+        leased_img = GalleryImage(
+            keyword="max verstappen", source_image_url=_unique_url("agy-leased1"),
+            local_path=str(f1), public_url="http://p/l1", width=600, height=600,
+            source_engine="bing", downloaded_at=now - timedelta(minutes=15), label_pending=False,
+        )
+        free_img = GalleryImage(
+            keyword="charles leclerc", source_image_url=_unique_url("agy-free2"),
+            local_path=str(f2), public_url="http://p/l2", width=600, height=600,
+            source_engine="bing", downloaded_at=now - timedelta(minutes=10), label_pending=False,
+        )
+        db.add_all([leased_img, free_img])
+        db.commit()
+
+        lease_key = f"{muse_labeler.LEASE_PREFIX}{leased_img.id}"
+        lease_client = _FakeLeaseRedis({lease_key: "agy"})
+
+        with patch("app.tasks.gallery_labels.SessionLocal", return_value=db), \
+             patch.object(muse_labeler, "redis_client", return_value=lease_client), \
+             patch("app.tasks.gallery_labels.label_image", return_value={"shot_type": "portrait"}) as mock_label, \
+             patch("app.tasks.gallery_labels.time.sleep"):
+            label_gallery_image(leased_img.id)
+            mock_label.assert_not_called()
+            assert _mock_budget_redis.get(_get_today_key()) is None
+
+            processed = label_new_gallery_images(db=db, now=now)
+
+        assert processed == 1
+        mock_label.assert_called_once_with(str(f2), provider="agy", keyword="charles leclerc")
+        assert leased_img.labeled_at is None
+        assert free_img.labeled_at is not None
+        assert _mock_budget_redis.get(_get_today_key()) == "1"
+        assert lease_client.get(lease_key) == "agy"
+        assert f"{muse_labeler.LEASE_PREFIX}{free_img.id}" not in lease_client._data
+    finally:
+        orig_close()
+        eng.dispose()
+
+
+def test_agy_standalone_refreshes_under_lease_skips_stale_before_call(tmp_path, _mock_budget_redis):
+    from sqlalchemy.orm import sessionmaker
+    from app.services import muse_labeler
+    from app.services.gallery_label_budget import _get_today_key
+
+    eng, db, orig_close = _sqlite_session()
+    try:
+        now = datetime(2026, 11, 7, 12, 0)
+        done_ts = datetime(2026, 11, 7, 11, 30)
+        db.add(Settings(
+            id=1,
+            gallery_new_labeler="agy",
+            gallery_labeling_enabled=True,
+            gallery_labeling_daily_cap=5,
+            gallery_labeling_since=now - timedelta(days=1),
+        ))
+        f_del = tmp_path / "s-del.jpg"
+        f_pend = tmp_path / "s-pend.jpg"
+        f_done = tmp_path / "s-done.jpg"
+        f_single = tmp_path / "s-single.jpg"
+        for p in (f_del, f_pend, f_done, f_single):
+            p.write_bytes(b"img")
+
+        row_del = GalleryImage(
+            keyword="k", source_image_url=_unique_url("s-del"),
+            local_path=str(f_del), public_url="http://p/sd", width=600, height=600,
+            source_engine="bing", downloaded_at=now - timedelta(minutes=25), label_pending=False,
+        )
+        row_pend = GalleryImage(
+            keyword="k", source_image_url=_unique_url("s-pend"),
+            local_path=str(f_pend), public_url="http://p/sp", width=600, height=600,
+            source_engine="bing", downloaded_at=now - timedelta(minutes=20), label_pending=False,
+        )
+        row_done = GalleryImage(
+            keyword="k", source_image_url=_unique_url("s-done"),
+            local_path=str(f_done), public_url="http://p/so", width=600, height=600,
+            source_engine="bing", downloaded_at=now - timedelta(minutes=15), label_pending=False,
+        )
+        row_single = GalleryImage(
+            keyword="k", source_image_url=_unique_url("s-single"),
+            local_path=str(f_single), public_url="http://p/ss", width=600, height=600,
+            source_engine="bing", downloaded_at=now - timedelta(minutes=10), label_pending=False,
+        )
+        db.add_all([row_del, row_pend, row_done, row_single])
+        db.commit()
+
+        lease_client = _FakeLeaseRedis()
+        OtherSession = sessionmaker(bind=eng)
+
+        def acquire_and_race(client, row_id, owner):
+            if not client.set(f"{muse_labeler.LEASE_PREFIX}{row_id}", owner, nx=True, ex=muse_labeler.LEASE_SECONDS):
+                return False
+            with OtherSession() as other:
+                if row_id == row_del.id:
+                    other.query(GalleryImage).filter_by(id=row_id).update({"is_deleted": True})
+                elif row_id == row_pend.id:
+                    other.query(GalleryImage).filter_by(id=row_id).update({"label_pending": True})
+                elif row_id in (row_done.id, row_single.id):
+                    other.query(GalleryImage).filter_by(id=row_id).update({"labeled_at": done_ts})
+                other.commit()
+            return True
+
+        with patch("app.tasks.gallery_labels.SessionLocal", return_value=db), \
+             patch.object(muse_labeler, "redis_client", return_value=lease_client), \
+             patch.object(muse_labeler, "acquire_lease", side_effect=acquire_and_race), \
+             patch("app.tasks.gallery_labels.label_image") as mock_label:
+            label_gallery_image(row_single.id)
+            mock_label.assert_not_called()
+            assert lease_client._data == {}
+
+            db.query(GalleryImage).filter_by(id=row_single.id).update({"labeled_at": None})
+            db.commit()
+            # Keep row_single out of sweep by marking deleted before sweep starts
+            row_single.is_deleted = True
+            db.commit()
+
+            processed = label_new_gallery_images(db=db, now=now)
+
+        assert processed == 0
+        mock_label.assert_not_called()
+        assert _mock_budget_redis.get(_get_today_key()) is None
+        assert lease_client._data == {}
+    finally:
+        orig_close()
+        eng.dispose()
+
+
+def test_agy_standalone_refreshes_after_call_skips_stale_and_preserves_manual(tmp_path, _mock_budget_redis):
+    from sqlalchemy.orm import sessionmaker
+    from app.services import muse_labeler
+    from app.services.gallery_label_budget import _get_today_key
+
+    eng, db, orig_close = _sqlite_session()
+    try:
+        now = datetime(2026, 11, 7, 12, 0)
+        done_ts = datetime(2026, 11, 7, 11, 45)
+        db.add(Settings(
+            id=1,
+            gallery_new_labeler="agy",
+            gallery_labeling_enabled=True,
+            gallery_labeling_daily_cap=10,
+            gallery_labeling_since=now - timedelta(days=1),
+        ))
+        paths = [tmp_path / f"inflight_{i}.jpg" for i in range(5)]
+        for p in paths:
+            p.write_bytes(b"img")
+
+        r_done = GalleryImage(
+            keyword="k", source_image_url=_unique_url("if-done"),
+            local_path=str(paths[0]), public_url="http://p/0", width=600, height=600,
+            source_engine="bing", downloaded_at=now - timedelta(minutes=25), label_pending=False,
+        )
+        r_del = GalleryImage(
+            keyword="k", source_image_url=_unique_url("if-del"),
+            local_path=str(paths[1]), public_url="http://p/1", width=600, height=600,
+            source_engine="bing", downloaded_at=now - timedelta(minutes=20), label_pending=False,
+        )
+        r_pend = GalleryImage(
+            keyword="k", source_image_url=_unique_url("if-pend"),
+            local_path=str(paths[2]), public_url="http://p/2", width=600, height=600,
+            source_engine="bing", downloaded_at=now - timedelta(minutes=15), label_pending=False,
+        )
+        r_manual = GalleryImage(
+            keyword="lando norris", source_image_url=_unique_url("if-manual"),
+            local_path=str(paths[3]), public_url="http://p/3", width=600, height=600,
+            source_engine="bing", downloaded_at=now - timedelta(minutes=10), label_pending=False,
+        )
+        r_single_err = GalleryImage(
+            keyword="max verstappen", source_image_url=_unique_url("if-single-err"),
+            local_path=str(paths[4]), public_url="http://p/4", width=600, height=600,
+            source_engine="bing", downloaded_at=now - timedelta(minutes=5), label_pending=False,
+        )
+        db.add_all([r_done, r_del, r_pend, r_manual, r_single_err])
+        db.commit()
+
+        lease_client = _FakeLeaseRedis()
+        OtherSession = sessionmaker(bind=eng)
+
+        def fake_label(local_path, **kwargs):
+            with OtherSession() as other:
+                if local_path == str(paths[0]):
+                    other.query(GalleryImage).filter_by(id=r_done.id).update({"labeled_at": done_ts, "attributes": {"existing": True}})
+                elif local_path == str(paths[1]):
+                    other.query(GalleryImage).filter_by(id=r_del.id).update({"is_deleted": True})
+                elif local_path == str(paths[2]):
+                    other.query(GalleryImage).filter_by(id=r_pend.id).update({"label_pending": True})
+                elif local_path == str(paths[3]):
+                    other.query(GalleryImage).filter_by(id=r_manual.id).update({
+                        "attributes": {
+                            "manual_fields": ["people"],
+                            "people": [{"name": "Lando Norris", "source": "manual"}],
+                        }
+                    })
+                elif local_path == str(paths[4]):
+                    other.query(GalleryImage).filter_by(id=r_single_err.id).update({"labeled_at": done_ts})
+                    other.commit()
+                    raise LabelerError("bad image")
+                other.commit()
+            return {"shot_type": "portrait", "people": [{"name": "Other", "confidence": 0.9}]}
+
+        with patch("app.tasks.gallery_labels.SessionLocal", return_value=db), \
+             patch.object(muse_labeler, "redis_client", return_value=lease_client), \
+             patch("app.tasks.gallery_labels.label_image", side_effect=fake_label), \
+             patch("app.tasks.gallery_labels.time.sleep"):
+            label_gallery_image(r_single_err.id)
+            assert r_single_err.labeled_at == done_ts
+            assert r_single_err.label_attempts == 0
+            assert r_single_err.label_error is None
+            assert _mock_budget_redis.get(_get_today_key()) == "0"
+
+            processed = label_new_gallery_images(db=db, now=now)
+
+        assert processed == 1
+        assert r_done.labeled_at == done_ts and r_done.attributes == {"existing": True}
+        assert r_del.is_deleted is True and r_del.labeled_at is None
+        assert r_pend.label_pending is True and r_pend.labeled_at is None
+        assert r_manual.labeled_at is not None
+        assert r_manual.attributes["shot_type"] == "portrait"
+        assert r_manual.attributes["manual_fields"] == ["people"]
+        assert r_manual.attributes["people"] == [{"name": "Lando Norris", "source": "manual"}]
+        assert _mock_budget_redis.get(_get_today_key()) == "1"
+        assert lease_client._data == {}
+    finally:
+        orig_close()
+        eng.dispose()
+
+
+def test_agy_standalone_vanished_file_after_check_consumes_attempt_and_continues(tmp_path, _mock_budget_redis):
+    from PIL import Image
+    from app.services import ai_caption, muse_labeler
+    from app.services.gallery_label_budget import _get_today_key
+
+    eng, db, orig_close = _sqlite_session()
+    try:
+        now = datetime(2026, 11, 7, 12, 0)
+        db.add(Settings(
+            id=1,
+            gallery_new_labeler="agy",
+            gallery_labeling_enabled=True,
+            gallery_labeling_daily_cap=5,
+            gallery_labeling_since=now - timedelta(days=1),
+        ))
+        f_vanish = tmp_path / "vanish.jpg"
+        f_good = tmp_path / "remain.jpg"
+        Image.new("RGB", (100, 100), color="red").save(f_vanish, format="JPEG")
+        Image.new("RGB", (100, 100), color="blue").save(f_good, format="JPEG")
+
+        vanish = GalleryImage(
+            keyword="max verstappen", source_image_url=_unique_url("sa-vanish"),
+            local_path=str(f_vanish), public_url="http://p/sv", width=600, height=600,
+            source_engine="bing", downloaded_at=now - timedelta(minutes=20), label_pending=False,
+        )
+        good = GalleryImage(
+            keyword="charles leclerc", source_image_url=_unique_url("sa-remain"),
+            local_path=str(f_good), public_url="http://p/sr", width=600, height=600,
+            source_engine="bing", downloaded_at=now - timedelta(minutes=10), label_pending=False,
+        )
+        db.add_all([vanish, good])
+        db.commit()
+
+        lease_client = _FakeLeaseRedis()
+
+        def acquire_and_unlink(client, row_id, owner):
+            if not client.set(f"{muse_labeler.LEASE_PREFIX}{row_id}", owner, nx=True, ex=muse_labeler.LEASE_SECONDS):
+                return False
+            if row_id == vanish.id:
+                f_vanish.unlink(missing_ok=True)
+            return True
+
+        with patch.object(muse_labeler, "redis_client", return_value=lease_client), \
+             patch.object(muse_labeler, "acquire_lease", side_effect=acquire_and_unlink), \
+             patch.object(ai_caption, "call_agy_only", return_value='{"shot_type": "portrait"}'), \
+             patch.object(ai_caption, "log_ai_copy_event"), \
+             patch("app.tasks.gallery_labels.time.sleep"):
+            processed = label_new_gallery_images(db=db, now=now)
+
+        assert processed == 1
+        assert vanish.label_attempts == 1
+        assert "FileNotFoundError" in (vanish.label_error or "")
+        assert vanish.labeled_at is None
+        assert good.labeled_at is not None
+        assert _mock_budget_redis.get(_get_today_key()) == "1"
+        assert lease_client._data == {}
+    finally:
+        orig_close()
+        eng.dispose()
+
+
+def test_agy_standalone_post_call_commit_failure_releases_budget_and_lease(tmp_path, _mock_budget_redis):
+    from app.services import muse_labeler
+    from app.services.gallery_label_budget import _get_today_key
+
+    eng, db, orig_close = _sqlite_session()
+    try:
+        now = datetime.now(timezone.utc).replace(tzinfo=None)
+        db.add(Settings(
+            id=1,
+            gallery_new_labeler="agy",
+            gallery_labeling_enabled=True,
+            gallery_labeling_daily_cap=5,
+            gallery_labeling_since=now - timedelta(days=1),
+        ))
+        f = tmp_path / "commit-fail.jpg"
+        f.write_bytes(b"img")
+        img = GalleryImage(
+            keyword="max verstappen", source_image_url=_unique_url("agy-cf"),
+            local_path=str(f), public_url="http://p/cf", width=600, height=600,
+            source_engine="bing", downloaded_at=now, label_pending=False,
+        )
+        db.add(img)
+        db.commit()
+
+        lease_client = _FakeLeaseRedis()
+        real_commit = db.commit
+        commit_calls = 0
+
+        def fail_post_call_commit():
+            nonlocal commit_calls
+            commit_calls += 1
+            if commit_calls == 2:
+                raise RuntimeError("db write failed")
+            return real_commit()
+
+        with patch("app.tasks.gallery_labels.SessionLocal", return_value=db), \
+             patch.object(muse_labeler, "redis_client", return_value=lease_client), \
+             patch("app.tasks.gallery_labels.label_image", return_value={"shot_type": "portrait"}), \
+             patch.object(db, "commit", side_effect=fail_post_call_commit):
+            with pytest.raises(RuntimeError, match="db write failed"):
+                label_gallery_image(img.id)
+
+        assert _mock_budget_redis.get(_get_today_key()) == "0"
+        assert lease_client._data == {}
+    finally:
+        orig_close()
+        eng.dispose()
+
+
+def test_label_gallery_image_agy_ends_transaction_before_vision_call(tmp_path):
+    from app.services import muse_labeler
+
+    eng, db, orig_close = _sqlite_session()
+    try:
+        now = datetime.now(timezone.utc).replace(tzinfo=None)
+        db.add(Settings(
+            id=1,
+            gallery_new_labeler="agy",
+            gallery_labeling_enabled=True,
+            gallery_labeling_daily_cap=5,
+            gallery_labeling_since=now - timedelta(days=1),
+        ))
+        f = tmp_path / "single-tx.jpg"
+        f.write_bytes(b"img")
+        img = GalleryImage(
+            keyword="max verstappen", source_image_url=_unique_url("agy-tx"),
+            local_path=str(f), public_url="http://p/tx", width=600, height=600,
+            source_engine="bing", downloaded_at=now, label_pending=False,
+            attributes={"owner_hints": {"session": "race"}},
+        )
+        db.add(img)
+        db.commit()
+
+        seen = {}
+
+        def fake_label(path, **kwargs):
+            seen["in_tx"] = db.in_transaction()
+            seen["hints"] = kwargs.get("hints")
+            return {"shot_type": "portrait"}
+
+        lease_client = _FakeLeaseRedis()
+        with patch("app.tasks.gallery_labels.SessionLocal", return_value=db), \
+             patch.object(muse_labeler, "redis_client", return_value=lease_client), \
+             patch("app.tasks.gallery_labels.label_image", side_effect=fake_label):
+            label_gallery_image(img.id)
+
+        assert seen == {"in_tx": False, "hints": {"session": "race"}}
+        assert img.labeled_at is not None
+        assert lease_client._data == {}
+    finally:
+        orig_close()
+        eng.dispose()
+
+
+def test_agy_standalone_sweep_labeler_error_consumes_attempt_and_continues(tmp_path, _mock_budget_redis):
+    from app.services import muse_labeler
+    from app.services.gallery_label_budget import _get_today_key
+
+    eng, db, orig_close = _sqlite_session()
+    try:
+        now = datetime(2026, 11, 7, 12, 0)
+        db.add(Settings(
+            id=1,
+            gallery_new_labeler="agy",
+            gallery_labeling_enabled=True,
+            gallery_labeling_daily_cap=5,
+            gallery_labeling_since=now - timedelta(days=1),
+        ))
+        f_bad = tmp_path / "sa-bad.jpg"
+        f_good = tmp_path / "sa-good.jpg"
+        f_bad.write_bytes(b"corrupt")
+        f_good.write_bytes(b"good")
+
+        bad = GalleryImage(
+            keyword="max verstappen", source_image_url=_unique_url("sa-bad"),
+            local_path=str(f_bad), public_url="http://p/sb", width=600, height=600,
+            source_engine="bing", downloaded_at=now - timedelta(minutes=20), label_pending=False,
+        )
+        good = GalleryImage(
+            keyword="charles leclerc", source_image_url=_unique_url("sa-good"),
+            local_path=str(f_good), public_url="http://p/sg", width=600, height=600,
+            source_engine="bing", downloaded_at=now - timedelta(minutes=10), label_pending=False,
+        )
+        db.add_all([bad, good])
+        db.commit()
+
+        lease_client = _FakeLeaseRedis()
+        with patch.object(muse_labeler, "redis_client", return_value=lease_client), \
+             patch(
+                 "app.tasks.gallery_labels.label_image",
+                 side_effect=[LabelerError("AGY invalid image (agy_invalid_image)"), {"shot_type": "portrait"}],
+             ) as mock_label, \
+             patch("app.tasks.gallery_labels.time.sleep"):
+            processed = label_new_gallery_images(db=db, now=now)
+
+        assert processed == 1
+        assert mock_label.call_count == 2
+        assert bad.label_attempts == 1
+        assert "agy_invalid_image" in (bad.label_error or "")
+        assert bad.labeled_at is None
+        assert good.labeled_at is not None
+        assert _mock_budget_redis.get(_get_today_key()) == "1"
+        assert lease_client._data == {}
+    finally:
+        orig_close()
+        eng.dispose()
+
+
+def test_agy_standalone_vanished_file_after_check_consumes_attempt_and_continues(tmp_path, _mock_budget_redis):
+    from PIL import Image
+    from app.services import ai_caption, muse_labeler
+    from app.services.gallery_label_budget import _get_today_key
+
+    eng, db, orig_close = _sqlite_session()
+    try:
+        now = datetime(2026, 11, 7, 12, 0)
+        db.add(Settings(
+            id=1,
+            gallery_new_labeler="agy",
+            gallery_labeling_enabled=True,
+            gallery_labeling_daily_cap=5,
+            gallery_labeling_since=now - timedelta(days=1),
+        ))
+        f_vanish = tmp_path / "vanish.jpg"
+        f_good = tmp_path / "remain.jpg"
+        Image.new("RGB", (100, 100), color="red").save(f_vanish, format="JPEG")
+        Image.new("RGB", (100, 100), color="blue").save(f_good, format="JPEG")
+
+        vanish = GalleryImage(
+            keyword="max verstappen", source_image_url=_unique_url("sa-vanish"),
+            local_path=str(f_vanish), public_url="http://p/sv", width=600, height=600,
+            source_engine="bing", downloaded_at=now - timedelta(minutes=20), label_pending=False,
+        )
+        good = GalleryImage(
+            keyword="charles leclerc", source_image_url=_unique_url("sa-remain"),
+            local_path=str(f_good), public_url="http://p/sr", width=600, height=600,
+            source_engine="bing", downloaded_at=now - timedelta(minutes=10), label_pending=False,
+        )
+        db.add_all([vanish, good])
+        db.commit()
+
+        lease_client = _FakeLeaseRedis()
+
+        def acquire_and_unlink(client, row_id, owner):
+            if not client.set(f"{muse_labeler.LEASE_PREFIX}{row_id}", owner, nx=True, ex=muse_labeler.LEASE_SECONDS):
+                return False
+            if row_id == vanish.id:
+                f_vanish.unlink(missing_ok=True)
+            return True
+
+        with patch.object(muse_labeler, "redis_client", return_value=lease_client), \
+             patch.object(muse_labeler, "acquire_lease", side_effect=acquire_and_unlink), \
+             patch.object(ai_caption, "call_agy_only", return_value='{"shot_type": "portrait"}'), \
+             patch.object(ai_caption, "log_ai_copy_event"), \
+             patch("app.tasks.gallery_labels.time.sleep"):
+            processed = label_new_gallery_images(db=db, now=now)
+
+        assert processed == 1
+        assert vanish.label_attempts == 1
+        assert "FileNotFoundError" in (vanish.label_error or "")
+        assert vanish.labeled_at is None
+        assert good.labeled_at is not None
+        assert _mock_budget_redis.get(_get_today_key()) == "1"
+        assert lease_client._data == {}
+    finally:
+        orig_close()
+        eng.dispose()
+
+
+def test_agy_standalone_post_call_commit_failure_releases_budget_and_lease(tmp_path, _mock_budget_redis):
+    from app.services import muse_labeler
+    from app.services.gallery_label_budget import _get_today_key
+
+    eng, db, orig_close = _sqlite_session()
+    try:
+        now = datetime.now(timezone.utc).replace(tzinfo=None)
+        db.add(Settings(
+            id=1,
+            gallery_new_labeler="agy",
+            gallery_labeling_enabled=True,
+            gallery_labeling_daily_cap=5,
+            gallery_labeling_since=now - timedelta(days=1),
+        ))
+        f = tmp_path / "commit-fail.jpg"
+        f.write_bytes(b"img")
+        img = GalleryImage(
+            keyword="max verstappen", source_image_url=_unique_url("agy-cf"),
+            local_path=str(f), public_url="http://p/cf", width=600, height=600,
+            source_engine="bing", downloaded_at=now, label_pending=False,
+        )
+        db.add(img)
+        db.commit()
+
+        lease_client = _FakeLeaseRedis()
+        real_commit = db.commit
+        commit_calls = 0
+
+        def fail_post_call_commit():
+            nonlocal commit_calls
+            commit_calls += 1
+            if commit_calls == 2:
+                raise RuntimeError("db write failed")
+            return real_commit()
+
+        with patch("app.tasks.gallery_labels.SessionLocal", return_value=db), \
+             patch.object(muse_labeler, "redis_client", return_value=lease_client), \
+             patch("app.tasks.gallery_labels.label_image", return_value={"shot_type": "portrait"}), \
+             patch.object(db, "commit", side_effect=fail_post_call_commit):
+            with pytest.raises(RuntimeError, match="db write failed"):
+                label_gallery_image(img.id)
+
+        assert _mock_budget_redis.get(_get_today_key()) == "0"
+        assert lease_client._data == {}
+    finally:
+        orig_close()
+        eng.dispose()

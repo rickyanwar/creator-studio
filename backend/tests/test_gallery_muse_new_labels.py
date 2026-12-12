@@ -2,7 +2,7 @@ import importlib.util
 import io
 import json
 import sqlite3
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
@@ -68,9 +68,19 @@ def leases():
     return client
 
 
-@pytest.mark.parametrize("mode", ["muse", "app"])
-def test_download_mode(db, tmp_path, mode):
-    db.add(Settings(id=1, gallery_new_labeler=mode))
+@pytest.mark.parametrize(
+    ("mode", "enabled", "expected_pending"),
+    [
+        ("muse", False, True),
+        ("muse", True, True),
+        ("agy", True, True),
+        ("agy", False, False),
+        ("app", False, False),
+        ("app", True, False),
+    ],
+)
+def test_download_mode(db, tmp_path, mode, enabled, expected_pending):
+    db.add(Settings(id=1, gallery_new_labeler=mode, gallery_labeling_enabled=enabled))
     kw = GalleryKeyword(keyword="Max Verstappen", max_images=10)
     db.add(kw)
     db.commit()
@@ -87,10 +97,10 @@ def test_download_mode(db, tmp_path, mode):
          patch("app.services.gallery_labeler.gate_and_label_image", return_value=("face", True, {"sport": "motorsport"})) as gate:
         gallery_downloader.download_keyword.run(kw.id)
     row = db.query(GalleryImage).one()
-    assert row.label_pending is (mode == "muse")
-    assert gate.call_count == (mode == "app")
+    assert row.label_pending is expected_pending
+    assert gate.call_count == int(not expected_pending)
     enqueue.assert_not_called()
-    if mode == "muse":
+    if expected_pending:
         assert row.labeled_at is None
         assert row.attributes == {"pending_gate": {"allow_low_quality": False}}
     else:
@@ -293,3 +303,329 @@ def test_migration_revision():
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     assert (module.revision, module.down_revision) == ("c80000000055", "c80000000054")
+
+
+def test_agy_pending_sweep_immediate_eligibility_and_manual_fields(db, tmp_path):
+    from tests.test_gallery_label_budget import FakeBudgetRedis
+
+    now = datetime(2026, 11, 7, 12, 0)
+    db.add(Settings(
+        id=1,
+        gallery_new_labeler="agy",
+        gallery_labeling_enabled=True,
+        gallery_labeling_daily_cap=10,
+        gallery_muse_fallback_hours=6,
+    ))
+    young = photo(
+        db,
+        tmp_path,
+        downloaded_at=now - timedelta(minutes=1),
+        attributes={
+            "manual_fields": ["people"],
+            "people": [{"name": "Max Verstappen", "confidence": 1.0, "source": "manual"}],
+            "pending_gate": {"allow_low_quality": True},
+        },
+    )
+    budget_redis = FakeBudgetRedis()
+    client = leases()
+    with patch("app.services.gallery_label_budget.get_budget_redis_client", return_value=budget_redis), \
+         patch.object(muse_labeler, "redis_client", return_value=client), \
+         patch("app.services.gallery_labeler.gate_and_label_image", return_value=("face", True, {"sport": "motorsport", "people": [{"name": "Other", "confidence": 0.9}]})) as gate:
+        assert gallery_labels.label_new_gallery_images(db=db, now=now) == 1
+
+    gate.assert_called_once()
+    assert gate.call_args.kwargs["provider"] == "agy"
+    assert gate.call_args.kwargs["allow_low_quality"] is True
+    assert not young.label_pending
+    assert young.label == "face"
+    assert young.labeled_at == now
+    assert young.attributes["manual_fields"] == ["people"]
+    assert young.attributes["people"] == [{"name": "Max Verstappen", "confidence": 1.0, "source": "manual"}]
+    assert "pending_gate" not in young.attributes
+    from app.services.gallery_label_budget import _get_today_key
+    assert budget_redis.get(_get_today_key()) == "1"
+
+
+def test_agy_pending_honors_labeling_enabled_while_muse_fallback_still_runs(db, tmp_path):
+    now = datetime(2026, 11, 7, 12, 0)
+    db.add(Settings(
+        id=1,
+        gallery_new_labeler="agy",
+        gallery_labeling_enabled=False,
+        gallery_labeling_daily_cap=10,
+    ))
+    pending = photo(db, tmp_path, downloaded_at=now - timedelta(hours=10))
+    with patch("app.services.gallery_labeler.gate_and_label_image") as gate:
+        assert gallery_labels.label_new_gallery_images(db=db, now=now) == 0
+    gate.assert_not_called()
+    assert pending.label_pending is True
+
+
+def test_agy_pending_unavailable_defers_without_attempts_or_standalone(db, tmp_path):
+    from app.services.gallery_labeler import LabelerUnavailable
+    from tests.test_gallery_label_budget import FakeBudgetRedis
+
+    now = datetime(2026, 11, 7, 12, 0)
+    db.add(Settings(
+        id=1,
+        gallery_new_labeler="agy",
+        gallery_labeling_enabled=True,
+        gallery_labeling_daily_cap=5,
+        gallery_labeling_since=now - timedelta(days=1),
+    ))
+    first = photo(db, tmp_path, downloaded_at=now - timedelta(minutes=20))
+    second = photo(db, tmp_path, downloaded_at=now - timedelta(minutes=10))
+    standalone = photo(db, tmp_path, label_pending=False, downloaded_at=now - timedelta(minutes=5))
+    budget_redis = FakeBudgetRedis()
+    client = leases()
+    client.get.return_value = "agy"
+
+    with patch("app.services.gallery_label_budget.get_budget_redis_client", return_value=budget_redis), \
+         patch.object(muse_labeler, "redis_client", return_value=client), \
+         patch("app.services.gallery_labeler.gate_and_label_image", side_effect=LabelerUnavailable("agy busy")) as gate, \
+         patch("app.tasks.gallery_labels.label_image") as standalone_label:
+        assert gallery_labels.label_new_gallery_images(db=db, now=now) == 0
+
+    gate.assert_called_once()
+    standalone_label.assert_not_called()
+    assert first.label_pending is True and first.label_attempts == 0 and not first.is_deleted
+    assert second.label_pending is True and second.label_attempts == 0 and not second.is_deleted
+    assert standalone.labeled_at is None
+    assert Path(first.local_path).exists()
+    assert first.attributes == {"pending_gate": {"allow_low_quality": False}}
+    from app.services.gallery_label_budget import _get_today_key
+    assert budget_redis.get(_get_today_key()) == "0"
+    client.delete.assert_called_once_with(f"{muse_labeler.LEASE_PREFIX}{first.id}")
+
+
+def test_agy_pending_cap_and_releases_non_labeled_outcomes(db, tmp_path):
+    from tests.test_gallery_label_budget import FakeBudgetRedis
+
+    now = datetime(2026, 11, 7, 12, 0)
+    db.add(Settings(
+        id=1,
+        gallery_new_labeler="agy",
+        gallery_labeling_enabled=True,
+        gallery_labeling_daily_cap=1,
+    ))
+    parse_err = photo(db, tmp_path, downloaded_at=now - timedelta(minutes=30))
+    rejected = photo(db, tmp_path, downloaded_at=now - timedelta(minutes=25))
+    gate_only = photo(db, tmp_path, downloaded_at=now - timedelta(minutes=20))
+    labeled = photo(db, tmp_path, downloaded_at=now - timedelta(minutes=15))
+    capped = photo(db, tmp_path, downloaded_at=now - timedelta(minutes=10))
+    budget_redis = FakeBudgetRedis()
+    client = leases()
+    client.get.return_value = "agy"
+
+    outcomes = [
+        (None, False, None),
+        ("other", False, {}),
+        ("action", True, None),
+        ("face", True, {"sport": "motorsport"}),
+    ]
+    with patch("app.services.gallery_label_budget.get_budget_redis_client", return_value=budget_redis), \
+         patch.object(muse_labeler, "redis_client", return_value=client), \
+         patch("app.services.gallery_labeler.gate_and_label_image", side_effect=outcomes) as gate:
+        assert gallery_labels.label_new_gallery_images(db=db, now=now) == 3
+
+    assert gate.call_count == 4
+    assert parse_err.label_pending is True and parse_err.label_attempts == 1 and not parse_err.is_deleted
+    assert Path(parse_err.local_path).exists()
+    assert rejected.is_deleted is True and not rejected.label_pending
+    assert not Path(rejected.local_path).exists()
+    assert gate_only.label_pending is False and gate_only.labeled_at is None
+    assert labeled.label_pending is False and labeled.labeled_at == now
+    assert capped.label_pending is True and capped.labeled_at is None
+    from app.services.gallery_label_budget import _get_today_key
+    assert budget_redis.get(_get_today_key()) == "1"
+
+
+def test_muse_claim_and_results_guarded_when_agy_selected(db, tmp_path):
+    from app.api.labeler import ClaimRequest, ResultsRequest, claim, results
+
+    db.add(Settings(id=1, gallery_new_labeler="agy"))
+    pending = photo(db, tmp_path, downloaded_at=datetime(2026, 11, 7, 12))
+    other = photo(db, tmp_path, downloaded_at=datetime(2026, 11, 7, 13))
+
+    lease_store = {
+        f"{muse_labeler.LEASE_PREFIX}{pending.id}": "muse-old",
+        f"{muse_labeler.LEASE_PREFIX}{other.id}": "agy",
+    }
+    client = MagicMock()
+    client.get.side_effect = lambda k: lease_store.get(k)
+    client.delete.side_effect = lambda k: lease_store.pop(k, None)
+
+    with patch.object(muse_labeler, "redis_client", return_value=client):
+        claimed = claim(ClaimRequest(limit=10, worker="muse-old"), db, token=None)
+        res = results(
+            ResultsRequest(
+                worker="muse-old",
+                results=[
+                    {"id": pending.id, "label": "face", "usable": False, "reject_reason": "stale"},
+                    {"id": other.id, "label": "action", "usable": True},
+                ],
+            ),
+            db,
+            token=None,
+        )
+
+    assert claimed == []
+    assert res == {"saved": 0, "failed": 0, "skipped": [pending.id, other.id], "errors": []}
+    assert pending.label_pending is True and not pending.is_deleted and pending.labeled_at is None
+    assert Path(pending.local_path).exists()
+    assert other.label_pending is True and not other.is_deleted and other.labeled_at is None
+    assert f"{muse_labeler.LEASE_PREFIX}{pending.id}" not in lease_store
+    assert lease_store[f"{muse_labeler.LEASE_PREFIX}{other.id}"] == "agy"
+
+
+def test_agy_pending_releases_exact_reservation_day_across_utc_midnight(db, tmp_path):
+    from app.services.gallery_labeler import LabelerUnavailable
+    from tests.test_gallery_label_budget import FakeBudgetRedis
+
+    now = datetime(2026, 11, 7, 23, 59, 59)
+    s = Settings(
+        id=1,
+        gallery_new_labeler="agy",
+        gallery_labeling_enabled=True,
+        gallery_labeling_daily_cap=5,
+    )
+    db.add(s)
+    pending = photo(db, tmp_path, downloaded_at=now - timedelta(minutes=5))
+    budget_redis = FakeBudgetRedis()
+    client = leases()
+    client.get.return_value = "agy"
+    day1 = datetime(2026, 11, 7, 23, 59, 59, tzinfo=timezone.utc)
+    day2 = datetime(2026, 11, 8, 0, 0, 1, tzinfo=timezone.utc)
+    fake_dt = MagicMock()
+    fake_dt.now.side_effect = [day1, day2]
+
+    with patch("app.tasks.gallery_labels.datetime", fake_dt), \
+         patch("app.services.gallery_label_budget.get_budget_redis_client", return_value=budget_redis), \
+         patch.object(muse_labeler, "redis_client", return_value=client), \
+         patch("app.services.gallery_labeler.gate_and_label_image", side_effect=LabelerUnavailable("busy")):
+        processed, deferred = gallery_labels._fallback_pending_images(db, s, now)
+
+    assert (processed, deferred) == (0, True)
+    assert budget_redis.get("gallery:label_budget:2026-11-07") == "0"
+    assert budget_redis.get("gallery:label_budget:2026-11-08") is None
+    assert pending.label_pending is True and pending.label_attempts == 0
+
+
+def test_agy_pending_refreshes_under_lease_skips_stale_marks_missing_and_preserves_manual_labeled_at(db, tmp_path):
+    from tests.test_gallery_label_budget import FakeBudgetRedis
+
+    now = datetime(2026, 11, 7, 12, 0)
+    existing_ts = datetime(2026, 11, 7, 11, 0)
+    s = Settings(
+        id=1,
+        gallery_new_labeler="agy",
+        gallery_labeling_enabled=True,
+        gallery_labeling_daily_cap=5,
+    )
+    db.add(s)
+    finished = photo(db, tmp_path, downloaded_at=now - timedelta(minutes=30))
+    missing = photo(db, tmp_path, downloaded_at=now - timedelta(minutes=20))
+    Path(missing.local_path).unlink()
+    manual_pending = photo(
+        db,
+        tmp_path,
+        downloaded_at=now - timedelta(minutes=10),
+        labeled_at=existing_ts,
+        attributes={
+            "manual_fields": ["people"],
+            "people": [{"name": "Charles Leclerc", "source": "manual"}],
+            "pending_gate": None,
+        },
+    )
+    budget_redis = FakeBudgetRedis()
+    client = leases()
+    client.get.return_value = "agy"
+
+    def acquire_and_race(_client, row_id, _owner):
+        if row_id == finished.id:
+            with sessionmaker(bind=db.get_bind())() as other:
+                other.query(GalleryImage).filter_by(id=finished.id).update(
+                    {"label_pending": False, "labeled_at": existing_ts}
+                )
+                other.commit()
+        return True
+
+    with patch("app.services.gallery_label_budget.get_budget_redis_client", return_value=budget_redis), \
+         patch.object(muse_labeler, "redis_client", return_value=client), \
+         patch.object(muse_labeler, "acquire_lease", side_effect=acquire_and_race), \
+         patch("app.services.gallery_labeler.gate_and_label_image", return_value=("action", True, None)) as gate:
+        processed, deferred = gallery_labels._fallback_pending_images(db, s, now)
+
+    assert (processed, deferred) == (1, False)
+    gate.assert_called_once()
+    assert gate.call_args.kwargs["allow_low_quality"] is False
+    assert finished.label_pending is False and finished.labeled_at == existing_ts
+    assert missing.label_attempts == 3 and missing.label_error == "file missing" and missing.label_pending is True
+    assert manual_pending.label_pending is False
+    assert manual_pending.labeled_at == existing_ts
+    assert manual_pending.attributes == {
+        "manual_fields": ["people"],
+        "people": [{"name": "Charles Leclerc", "source": "manual"}],
+    }
+    from app.services.gallery_label_budget import _get_today_key
+    assert budget_redis.get(_get_today_key()) == "0"
+
+
+def test_agy_pending_refreshes_after_inflight_call_skips_completed_and_preserves_new_manual_hints(db, tmp_path):
+    from tests.test_gallery_label_budget import FakeBudgetRedis
+
+    now = datetime(2026, 11, 7, 12, 0)
+    s = Settings(
+        id=1,
+        gallery_new_labeler="agy",
+        gallery_labeling_enabled=True,
+        gallery_labeling_daily_cap=5,
+    )
+    db.add(s)
+    inflight_done = photo(db, tmp_path, downloaded_at=now - timedelta(minutes=20))
+    inflight_edited = photo(db, tmp_path, downloaded_at=now - timedelta(minutes=10))
+    budget_redis = FakeBudgetRedis()
+    client = leases()
+    client.get.return_value = "agy"
+
+    calls = 0
+
+    def gate_with_inflight_db_change(_bytes, **_kwargs):
+        nonlocal calls
+        calls += 1
+        with sessionmaker(bind=db.get_bind())() as other:
+            if calls == 1:
+                other.query(GalleryImage).filter_by(id=inflight_done.id).update(
+                    {"is_deleted": True, "label_pending": False}
+                )
+                other.commit()
+                return ("other", False, {})
+            other.query(GalleryImage).filter_by(id=inflight_edited.id).update(
+                {
+                    "attributes": {
+                        "manual_fields": ["people"],
+                        "people": [{"name": "Lando Norris", "source": "manual"}],
+                        "pending_gate": {"allow_low_quality": False},
+                    }
+                }
+            )
+            other.commit()
+            return ("face", True, {"sport": "motorsport", "people": [{"name": "Other", "confidence": 0.8}]})
+
+    with patch("app.services.gallery_label_budget.get_budget_redis_client", return_value=budget_redis), \
+         patch.object(muse_labeler, "redis_client", return_value=client), \
+         patch("app.services.gallery_labeler.gate_and_label_image", side_effect=gate_with_inflight_db_change):
+        processed, deferred = gallery_labels._fallback_pending_images(db, s, now)
+
+    assert (processed, deferred) == (1, False)
+    assert inflight_done.is_deleted is True and inflight_done.label_pending is False
+    assert inflight_done.label_error is None
+    assert Path(inflight_done.local_path).exists()
+    assert inflight_edited.label_pending is False
+    assert inflight_edited.labeled_at == now
+    assert inflight_edited.attributes["sport"] == "motorsport"
+    assert inflight_edited.attributes["manual_fields"] == ["people"]
+    assert inflight_edited.attributes["people"] == [{"name": "Lando Norris", "source": "manual"}]
+    assert "pending_gate" not in inflight_edited.attributes
+    from app.services.gallery_label_budget import _get_today_key
+    assert budget_redis.get(_get_today_key()) == "1"

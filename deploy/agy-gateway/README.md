@@ -21,18 +21,32 @@ For `POST /v1/chat/completions`:
      on invalid or ineligible requests.
    - Runs `agy` using the ordinary `SessionScheduler` and `Policy` limits,
      declining immediately on `busy` or `gap` without waiting out
-     `AGY_QUEUE_WAIT_S`, and returning the normal `200` OpenAI reply with
-     `model: "agy/<model>"` and `X-Engine: agy` on success.
+     `AGY_QUEUE_WAIT_S` by default, and returning the normal `200` OpenAI reply
+     with `model: "agy/<model>"` and `X-Engine: agy` on success.
+   - When `X-Agy-Wait-Gap: 1` is also set alongside `X-Agy-Only`, waits up to
+     the bounded `AGY_QUEUE_WAIT_S` **only** for inter-call `gap` (returning
+     `429` `error.code="gap_timeout"` if the wait expires without forwarding).
+     `busy` (including after waiting out a gap), scheduled rest, quota, and all
+     other failures remain immediate.
    - If `agy` cannot serve, returns an explicit non-2xx OpenAI-style error JSON
-     without forwarding (`429` for pacing/busy/quota outcomes such as `busy`,
-     `gap`, `break`, `weekly_pace`, `quota`;
+     without forwarding (`429` for pacing/busy/rate-limit/quota outcomes such as
+     `busy`, `gap`, `gap_timeout`, `break`, `weekly_pace`, `rate_limit`, `quota`;
      `503` for scheduled rest or unavailable/failed `agy` such as `codex_block`,
      `all_unavailable`, `no_accounts`, `disabled`, `banned`, `cooldown`,
-     `quiet`, `five_hour_floor`, `timeout`, `error`). Callers such as Studio
-     treat this non-2xx error as a strict decline and immediately fall through
-     to their configured emergency backup path rather than waiting or retrying
-     on 9Router through the gateway. Error responses never expose secrets,
-     prompts, or raw provider errors.
+     `quiet`, `five_hour_floor`, `timeout`, `error`). Ambiguous `429` /
+     `RESOURCE_EXHAUSTED` / rate-limit CLI failures return `429` with
+     `error.code="rate_limit"` and trigger ordinary cooldown without persisting
+     `quota_cooldown_until`. On scheduling or cooldown/floor/pace refusals
+     (`codex_block`, `all_unavailable`, `cooldown`, `five_hour_floor`,
+     `weekly_pace`), strict mode maps the error to `429` (`error.code="quota"`)
+     when every enabled, unbanned account has confirmed quota exhaustion (an
+     active `quota_cooldown_until` marker from an explicit quota runner error,
+     or a fresh usage snapshot with active five-hour or weekly remaining
+     `<= 0%`). Temporary pacing, ambiguous rate limits, error cooldowns,
+     positive reserve floors, and stale/expired snapshots keep their normal
+     non-quota codes so callers can distinguish pacing waits from actual quota
+     exhaustion. Error responses never expose secrets, prompts, or raw
+     provider errors.
 2. **Bypass header:** if the request has `X-Agy-Bypass: 1` (or `true`) without
    `X-Agy-Only`, the header is stripped and the request is always forwarded to
    9Router (the news copywriter uses this so it stays on Codex).
@@ -96,7 +110,7 @@ Each account has its own independent `Policy` and state file
 | Weekly pacing | `10%` floor + `10%` burst / `7 d` | Spreads weekly budget linearly (`used <= elapsed * (100 - floor) + burst`) |
 | Stale snapshot | `> 3 h` | Usage snapshots older than 3 hours are ignored for quota rules |
 | Error ladder | `0 / 2 min / 10 min / 30 min` | Consecutive `error`/`timeout` outcomes trigger 0 s, 120 s, 600 s, 1800 s cooldown; reset on `ok` |
-| Quota cooldown | Until 5 h reset (or `+1 h`) | `quota` outcome rests until `five_hour_reset_epoch` (or `now + 3600 s`) |
+| Quota cooldown | Until 5 h reset (or `+1 h`) | `quota` and `rate_limit` outcomes rest until `five_hour_reset_epoch` (or `now + 3600 s`); only confirmed `quota` persists `quota_cooldown_until` |
 | Ban latch | Manual clear required | `banned` outcome latches `banned=true` in `<name>.json` until cleared by an operator |
 
 ## Install

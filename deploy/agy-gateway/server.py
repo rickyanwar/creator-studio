@@ -307,6 +307,27 @@ class GatewayServer:
         ok, _ = acc.policy.availability()
         return bool(ok)
 
+    def all_usable_accounts_quota_exhausted(self) -> bool:
+        """Return True when >=1 enabled, unbanned account exists and all are quota exhausted."""
+        eligible = 0
+        for acc in self.accounts:
+            try:
+                avail_ok, avail_reason = acc.policy.availability()
+            except Exception:
+                return False
+            if not avail_ok and avail_reason in ("disabled", "banned"):
+                continue
+            eligible += 1
+            checker = getattr(acc.policy, "is_quota_exhausted", None)
+            if not callable(checker):
+                return False
+            try:
+                if checker() is not True:
+                    return False
+            except Exception:
+                return False
+        return eligible > 0
+
     def is_allowed_auth(self, auth_header: str | None) -> bool:
         if not auth_header or not self.cfg.allowed_keys:
             return False
@@ -466,6 +487,10 @@ def _is_agy_only_header(headers: Any) -> bool:
     return _is_truthy_header(headers, "X-Agy-Only")
 
 
+def _is_wait_gap_header(headers: Any) -> bool:
+    return _is_truthy_header(headers, "X-Agy-Wait-Gap")
+
+
 _STRICT_BAD_REQUEST_REASONS = frozenset({
     "invalid_request_body",
     "invalid_json",
@@ -499,6 +524,7 @@ _STRICT_RATE_LIMIT_REASONS = frozenset({
     "gap_timeout",
     "break",
     "weekly_pace",
+    "rate_limit",
     "quota",
 })
 
@@ -514,6 +540,14 @@ _STRICT_UNAVAILABLE_REASONS = frozenset({
     "five_hour_floor",
     "timeout",
     "error",
+})
+
+_STRICT_QUOTA_EVIDENCE_REASONS = frozenset({
+    "codex_block",
+    "all_unavailable",
+    "cooldown",
+    "five_hour_floor",
+    "weekly_pace",
 })
 
 
@@ -815,16 +849,23 @@ class _RequestHandler(BaseHTTPRequestHandler):
         )
         img_count = translate.count_request_images(body_obj)
 
+        wait_reasons = ("gap",) if _is_wait_gap_header(self.headers) else ()
         agy_status, account, waited_ms = self._try_agy_chat_completions(
             path,
             body_obj,
             req_model,
             img_count,
             t0=t0,
-            allow_wait=False,
+            wait_reasons=wait_reasons,
         )
         if agy_status == "served":
             return
+
+        if (
+            agy_status in _STRICT_QUOTA_EVIDENCE_REASONS
+            and self.gateway.all_usable_accounts_quota_exhausted()
+        ):
+            agy_status = "quota"
 
         self._send_strict_error(
             path,
@@ -952,13 +993,14 @@ class _RequestHandler(BaseHTTPRequestHandler):
         if agy_status == "served":
             return
 
+        forward_reason = "quota" if agy_status == "rate_limit" else agy_status
         self._forward_and_send(
             "POST",
             path,
             query,
             body_bytes,
             t0=t0,
-            reason=agy_status,
+            reason=forward_reason,
             account=account,
             model=req_model,
             images=img_count,
@@ -1017,6 +1059,7 @@ class _RequestHandler(BaseHTTPRequestHandler):
         if agy_status == "served":
             return
 
+        forward_reason = "quota" if agy_status == "rate_limit" else agy_status
         self._log_and_send_upstream(
             "POST",
             path,
@@ -1024,7 +1067,7 @@ class _RequestHandler(BaseHTTPRequestHandler):
             up_headers,
             up_body,
             t0=t0,
-            reason=f"upstream_first_no_agy:{agy_status}",
+            reason=f"upstream_first_no_agy:{forward_reason}",
             account=account,
             model=req_model,
             images=img_count,
@@ -1039,7 +1082,7 @@ class _RequestHandler(BaseHTTPRequestHandler):
         img_count: int,
         *,
         t0: float,
-        allow_wait: bool = True,
+        wait_reasons: tuple[str, ...] = ("gap", "busy"),
     ) -> tuple[str, str | None, int]:
         eligible, elig_reason = translate.is_eligible(body_obj, self.gateway.cfg)
         if not eligible:
@@ -1062,7 +1105,7 @@ class _RequestHandler(BaseHTTPRequestHandler):
         acquired = False
         acq_reason = "error"
         wait_t0 = time.monotonic()
-        max_wait = max(0.0, float(self.gateway.cfg.queue_wait_s)) if allow_wait else 0.0
+        max_wait = max(0.0, float(self.gateway.cfg.queue_wait_s)) if wait_reasons else 0.0
         slept = False
 
         while True:
@@ -1081,7 +1124,7 @@ class _RequestHandler(BaseHTTPRequestHandler):
             if acquired:
                 break
 
-            if acq_reason not in ("gap", "busy"):
+            if acq_reason not in wait_reasons:
                 break
 
             if max_wait <= 0.0:

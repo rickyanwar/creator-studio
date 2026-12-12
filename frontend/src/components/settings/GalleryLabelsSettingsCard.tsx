@@ -79,15 +79,16 @@ export function GalleryLabelsSettingsCard({
         <select
           id="gallery-new-labeler"
           aria-describedby="gallery-new-labeler-help"
-          className="h-9 px-3 rounded-[8px] border border-line bg-surface text-text text-sm w-44"
+          className="h-9 px-3 rounded-[8px] border border-line bg-surface text-text text-sm w-56"
           value={settings?.gallery_new_labeler ?? "app"}
           onChange={(e) => update("gallery_new_labeler", e.target.value)}
         >
           <option value="app">App (9Router)</option>
           <option value="muse">Muse</option>
+          <option value="agy">AGY first, Codex fallback</option>
         </select>
         <p id="gallery-new-labeler-help" className="text-xs text-text2 mt-1">
-          Muse labels new gallery photos so they use no 9Router quota. Photos wait for Muse and are not used until labeled.
+          Pending photos are available after they pass the quality check. In AGY mode, Codex handles requests when AGY quota is exhausted.
         </p>
       </div>
 

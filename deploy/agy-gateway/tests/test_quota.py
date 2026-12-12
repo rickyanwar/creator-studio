@@ -79,21 +79,93 @@ class TestClassifyFailure:
     @pytest.mark.parametrize(
         "marker",
         [
+            "You have exhausted your quota",
+            "You have exhausted your quota for today",
+            "quota exhausted",
+            "insufficient_quota",
+            "insufficient quota",
+            "Daily quota reached",
+            "Daily quota exceeded",
+            "Weekly quota reached",
+            "Weekly quota exhausted",
+            "Five-hour quota exhausted",
+            "five hour quota exceeded",
+            "5-hour quota depleted",
+            "Account quota exhausted",
+            "Quota exceeded for today",
+            "Your quota has been depleted",
+        ],
+    )
+    def test_explicit_quota_markers(self, marker: str):
+        assert classify_failure(1, "", marker) == "quota"
+        assert classify_failure(1, marker, "") == "quota"
+
+    @pytest.mark.parametrize(
+        "marker",
+        [
             "HTTP 429",
             "status: 429",
             "429 Too Many Requests",
             "RESOURCE_EXHAUSTED",
-            "You have exhausted your quota for today",
-            "Quota exceeded",
             "Rate limit reached",
             "Too many requests, slow down",
+            "quota",
+            "Quota exceeded",
+            "Quota has been exceeded",
+            "429 daily quota used: 25%",
+            "429 daily quota limit is 100",
+            "Quota exceeded for quota metric 'Generate Content API requests per minute' and limit 'GenerateContent request limit per minute for a region'",
+            "Quota exceeded for quota metric 'Tokens per minute'",
+            "Quota exceeded for quota metric 'Generate Content API requests per day'",
+            "Requests per minute quota exceeded",
+            "Tokens per second quota exhausted",
+            "Per-minute quota reached",
+            "Per-second rate limit exceeded",
+            "RPM limit exceeded",
+            "TPM quota reached",
         ],
     )
-    def test_quota_markers(self, marker: str):
-        assert classify_failure(1, "", marker) == "quota"
+    def test_ambiguous_and_transient_rate_limit_markers(self, marker: str):
+        assert classify_failure(1, "", marker) == "rate_limit"
+        assert classify_failure(1, marker, "") == "rate_limit"
 
     def test_banned_takes_precedence_over_quota(self):
         assert classify_failure(1, "HTTP 403 Forbidden", "status: 429 quota") == "banned"
+        assert (
+            classify_failure(
+                1,
+                '{"status": "FAILED", "error": {"code": 429, "message": "You have exhausted your quota"}}',
+                "Account disabled",
+            )
+            == "banned"
+        )
+        assert (
+            classify_failure(
+                1,
+                '{"status": "FAILED", "code": 429, "error": {"message": "HTTP 403 Forbidden"}}',
+                "",
+            )
+            == "banned"
+        )
+
+    def test_bare_structured_403_not_treated_as_banned(self):
+        assert classify_failure(1, '{"status": "FAILED", "code": 403}', "") == "error"
+        assert (
+            classify_failure(
+                1,
+                '{"status": "FAILED", "error": {"code": 403, "message": "caller lacks permission"}}',
+                "",
+            )
+            == "error"
+        )
+        assert (
+            classify_failure(
+                1,
+                '{"status": "FAILED", "error": {"code": "403", "message": "permission denied"}}',
+                "",
+            )
+            == "error"
+        )
 
     def test_generic_error(self):
         assert classify_failure(1, "connection reset", "timeout") == "error"
@@ -129,8 +201,89 @@ class TestClassifyFailure:
         )
         assert classify_failure(1, banned_stdout, "") == "banned"
 
-        quota_stdout = (
+        rate_limit_stdout = (
             '{"status": "FAILED", '
             '"error": {"status": "RESOURCE_EXHAUSTED", "message": "slow down"}}'
         )
+        assert classify_failure(1, rate_limit_stdout, "") == "rate_limit"
+
+        quota_stdout = (
+            '{"status": "FAILED", '
+            '"error": {"status": "RESOURCE_EXHAUSTED", "message": "Quota exceeded for today"}}'
+        )
         assert classify_failure(1, quota_stdout, "") == "quota"
+
+    def test_json_stdout_exact_insufficient_quota_code_and_transient_precedence(self):
+        assert (
+            classify_failure(1, '{"status": "FAILED", "code": "insufficient_quota"}', "")
+            == "quota"
+        )
+        assert (
+            classify_failure(
+                1,
+                '{"status": "FAILED", "error": {"code": "insufficient_quota", "message": "upstream failure"}}',
+                "",
+            )
+            == "quota"
+        )
+        assert (
+            classify_failure(
+                1,
+                '{"status": "FAILED", "error": {"code": "insufficient_quota", "message": "Quota exceeded for quota metric \'Requests per minute\'"}}',
+                "",
+            )
+            == "rate_limit"
+        )
+        # Non-exact code values (e.g. prefix/suffix or arbitrary field) do not match
+        assert (
+            classify_failure(
+                1,
+                '{"status": "FAILED", "code": "insufficient_quota_info"}',
+                "",
+            )
+            == "error"
+        )
+
+    @pytest.mark.parametrize(
+        "stdout",
+        [
+            '{"status": "FAILED", "code": 429, "message": "upstream failure"}',
+            '{"status": "FAILED", "code": "429", "message": "upstream failure"}',
+            '{"status": 429}',
+            '{"status": "429"}',
+            '{"status": "FAILED", "status_code": 429}',
+            '{"status": "FAILED", "http_status": "429"}',
+            '{"status": "FAILED", "error": {"code": 429, "message": "upstream failure"}}',
+            '{"status": "FAILED", "error": {"code": "429", "message": "Quota exceeded"}}',
+            '{"status": "FAILED", "error": {"error": {"code": 429}}}',
+            '{"status": "FAILED", "detail": {"code": "429"}}',
+            '{"status": "FAILED", "error": {"code": 429, "status": "RESOURCE_EXHAUSTED", "message": "Quota exceeded for quota metric \'Generate Content API requests per minute\'"}}',
+        ],
+    )
+    def test_json_stdout_detects_structured_429_and_metric_throttle_as_rate_limit(self, stdout: str):
+        assert classify_failure(1, stdout, "") == "rate_limit"
+
+    def test_json_stdout_ignores_success_response_and_arbitrary_fields(self):
+        success_with_code = (
+            '{"status": "SUCCESS", "code": 429, '
+            '"response": "You have exhausted your quota"}'
+        )
+        assert classify_failure(0, success_with_code, "") == "error"
+
+        success_nonzero_exit = (
+            '{"status": "SUCCESS", '
+            '"response": "HTTP 429 code 429 Quota exceeded You have exhausted your quota"}'
+        )
+        assert classify_failure(1, success_nonzero_exit, "") == "error"
+
+        arbitrary_fields = (
+            '{"status": "FAILED", '
+            '"id": 429, '
+            '"tokens": 429, '
+            '"code": true, '
+            '"metadata": {"code": 429, "status": "429"}, '
+            '"usage": {"input_tokens": 403, "output_tokens": 429}, '
+            '"quota_remaining": 0, '
+            '"error": {"code": 4290, "message": "upstream gateway error"}}'
+        )
+        assert classify_failure(1, arbitrary_fields, "") == "error"

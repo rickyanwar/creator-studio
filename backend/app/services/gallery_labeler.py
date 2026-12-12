@@ -154,16 +154,82 @@ def build_gate_and_label_prompt(keyword: str | None = None, subject: str | None 
     )
 
 
+def _call_agy_vision(content: list[dict], *, max_tokens: int, context: str) -> str:
+    """Run strict AGY-only vision once; on explicit quota exhaustion try Codex once via 9Router."""
+    import time
+    from app.services import ai_caption
+    from app.services.nine_router import CODEX_FALLBACK_MODEL
+
+    t0 = time.monotonic()
+    models_tried = ["agy"]
+    outcome = "failed"
+    final_provider: str | None = None
+    error_message: str | None = None
+    try:
+        raw = ai_caption.call_agy_only(
+            content,
+            timeout=75.0,
+            temperature=0,
+            max_tokens=max_tokens,
+            wait_for_gap=True,
+        )
+        outcome = "success"
+        final_provider = "agy"
+        return raw
+    except ai_caption.AgyOnlyUnavailable as exc:
+        if exc.kind == "agy_invalid_image":
+            error_message = exc.kind
+            raise LabelerError(f"AGY invalid image ({exc.kind})") from None
+        if exc.kind != "agy_quota_exhausted":
+            error_message = exc.kind
+            raise LabelerUnavailable(f"AGY unavailable ({exc.kind})") from None
+        agy_reason = exc.kind
+        models_tried.append(CODEX_FALLBACK_MODEL)
+        try:
+            raw = ai_caption.call_router_model(
+                content,
+                CODEX_FALLBACK_MODEL,
+                timeout=30.0,
+                temperature=0,
+                bypass_agy=True,
+                max_tokens=max_tokens,
+            )
+            outcome = "recovered"
+            final_provider = "codex"
+            error_message = agy_reason
+            return raw
+        except Exception as codex_exc:
+            codex_reason = ai_caption.classify_router_error(codex_exc, prefix="codex")
+            error_message = codex_reason
+            raise LabelerUnavailable(f"AGY quota exhausted; Codex unavailable ({codex_reason})") from None
+    except Exception as exc:
+        error_message = ai_caption.classify_router_error(exc, prefix="agy")
+        raise LabelerError(f"AGY error ({error_message})") from None
+    finally:
+        ai_caption.log_ai_copy_event(
+            context=context,
+            fanpage_id=None,
+            article_id=None,
+            outcome=outcome,
+            models_tried=models_tried,
+            final_provider=final_provider,
+            error_message=error_message,
+            latency_ms=int((time.monotonic() - t0) * 1000),
+        )
+
+
 def gate_and_label_image(
     image_bytes: bytes,
     *,
     subject: str | None,
     keyword: str | None,
     allow_low_quality: bool = False,
+    provider: str = "router",
 ) -> tuple[str | None, bool, dict | None]:
     """Download-time vision call: one vision request evaluating both download-gate
     usability and rich gallery labels. Replaces classify_and_gate_image on the download path.
-    Fails closed: returns (None, False, None) on any vision/parsing error or missing gate keys.
+    Fails closed: returns (None, False, None) on any vision/parsing error or missing gate keys
+    (except LabelerUnavailable on provider='agy', which is re-raised for worker deferral).
     If gate succeeds but label parsing fails, gate result stands and labels is None."""
     try:
         from app.services import design_images
@@ -172,8 +238,18 @@ def gate_and_label_image(
             {"type": "text", "text": build_gate_and_label_prompt(keyword, subject, allow_low_quality)},
             {"type": "image_url", "image_url": {"url": design_images._vision_datauri(image_bytes)}},
         ]
-        raw = design_images._vision_chat(content, max_tokens=2500, context="vision_gate_label")
+        if provider == "agy":
+            raw = _call_agy_vision(content, max_tokens=2500, context="vision_gate_label")
+        elif provider == "router":
+            raw = design_images._vision_chat(content, max_tokens=2500, context="vision_gate_label")
+        else:
+            raise LabelerError(f"Unknown gate provider: {provider}")
         parsed = _parse_json(raw)
+
+        gate_key = "content_acceptable" if allow_low_quality else "usable"
+        if provider == "agy" and not isinstance(parsed.get(gate_key), bool):
+            logger.warning("gate_and_label_image: invalid %s field", gate_key)
+            return None, False, None
 
         if "label" not in parsed:
             logger.warning("gate_and_label_image: missing 'label' key, failing closed")
@@ -202,7 +278,12 @@ def gate_and_label_image(
 
         return label.lower(), usable, labels
     except Exception as exc:
-        logger.warning("gate_and_label_image failed, failing closed: %s", exc)
+        if provider == "agy" and isinstance(exc, LabelerUnavailable):
+            raise
+        logger.warning(
+            "gate_and_label_image failed, failing closed: %s",
+            exc.__class__.__name__ if provider == "agy" else exc,
+        )
         return None, False, None
 
 
@@ -420,17 +501,25 @@ def _apply_hints(result: dict, hints: dict | None) -> dict:
 
 
 def label_image(path: str, provider: str = "router", keyword: str | None = None, hints: dict | None = None) -> dict:
-    """Label a local image file using provider ('router' or 'external')."""
-    datauri = _image_to_datauri(path, max_dim=512)
+    """Label a local image file using provider ('router', 'external', or 'agy')."""
+    try:
+        datauri = _image_to_datauri(path, max_dim=512)
+    except OSError as exc:
+        if provider == "agy":
+            raise LabelerError(f"AGY invalid image ({exc.__class__.__name__})") from None
+        raise
     prompt_text = build_label_prompt(keyword) + (_hint_prompt(hints) if hints else "")
+    content = [
+        {"type": "text", "text": prompt_text},
+        {"type": "image_url", "image_url": {"url": datauri}},
+    ]
 
-    if provider == "router":
+    if provider == "agy":
+        raw = _call_agy_vision(content, max_tokens=1000, context="gallery_label")
+
+    elif provider == "router":
         from app.services.design_images import _vision_chat
 
-        content = [
-            {"type": "text", "text": prompt_text},
-            {"type": "image_url", "image_url": {"url": datauri}},
-        ]
         try:
             raw = _vision_chat(content, max_tokens=1000, temperature=0, context="gallery_label")
         except Exception as exc:
@@ -457,10 +546,7 @@ def label_image(path: str, provider: str = "router", keyword: str | None = None,
             "messages": [
                 {
                     "role": "user",
-                    "content": [
-                        {"type": "text", "text": prompt_text},
-                        {"type": "image_url", "image_url": {"url": datauri}},
-                    ],
+                    "content": content,
                 }
             ],
             "max_tokens": 1000,

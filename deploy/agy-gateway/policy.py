@@ -22,7 +22,7 @@ from quota import QuotaSnapshot
 log = logging.getLogger(__name__)
 
 _FALSE_VALUES = frozenset({"0", "false", "no", "off"})
-_VALID_OUTCOMES = frozenset({"ok", "quota", "banned", "error", "timeout"})
+_VALID_OUTCOMES = frozenset({"ok", "quota", "rate_limit", "banned", "error", "timeout"})
 _SNAPSHOT_MAX_AGE_S = 3 * 3600.0
 _MAX_DAILY_DAYS = 14
 _KEY_RE = re.compile(r"sk-[A-Za-z0-9._-]+")
@@ -178,6 +178,7 @@ class Policy:
         self._banned_at: float | None = None
         self._banned_reason = ""
         self._cooldown_until = 0.0
+        self._quota_cooldown_until = 0.0
         self._break_until = 0.0
         self._next_allowed_at = 0.0
         self._consecutive_errors = 0
@@ -201,6 +202,10 @@ class Policy:
             self._banned_at = float(banned_at) if banned_at is not None else None
             self._banned_reason = str(raw.get("banned_reason", ""))
             self._cooldown_until = float(raw.get("cooldown_until", 0.0))
+            raw_quota_cooldown = raw.get("quota_cooldown_until")
+            self._quota_cooldown_until = (
+                float(raw_quota_cooldown) if raw_quota_cooldown is not None else 0.0
+            )
             self._break_until = float(raw.get("break_until", 0.0))
             self._next_allowed_at = float(raw.get("next_allowed_at", 0.0))
             self._consecutive_errors = int(raw.get("consecutive_errors", 0))
@@ -243,6 +248,7 @@ class Policy:
             "banned_at": self._banned_at,
             "banned_reason": self._banned_reason,
             "cooldown_until": self._cooldown_until,
+            "quota_cooldown_until": self._quota_cooldown_until,
             "break_until": self._break_until,
             "next_allowed_at": self._next_allowed_at,
             "consecutive_errors": self._consecutive_errors,
@@ -340,6 +346,42 @@ class Policy:
 
         return True, "ok"
 
+    def _is_quota_exhausted_locked(self, now: float) -> bool:
+        if now < self._quota_cooldown_until:
+            return True
+
+        snap = self._last_quota
+        if snap is None or (now - snap.fetched_at) > _SNAPSHOT_MAX_AGE_S:
+            return False
+
+        five_hour_active = (
+            snap.five_hour_reset_epoch is None or now < snap.five_hour_reset_epoch
+        )
+        if (
+            five_hour_active
+            and snap.five_hour_remaining_pct is not None
+            and snap.five_hour_remaining_pct <= 0.0
+        ):
+            return True
+
+        weekly_active = (
+            snap.weekly_reset_epoch is not None and now < snap.weekly_reset_epoch
+        )
+        if (
+            weekly_active
+            and snap.weekly_remaining_pct is not None
+            and snap.weekly_remaining_pct <= 0.0
+        ):
+            return True
+
+        return False
+
+    def is_quota_exhausted(self) -> bool:
+        """Return True when this account has confirmed quota exhaustion."""
+        with self._lock:
+            now = float(self._clock())
+            return self._is_quota_exhausted_locked(now)
+
     def availability(self) -> tuple[bool, str]:
         """Check coarse account availability without acquiring (ignores gap, break, busy)."""
         with self._lock:
@@ -389,16 +431,19 @@ class Policy:
                 )
                 if cooldown_s > 0.0:
                     self._cooldown_until = max(self._cooldown_until, now + cooldown_s)
-            elif outcome == "quota":
+            elif outcome in ("quota", "rate_limit"):
                 snap = self._last_quota
                 if (
                     snap is not None
                     and snap.five_hour_reset_epoch is not None
                     and snap.five_hour_reset_epoch > now
                 ):
-                    self._cooldown_until = max(self._cooldown_until, snap.five_hour_reset_epoch)
+                    quota_until = snap.five_hour_reset_epoch
                 else:
-                    self._cooldown_until = max(self._cooldown_until, now + _QUOTA_FALLBACK_COOLDOWN_S)
+                    quota_until = now + _QUOTA_FALLBACK_COOLDOWN_S
+                self._cooldown_until = max(self._cooldown_until, quota_until)
+                if outcome == "quota":
+                    self._quota_cooldown_until = max(self._quota_cooldown_until, quota_until)
             elif outcome == "banned":
                 self._banned = True
                 self._banned_at = now
@@ -406,7 +451,8 @@ class Policy:
 
             day_key = datetime.fromtimestamp(now, tz=self._tz).date().isoformat()
             entry = self._daily.setdefault(day_key, _empty_day_counters())
-            entry[outcome] = int(entry[outcome]) + 1
+            daily_key = "quota" if outcome == "rate_limit" else outcome
+            entry[daily_key] = int(entry[daily_key]) + 1
             entry["tokens"] = int(entry["tokens"]) + int(tokens)
             entry["total_duration_s"] = float(entry["total_duration_s"]) + float(duration_s)
             self._prune_daily_locked()

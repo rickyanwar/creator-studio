@@ -7,6 +7,8 @@ import logging
 import subprocess
 from types import SimpleNamespace
 
+import pytest
+
 import runner
 from translate import AgyJob
 
@@ -125,6 +127,37 @@ def test_run_agy_non_success_status_classified(monkeypatch, tmp_path):
     assert "429 resource_exhausted" in res.error_text
     assert len(calls) == 1
     assert calls[0][0] == 1
+
+
+@pytest.mark.parametrize(
+    ("stderr_text", "expected_outcome"),
+    [
+        ("HTTP 429 RESOURCE_EXHAUSTED: slow down", "rate_limit"),
+        ("429 Too Many Requests", "rate_limit"),
+        ("You have exhausted your quota for today", "quota"),
+        ("insufficient_quota", "quota"),
+    ],
+)
+def test_run_agy_distinguishes_ambiguous_rate_limit_from_explicit_quota(
+    monkeypatch, tmp_path, stderr_text, expected_outcome
+):
+    import subprocess
+    payload = {"status": "ERROR", "response": "", "duration_seconds": 0.2}
+    monkeypatch.setattr(
+        subprocess,
+        "run",
+        lambda cmd, **kw: subprocess.CompletedProcess(
+            cmd, 1, stdout=json.dumps(payload), stderr=stderr_text
+        ),
+    )
+    res = runner.run_agy(
+        AgyJob(prompt="hi", image_files=[], wants_json=False),
+        tmp_path,
+        _cfg(),
+        str(tmp_path / "h1"),
+    )
+    assert res.ok is False
+    assert res.outcome == expected_outcome
 
 
 def test_run_agy_timeout(monkeypatch, tmp_path):
