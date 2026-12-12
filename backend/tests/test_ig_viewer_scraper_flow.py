@@ -9,7 +9,7 @@ import sys
 import time
 import types
 import uuid
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from unittest.mock import MagicMock, call, patch
 
 import pytest
@@ -28,6 +28,7 @@ from app.services.ig_viewer_scraper import (
     _RELEASE_LUA,
     fetch_recent_posts,
     fetch_many_recent_posts,
+    fetch_with_tier,
     _acquire_lock,
     _release_lock,
     _is_video_node,
@@ -135,12 +136,12 @@ def _scraper_patches(tiers, monkeypatch, fake_redis=None):
 
 
 # Context manager that installs all mocks for a fetch_recent_posts call
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 import app.services.ig_viewer_scraper as _scraper_mod
 
 
 @contextmanager
-def _run_patched(tiers, sleep_mock=None, lock_token="tok", lock_redis=None, busy=False):
+def _run_patched(tiers, sleep_mock=None, lock_token="tok", lock_redis=None, busy=False, stub_deferral=True):
     """Patch _launch_browser, _new_page, _acquire_lock, _release_lock, _TIERS, time.sleep."""
     fake_pw = MagicMock(name="pw")
     fake_browser = MagicMock(name="browser")
@@ -173,6 +174,10 @@ def _run_patched(tiers, sleep_mock=None, lock_token="tok", lock_redis=None, busy
     def _fake_sleep(n):
         sleep_calls.append(n)
 
+    deferral_ctx = (
+        patch.object(_scraper_mod, "get_tier_deferral_reason", return_value=None)
+        if stub_deferral else nullcontext()
+    )
     with (
         patch.object(_scraper_mod, "_launch_browser", side_effect=_fake_launch),
         patch.object(_scraper_mod, "_new_page", side_effect=_fake_new_page),
@@ -180,6 +185,7 @@ def _run_patched(tiers, sleep_mock=None, lock_token="tok", lock_redis=None, busy
         patch.object(_scraper_mod, "_release_lock", side_effect=_fake_release),
         patch.object(_scraper_mod, "_TIERS", tiers),
         patch.object(_scraper_mod, "record_tier_result"),
+        deferral_ctx,
         patch("time.sleep", side_effect=_fake_sleep),
     ):
         yield {
@@ -1017,3 +1023,188 @@ class TestBrowserTimezone:
         with patch.dict("os.environ", {"IG_VIEWER_TIMEZONE": "US/Pacific"}, clear=False):
             s = Settings(_env_file=None)
         assert s.ig_viewer_timezone == "US/Pacific"
+
+
+# ═══════════════════════════════════════════════════════════════════════════
+# 12. IGStoryViewer 30-minute fallback cooldown
+# ═══════════════════════════════════════════════════════════════════════════
+
+import app.services.ig_viewer_health as _health_mod
+
+
+class _HealthRedisStub:
+    def __init__(self):
+        self.hashes: dict[str, dict[str, str]] = {}
+        self.sets: dict[str, set[str]] = {}
+        self.events: dict[str, list[str]] = {}
+
+    def eval(self, _script, _count, key, users, events, action, timestamp, username, error, kind, _ttl, event_json):
+        if action == "success":
+            self.hashes.setdefault(key, {}).update({"last_success_at": timestamp, "consecutive_failures": "0", "streak_started_at": ""})
+            self.sets.pop(users, None)
+        else:
+            h = self.hashes.setdefault(key, {})
+            h["consecutive_failures"] = str(int(h.get("consecutive_failures", "0")) + 1)
+            h.setdefault("streak_started_at", timestamp)
+            if not h["streak_started_at"]:
+                h["streak_started_at"] = timestamp
+            h.update({"last_failure_at": timestamp, "last_error": error, "last_error_kind": kind, "last_failure_username": username})
+            self.sets.setdefault(users, set()).add(username)
+        self.events.setdefault(events, []).insert(0, event_json)
+
+    @contextmanager
+    def pipeline(self, transaction=False):
+        pending = []
+        outer = self
+
+        class _Pipe:
+            hgetall = lambda _s, k: pending.append(dict(outer.hashes.get(k, {})))
+            scard = lambda _s, k: pending.append(len(outer.sets.get(k, set())))
+            execute = lambda _s: pending
+
+        yield _Pipe()
+
+
+def _seed_streak(fake_redis, tier, now, *, last_age_minutes=5, kind="script", users=("alice", "bob")):
+    for i in range(5):
+        ts = now - timedelta(minutes=60) if i == 0 else now - timedelta(minutes=last_age_minutes)
+        _health_mod.record_tier_result(tier, users[0] if i < 4 else users[-1], False, kind, f"{tier} failed", redis_client=fake_redis, now=ts)
+
+
+@contextmanager
+def _health_env(fake_redis, now_fn):
+    orig_now = _health_mod._now
+    with (
+        patch.object(_health_mod, "_redis", return_value=fake_redis),
+        patch.object(_health_mod, "_now", side_effect=lambda v: orig_now(now_fn() if v is None else v)),
+        patch.object(_scraper_mod, "record_tier_result", wraps=_health_mod.record_tier_result),
+    ):
+        yield
+
+
+def _fallback_tiers(isv_fn, *, gs_fn=None, ai_fn=None):
+    return [
+        ("gramsnap", gs_fn or _tier_fail("gs down")),
+        ("anonyig", ai_fn or _tier_fail("ai blocked")),
+        ("igstoryviewer", isv_fn),
+    ]
+
+
+class TestIGStoryViewerFallbackCooldown:
+    def test_unhealthy_fresh_skips_only_normal_igstoryviewer_and_no_synthetic_event(self):
+        now = datetime(2026, 10, 5, 12, 0, tzinfo=timezone.utc)
+        r = _HealthRedisStub()
+        for t in ("gramsnap", "anonyig", "igstoryviewer"):
+            _seed_streak(r, t, now, last_age_minutes=5, kind="script")
+
+        gs_fn = MagicMock(side_effect=ViewerTierError("gs down", kind="site_down"))
+        ai_fn = MagicMock(side_effect=ViewerTierError("ai blocked", kind="blocked"))
+        isv_fn = MagicMock(return_value=[_image_node(code="ISV")])
+        tiers = _fallback_tiers(isv_fn, gs_fn=gs_fn, ai_fn=ai_fn)
+
+        before_events = list(r.events.get("ig_viewer:health:igstoryviewer:events", []))
+        with _run_patched(tiers, stub_deferral=False) as ctx, _health_env(r, lambda: now):
+            with pytest.raises(ViewerScrapeError) as exc_info:
+                fetch_recent_posts("carol")
+            many = fetch_many_recent_posts(["carol"])
+
+        assert gs_fn.call_count == 2 and ai_fn.call_count == 2
+        isv_fn.assert_not_called()
+        assert len(ctx["sleep_calls"]) == 2
+        assert exc_info.value.tier_errors["gramsnap"] == "gs down"
+        assert exc_info.value.tier_errors["anonyig"] == "ai blocked"
+        assert "30m" in exc_info.value.tier_errors["igstoryviewer"]
+        assert isinstance(many["carol"], ViewerScrapeError)
+        assert r.events.get("ig_viewer:health:igstoryviewer:events", []) == before_events
+        assert r.hashes["ig_viewer:health:igstoryviewer"]["consecutive_failures"] == "5"
+
+    def test_lazy_health_read_skipped_when_earlier_tier_succeeds(self):
+        for tiers in (
+            [("gramsnap", _tier_ok([_image_node("GS")])), ("anonyig", MagicMock()), ("igstoryviewer", MagicMock())],
+            [("gramsnap", _tier_fail("gs fail")), ("anonyig", _tier_ok([_image_node("AI")])), ("igstoryviewer", MagicMock())],
+        ):
+            with _run_patched(tiers, stub_deferral=False), patch.object(_scraper_mod, "get_tier_deferral_reason") as check:
+                assert len(fetch_recent_posts("carol")) == 1
+            check.assert_not_called()
+
+    @pytest.mark.parametrize("case", ["empty", "single_user", "age_boundary_30m", "redis_unavailable"])
+    def test_still_tries_igstoryviewer_when_not_in_cooldown(self, case):
+        now = datetime(2026, 10, 5, 12, 0, tzinfo=timezone.utc)
+        isv_fn = MagicMock(return_value=[_image_node("ISV")])
+        tiers = _fallback_tiers(isv_fn)
+
+        if case == "redis_unavailable":
+            with _run_patched(tiers, stub_deferral=False), patch.object(_health_mod, "_redis", side_effect=ConnectionError("offline")):
+                assert [m.code for m in fetch_recent_posts("carol")] == ["ISV"]
+        else:
+            r = _HealthRedisStub()
+            if case == "single_user":
+                _seed_streak(r, "igstoryviewer", now, last_age_minutes=2, users=("alice",))
+            elif case == "age_boundary_30m":
+                _seed_streak(r, "igstoryviewer", now, last_age_minutes=30)
+            with _run_patched(tiers, stub_deferral=False), _health_env(r, lambda: now):
+                assert [m.code for m in fetch_recent_posts("carol")] == ["ISV"]
+        assert isv_fn.call_count == 1
+
+    def test_age_boundary_renews_on_failure_and_restores_on_success(self):
+        clock = {"now": datetime(2026, 10, 5, 12, 0, tzinfo=timezone.utc)}
+        r = _HealthRedisStub()
+        _seed_streak(r, "igstoryviewer", clock["now"], last_age_minutes=30)
+
+        isv_fail = MagicMock(side_effect=ViewerTierError("still broken", kind="script"))
+        with _run_patched(_fallback_tiers(isv_fail), stub_deferral=False), _health_env(r, lambda: clock["now"]):
+            with pytest.raises(ViewerScrapeError) as exc_info:
+                fetch_recent_posts("carol")
+        assert isv_fail.call_count == 1 and exc_info.value.tier_errors["igstoryviewer"] == "still broken"
+
+        clock["now"] += timedelta(minutes=1)
+        isv_skip = MagicMock(return_value=[_image_node("NO")])
+        with _run_patched(_fallback_tiers(isv_skip), stub_deferral=False), _health_env(r, lambda: clock["now"]):
+            with pytest.raises(ViewerScrapeError):
+                fetch_recent_posts("carol")
+        isv_skip.assert_not_called()
+
+        clock["now"] += timedelta(minutes=30)
+        isv_win = MagicMock(return_value=[_image_node("WIN")])
+        with _run_patched(_fallback_tiers(isv_win), stub_deferral=False), _health_env(r, lambda: clock["now"]):
+            assert [m.code for m in fetch_recent_posts("carol")] == ["WIN"]
+            clock["now"] += timedelta(minutes=1)
+            assert [m.code for m in fetch_recent_posts("dave")] == ["WIN"]
+        assert isv_win.call_count == 2
+
+    def test_explicit_diagnostics_bypass_cooldown(self):
+        now = datetime(2026, 10, 5, 12, 0, tzinfo=timezone.utc)
+        r = _HealthRedisStub()
+        _seed_streak(r, "igstoryviewer", now, last_age_minutes=1, kind="blocked")
+
+        isv_fn = MagicMock(return_value=[_image_node("DIAG")])
+        tiers = _fallback_tiers(isv_fn)
+        with _run_patched(tiers, stub_deferral=False), _health_env(r, lambda: now):
+            assert [m.code for m in fetch_recent_posts("carol", only_tiers=["igstoryviewer"])] == ["DIAG"]
+            assert [m.code for m in fetch_recent_posts("carol", only_tiers=["gramsnap", "igstoryviewer"])] == ["DIAG"]
+            assert [m.code for m in fetch_many_recent_posts(["carol"], only_tiers=["igstoryviewer"])["carol"]] == ["DIAG"]
+
+        fake_ctx = MagicMock()
+        fake_ctx.new_page.return_value = MagicMock()
+        with (
+            patch.object(_scraper_mod, "_TIERS", tiers),
+            patch.object(_scraper_mod, "_launch_browser", return_value=(MagicMock(), MagicMock(), fake_ctx)),
+            patch.object(_scraper_mod, "_new_page", return_value=fake_ctx.new_page.return_value),
+            _health_env(r, lambda: now),
+        ):
+            assert [m.code for m in fetch_with_tier("carol", "igstoryviewer")] == ["DIAG"]
+        assert isv_fn.call_count == 4
+
+    @pytest.mark.parametrize("exc_name", ["SoftTimeLimitExceeded", "ViewerSessionTimeout"])
+    def test_cancellation_not_swallowed_by_deferral_check(self, exc_name):
+        if exc_name == "ViewerSessionTimeout":
+            exc = _scraper_mod.ViewerSessionTimeout("killed")
+        else:
+            exc = type("SoftTimeLimitExceeded", (Exception,), {})("celery timeout")
+
+        tiers = _fallback_tiers(MagicMock())
+        with _run_patched(tiers, stub_deferral=False), patch.object(_health_mod, "_redis", side_effect=exc):
+            with pytest.raises(type(exc)):
+                fetch_recent_posts("carol")
+            with pytest.raises(type(exc)):
+                fetch_many_recent_posts(["carol"])

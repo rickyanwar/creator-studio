@@ -52,6 +52,35 @@ def _in_sleep_window() -> bool:
     return settings.crawl_sleep_start_wib <= hour < settings.crawl_sleep_end_wib
 
 
+def _eligible_consumer_exists(ig_source_id):
+    """Return SQL EXISTS predicate for an active Mode 1/3 consumer of ig_source_id."""
+    from sqlalchemy import and_, exists, or_
+    from app.models.fanpage_sources import FanpageSource
+    from app.models.target_fanpages import TargetFanpage
+    from app.services.social_project_eligibility import project_can_generate
+
+    return exists().where(
+        FanpageSource.ig_source_id == ig_source_id,
+        FanpageSource.is_active == True,
+        FanpageSource.fanpage_id == TargetFanpage.id,
+        TargetFanpage.is_active == True,
+        TargetFanpage.mode1_ig_repost_enabled == True,
+        or_(
+            and_(
+                or_(
+                    FanpageSource.trigger.is_(None),
+                    FanpageSource.trigger != "viral_only",
+                ),
+                project_can_generate(),
+            ),
+            and_(
+                FanpageSource.trigger == "viral_only",
+                TargetFanpage.radar_enabled == True,
+            ),
+        ),
+    )
+
+
 @celery_app.task(name="app.tasks.crawler.crawl_all_sources", bind=True, max_retries=0)
 def crawl_all_sources(self, manual: bool = False):
     """Start one sequential crawl wave if due."""
@@ -68,10 +97,8 @@ def crawl_all_sources(self, manual: bool = False):
     db = SessionLocal()
     try:
         from app.models.ig_sources import IGSource
-        from app.models.fanpage_sources import FanpageSource
-        from app.models.target_fanpages import TargetFanpage
         from app.models.settings import Settings as DBSettings
-        from sqlalchemy import exists, func
+        from sqlalchemy import func
 
         # Read interval from DB so UI changes take effect without a restart.
         if not manual:
@@ -97,8 +124,8 @@ def crawl_all_sources(self, manual: bool = False):
                     )
                     return
 
-        # Only crawl sources that have at least one active fanpage link to an
-        # active fanpage with Mode 1 (IG repost) enabled.
+        # Only crawl sources that have at least one active eligible fanpage link
+        # (active fanpage with Mode 1 enabled; viral_only links also require Radar).
         # Use EXISTS to avoid join-multiplied rows (a source with N fanpages
         # would otherwise be dispatched N times even with .distinct()).
         wave_id = uuid.uuid4().hex
@@ -110,13 +137,7 @@ def crawl_all_sources(self, manual: bool = False):
                 db.query(IGSource)
                 .filter(
                     IGSource.is_active == True,
-                    exists().where(
-                        FanpageSource.ig_source_id == IGSource.id,
-                        FanpageSource.is_active == True,
-                        FanpageSource.fanpage_id == TargetFanpage.id,
-                        TargetFanpage.is_active == True,
-                        TargetFanpage.mode1_ig_repost_enabled == True,
-                    ),
+                    _eligible_consumer_exists(IGSource.id),
                 )
                 .order_by(IGSource.last_checked_at.asc().nullsfirst(), IGSource.id.asc())
                 .all()
@@ -153,16 +174,37 @@ def crawl_single_source(self, source_id: int):
         db.close()
 
 
+def _format_crawl_error(exc: Exception) -> str:
+    from app.services.ig_viewer_sanitize import sanitize_error
+    from app.services.ig_viewer_scraper import ViewerScrapeError
+
+    if isinstance(exc, ViewerScrapeError):
+        tier_errors = getattr(exc, "tier_errors", None)
+        if isinstance(tier_errors, dict) and tier_errors:
+            details = "; ".join(
+                f"{sanitize_error(str(k), limit=64)}: {sanitize_error(str(v), limit=300)}"
+                for k, v in tier_errors.items()
+            )
+            return f"Viewer: all tiers failed ({details})"[:512]
+        return sanitize_error(str(exc) or "Viewer: all tiers failed", limit=512)
+    return str(exc)[:512]
+
+
 def _record_crawl_error(db, source_id: int, exc: Exception) -> None:
     from app.models.ig_sources import IGSource
+    from app.services.ig_viewer_scraper import ViewerScrapeError
 
     db.rollback()
-    logger.error("Error crawling @%s: %s", source_id, exc, exc_info=True)
+    msg = _format_crawl_error(exc)
+    if isinstance(exc, ViewerScrapeError):
+        logger.warning("Viewer all tiers failed for source %s: %s", source_id, msg)
+    else:
+        logger.error("Error crawling @%s: %s", source_id, msg, exc_info=True)
     try:
         source = db.query(IGSource).filter_by(id=source_id).first()
         if source:
             source.last_checked_at = datetime.now(timezone.utc)
-            source.last_crawl_error = str(exc)[:512]
+            source.last_crawl_error = msg
             db.commit()
     except Exception:
         db.rollback()
@@ -222,6 +264,10 @@ def _crawl_source(db, source_id: int) -> None:
 
     source = db.query(IGSource).filter_by(id=source_id).first()
     if not source or not source.is_active:
+        return
+
+    if not db.query(_eligible_consumer_exists(source.id)).scalar():
+        logger.info("Skipping crawl for @%s: no active eligible consumer", source.ig_username)
         return
 
     backend = source.scraper_backend or ScraperBackend.auto
@@ -369,23 +415,10 @@ def _resolve_effective_backend(source_backend, db):
 
 def _fetch_medias(source, backend, db, amount: int) -> list:
     """Fetch recent posts using the login-free web viewer path."""
-    from app.services.ig_viewer_scraper import fetch_recent_posts, ViewerBusyError, ViewerScrapeError
+    from app.services.ig_viewer_scraper import fetch_recent_posts
     ig_username = source.ig_username
     release_read_tx(db)
-    try:
-        medias = fetch_recent_posts(ig_username, amount=amount)
-        source.last_crawl_error = None
-        db.commit()
-        return medias
-    except ViewerScrapeError as exc:
-        msg = "Viewer: all tiers failed (" + "; ".join(f"{k}: {v}" for k, v in exc.tier_errors.items()) + ")"
-        msg = msg[:512]
-        source.last_crawl_error = msg
-        db.commit()
-        logger.warning("Viewer all tiers failed for @%s: %s", ig_username, msg)
-        return []
-    except ViewerBusyError:
-        raise  # propagate — crawl_single_source will retry
+    return fetch_recent_posts(ig_username, amount=amount)
 
 
 def _extract_image_urls(media) -> list[str]:

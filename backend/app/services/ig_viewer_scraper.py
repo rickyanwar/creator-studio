@@ -47,7 +47,7 @@ except ModuleNotFoundError:
     def sweep_stale_profiles(*args, **kwargs):  # type: ignore[misc]
         return 0
 from app.services.ig_media import IGMedia, normalise_post, is_video_node as _is_video_node
-from app.services.ig_viewer_health import record_tier_result
+from app.services.ig_viewer_health import get_tier_deferral_reason, record_tier_result
 from app.services.ig_viewer_sanitize import sanitize_error
 
 logger = logging.getLogger(__name__)
@@ -1248,10 +1248,25 @@ def _call_tier(tier_fn, page, username: str, deadline: Optional[float]):
 
 # ── Main entry point ─────────────────────────────────────────────────────────
 
-def _fetch_for_username(context, ig_username: str, amount: int, tiers_to_run: list) -> list[IGMedia]:
+def _fetch_for_username(
+    context,
+    ig_username: str,
+    amount: int,
+    tiers_to_run: list,
+    *,
+    defer_unhealthy: bool = True,
+) -> list[IGMedia]:
     tier_errors: dict[str, str] = {}
 
     for idx, (tier_name, tier_fn) in enumerate(tiers_to_run):
+        if defer_unhealthy and idx > 0 and tier_name == "igstoryviewer":
+            if deferral_reason := get_tier_deferral_reason("igstoryviewer"):
+                tier_errors[tier_name] = deferral_reason
+                logger.info(
+                    "Tier %s deferred for @%s: %s",
+                    tier_name, ig_username, deferral_reason,
+                )
+                continue
 
         # Jitter BEFORE trying this tier (not before the first, not after the last/winning)
         if idx > 0:
@@ -1357,7 +1372,10 @@ def fetch_recent_posts(ig_username: str, amount: int = 12, *, only_tiers: Option
                 if only_tiers:
                     tiers_to_run = [(n, f) for n, f in _TIERS if n in only_tiers]
 
-                return _fetch_for_username(context, ig_username, amount, tiers_to_run)
+                return _fetch_for_username(
+                    context, ig_username, amount, tiers_to_run,
+                    defer_unhealthy=not only_tiers,
+                )
             finally:
                 if context:
                     try:
@@ -1404,7 +1422,10 @@ def fetch_many_recent_posts(usernames: Sequence[str], amount: int = 12, *, only_
                     if idx > 0:
                         time.sleep(uniform(3.0, 8.0))
                     try:
-                        results[username] = _fetch_for_username(context, username, amount, tiers_to_run)
+                        results[username] = _fetch_for_username(
+                            context, username, amount, tiers_to_run,
+                            defer_unhealthy=not only_tiers,
+                        )
                     except Exception as exc:
                         _reraise_if_cancelled(exc)
                         results[username] = exc

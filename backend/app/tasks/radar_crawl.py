@@ -98,7 +98,8 @@ def _process_radar_tick(db, r, db_settings):
     ]
     tracked = {acc.ig_username.lower(): {'radar_acc': acc, 'ig_source': None} for acc in radar_accs}
     
-    # ig_sources with active fanpage_sources link (trigger == 'viral_only') to active fanpage
+    # ig_sources with active fanpage_sources link (trigger == 'viral_only') to an active
+    # fanpage that has both Radar and Mode 1 IG repost enabled (fanout_link gates on Mode 1).
     ig_sources = db.query(IGSource).filter(
         IGSource.is_active == True,
         exists().where(
@@ -106,8 +107,9 @@ def _process_radar_tick(db, r, db_settings):
             FanpageSource.is_active == True,
             FanpageSource.trigger == 'viral_only',
             FanpageSource.fanpage_id == TargetFanpage.id,
-            TargetFanpage.is_active == True
-            ,TargetFanpage.radar_enabled == True
+            TargetFanpage.is_active == True,
+            TargetFanpage.radar_enabled == True,
+            TargetFanpage.mode1_ig_repost_enabled == True,
         )
     ).all()
     
@@ -201,8 +203,11 @@ def _process_radar_tick(db, r, db_settings):
                 radar_acc.last_error = str(res)[:255]
                 db.commit()
             continue
-            
+
         if not res:
+            if res == [] and radar_acc and radar_acc.last_error is not None:
+                radar_acc.last_error = None
+                db.commit()
             continue
             
         if radar_acc:

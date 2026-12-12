@@ -1,9 +1,67 @@
 import pytest
 from datetime import datetime, timezone, timedelta
 from unittest.mock import MagicMock, patch
+from sqlalchemy import DefaultClause, JSON, create_engine
+from sqlalchemy.dialects.postgresql import ARRAY, JSONB
+from sqlalchemy.ext.compiler import compiles
+from sqlalchemy.orm import sessionmaker
+from sqlalchemy.pool import StaticPool
 
+from app.models.fanpage_sources import FanpageSource
+from app.models.ig_sources import IGSource
+from app.models.radar import RadarAccount, RadarPost
+from app.models.target_fanpages import TargetFanpage
 from app.tasks.radar_crawl import radar_crawl_tick, _process_radar_tick
 from app.services.ig_viewer_scraper import ViewerBusyError
+
+
+@compiles(ARRAY, "sqlite")
+def _compile_array(type_, compiler, **kw):
+    return "JSON"
+
+
+@compiles(JSONB, "sqlite")
+def _compile_jsonb(type_, compiler, **kw):
+    return "JSON"
+
+
+@pytest.fixture
+def sqlite_session():
+    tables = (
+        TargetFanpage.__table__,
+        IGSource.__table__,
+        FanpageSource.__table__,
+        RadarAccount.__table__,
+        RadarPost.__table__,
+    )
+    saved_cols = []
+    for tbl in tables:
+        for col in tbl.columns:
+            if isinstance(col.type, ARRAY):
+                saved_cols.append((col, col.type, col.server_default))
+                col.type = JSON()
+                col.server_default = DefaultClause("[]") if not col.nullable else None
+            elif isinstance(col.type, JSONB):
+                saved_cols.append((col, col.type, col.server_default))
+                col.type = JSON()
+
+    engine = create_engine(
+        "sqlite:///:memory:",
+        connect_args={"check_same_thread": False},
+        poolclass=StaticPool,
+    )
+    for tbl in tables:
+        tbl.create(bind=engine, checkfirst=True)
+    Session = sessionmaker(autocommit=False, autoflush=False, bind=engine)
+    db = Session()
+    try:
+        yield db
+    finally:
+        db.close()
+        engine.dispose()
+        for col, orig_type, orig_default in saved_cols:
+            col.type = orig_type
+            col.server_default = orig_default
 
 @pytest.fixture
 def mock_db():
@@ -256,3 +314,178 @@ def test_process_radar_tick_rolls_back_after_ingest_error(mock_ingest, mock_fetc
 
     mock_db.rollback.assert_called_once()
     assert acc1.last_error == "ingest failed: value too long"
+
+
+@pytest.mark.parametrize(
+    ("fetch_result", "expected_error", "expected_commits"),
+    [
+        pytest.param({"acc": []}, None, 1, id="empty-list"),
+        pytest.param({}, "previous error", 0, id="absent"),
+        pytest.param({"acc": None}, "previous error", 0, id="none"),
+        pytest.param({"acc": Exception("viewer failed")}, "viewer failed", 1, id="exception"),
+    ],
+)
+@patch("app.services.ig_viewer_scraper.fetch_many_recent_posts")
+@patch("app.tasks.crawler._ingest_mode1_medias")
+@patch("app.services.radar_ingest.ingest_medias")
+def test_process_radar_tick_non_post_results_last_error(
+    mock_ingest,
+    mock_mode1,
+    mock_fetch,
+    mock_db,
+    mock_redis,
+    fetch_result,
+    expected_error,
+    expected_commits,
+):
+    """Empty [] clears and commits last_error; absent/None preserves it; exception stores it; none ingest."""
+    db_settings = MagicMock(
+        radar_very_hot_interval_min=None,
+        radar_hot_window_h=None,
+        radar_hot_interval_min=None,
+        radar_cold_interval_min=None,
+    )
+    acc = MagicMock(
+        ig_username="acc",
+        is_active=True,
+        niche="f1",
+        leader_score=0,
+        last_error="previous error",
+        avg_scrape_seconds=12.5,
+    )
+    enabled_fanpage = MagicMock(is_active=True, radar_enabled=True, radar_niches=["f1"])
+    mock_db.query.return_value.filter.return_value.all.side_effect = [[enabled_fanpage], [acc], []]
+    mock_redis.hget.return_value = None
+    mock_db.query.return_value.filter.return_value.order_by.return_value.first.return_value = None
+    mock_fetch.return_value = fetch_result
+
+    _process_radar_tick(mock_db, mock_redis, db_settings)
+
+    mock_redis.hset.assert_called_once()
+    assert acc.last_error == expected_error
+    assert acc.avg_scrape_seconds == 12.5
+    assert mock_db.commit.call_count == expected_commits
+    mock_ingest.assert_not_called()
+    mock_mode1.assert_not_called()
+
+
+def _radar_db_settings():
+    return MagicMock(
+        radar_very_hot_interval_min=8,
+        radar_hot_window_h=24,
+        radar_hot_interval_min=12,
+        radar_cold_interval_min=60,
+    )
+
+
+@patch("app.services.ig_viewer_scraper.fetch_many_recent_posts")
+def test_process_radar_tick_skips_all_unused_accounts_sql(mock_fetch, sqlite_session, mock_redis):
+    """No Instagram fetch runs when RadarAccounts and viral_only IGSources lack an active consumer."""
+    mock_redis.hget.return_value = None
+    mock_fetch.return_value = {}
+
+    fp_active_radar_mode1_off = TargetFanpage(
+        name="Radar Active Mode1 Off",
+        is_active=True,
+        radar_enabled=True,
+        mode1_ig_repost_enabled=False,
+        radar_niches=["f1"],
+    )
+    fp_inactive = TargetFanpage(
+        name="Inactive Page",
+        is_active=False,
+        radar_enabled=True,
+        mode1_ig_repost_enabled=True,
+        radar_niches=["motogp"],
+    )
+    fp_radar_off = TargetFanpage(
+        name="Radar Off",
+        is_active=True,
+        radar_enabled=False,
+        mode1_ig_repost_enabled=True,
+        radar_niches=["ufc"],
+    )
+    sqlite_session.add_all([fp_active_radar_mode1_off, fp_inactive, fp_radar_off])
+    sqlite_session.flush()
+
+    # Unused RadarAccounts: inactive in enabled niche, active in inactive-page niche, active in radar-off niche
+    acc_inactive = RadarAccount(ig_username="inactive_radar", is_active=False, niche="f1", leader_score=0)
+    acc_inactive_fp_niche = RadarAccount(ig_username="dead_niche_acc", is_active=True, niche="motogp", leader_score=0)
+    acc_radar_off_niche = RadarAccount(ig_username="off_niche_acc", is_active=True, niche="ufc", leader_score=0)
+
+    # Unused viral_only IGSources: Mode 1 off on target page, inactive link, every_post trigger, inactive source, radar-off page
+    src_mode1_off = IGSource(ig_username="viral_mode1_off", is_active=True, album_image_indices=[1])
+    src_inactive_link = IGSource(ig_username="viral_inactive_link", is_active=True, album_image_indices=[1])
+    src_every_post = IGSource(ig_username="every_post_src", is_active=True, album_image_indices=[1])
+    src_inactive = IGSource(ig_username="viral_inactive_src", is_active=False, album_image_indices=[1])
+    src_radar_off = IGSource(ig_username="viral_radar_off", is_active=True, album_image_indices=[1])
+
+    fp_active_both = TargetFanpage(
+        name="Active Both",
+        is_active=True,
+        radar_enabled=True,
+        mode1_ig_repost_enabled=True,
+        radar_niches=[],
+    )
+    sqlite_session.add_all([
+        acc_inactive, acc_inactive_fp_niche, acc_radar_off_niche,
+        src_mode1_off, src_inactive_link, src_every_post, src_inactive, src_radar_off,
+        fp_active_both,
+    ])
+    sqlite_session.flush()
+
+    sqlite_session.add_all([
+        FanpageSource(fanpage_id=fp_active_radar_mode1_off.id, ig_source_id=src_mode1_off.id, is_active=True, trigger="viral_only"),
+        FanpageSource(fanpage_id=fp_active_both.id, ig_source_id=src_inactive_link.id, is_active=False, trigger="viral_only"),
+        FanpageSource(fanpage_id=fp_active_both.id, ig_source_id=src_every_post.id, is_active=True, trigger="every_post"),
+        FanpageSource(fanpage_id=fp_active_both.id, ig_source_id=src_inactive.id, is_active=True, trigger="viral_only"),
+        FanpageSource(fanpage_id=fp_radar_off.id, ig_source_id=src_radar_off.id, is_active=True, trigger="viral_only"),
+    ])
+    sqlite_session.commit()
+
+    _process_radar_tick(sqlite_session, mock_redis, _radar_db_settings())
+
+    mock_fetch.assert_not_called()
+
+
+@patch("app.services.ig_viewer_scraper.fetch_many_recent_posts")
+def test_process_radar_tick_fetches_active_niche_without_mode1_and_usable_viral_only_sql(
+    mock_fetch, sqlite_session, mock_redis
+):
+    """Active niche RadarAccounts fetch even with Mode 1 off; standalone viral_only requires Mode 1 on."""
+    mock_redis.hget.return_value = None
+    mock_fetch.return_value = {"niche_leader": [], "viral_usable": []}
+
+    fp_niche_only = TargetFanpage(
+        name="Niche Radar Only",
+        is_active=True,
+        radar_enabled=True,
+        mode1_ig_repost_enabled=False,
+        radar_niches=["f1"],
+    )
+    fp_viral_usable = TargetFanpage(
+        name="Viral Only Usable",
+        is_active=True,
+        radar_enabled=True,
+        mode1_ig_repost_enabled=True,
+        radar_niches=[],
+    )
+    sqlite_session.add_all([fp_niche_only, fp_viral_usable])
+    sqlite_session.flush()
+
+    acc_niche = RadarAccount(ig_username="niche_leader", is_active=True, niche="f1", leader_score=0)
+    src_usable = IGSource(ig_username="viral_usable", is_active=True, album_image_indices=[1])
+    src_unusable = IGSource(ig_username="viral_unusable", is_active=True, album_image_indices=[1])
+    sqlite_session.add_all([acc_niche, src_usable, src_unusable])
+    sqlite_session.flush()
+
+    sqlite_session.add_all([
+        FanpageSource(fanpage_id=fp_viral_usable.id, ig_source_id=src_usable.id, is_active=True, trigger="viral_only"),
+        FanpageSource(fanpage_id=fp_niche_only.id, ig_source_id=src_unusable.id, is_active=True, trigger="viral_only"),
+    ])
+    sqlite_session.commit()
+
+    _process_radar_tick(sqlite_session, mock_redis, _radar_db_settings())
+
+    mock_fetch.assert_called_once()
+    assert set(mock_fetch.call_args.args[0]) == {"niche_leader", "viral_usable"}

@@ -22,6 +22,7 @@ from app.models.publish_jobs import ContentType, PublishJob, PublishJobStatus
 from app.models.radar import RadarAccount, RadarPost
 from app.models.scraped_articles import ArticleStatus, ScrapedArticle
 from app.models.settings import Settings as DBSettings
+from app.models.social_publishing import SocialDestination
 from app.models.target_fanpages import PublishMode, TargetFanpage
 from app.services import gptcli_client, news_copywriter
 from app.services.gptcli_client import GptcliTextEndpoint
@@ -63,6 +64,7 @@ def sqlite_session():
         ScrapedArticle.__table__,
         DesignTemplate.__table__,
         PublishJob.__table__,
+        SocialDestination.__table__,
     )
     saved_cols = []
     for tbl in tables:
@@ -74,6 +76,9 @@ def sqlite_session():
             elif isinstance(col.type, JSONB):
                 saved_cols.append((col, col.type, col.server_default))
                 col.type = JSON()
+            elif tbl is SocialDestination.__table__ and col.name == "supported_media":
+                saved_cols.append((col, col.type, col.server_default))
+                col.server_default = DefaultClause("[]")
 
     engine = create_engine(
         "sqlite:///:memory:",
@@ -181,8 +186,17 @@ def test_radar_crawl_releases_tx_before_fetch(sqlite_session, monkeypatch):
 
 
 def test_crawler_releases_tx_before_fetch(sqlite_session, monkeypatch):
+    fp = TargetFanpage(
+        name="Repost Page",
+        is_active=True,
+        mode1_ig_repost_enabled=True,
+        is_connected=True,
+        repliz_account_id="rep-1",
+    )
     src = IGSource(ig_username="crawl_target", is_active=True)
-    sqlite_session.add(src)
+    sqlite_session.add_all([fp, src])
+    sqlite_session.flush()
+    sqlite_session.add(FanpageSource(fanpage_id=fp.id, ig_source_id=src.id, is_active=True))
     sqlite_session.commit()
 
     seen = {}

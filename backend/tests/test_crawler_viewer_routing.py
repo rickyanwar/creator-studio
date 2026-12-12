@@ -101,6 +101,7 @@ class TestFetchMediasAllBackendsUseViewer:
 
     def _db(self):
         db = MagicMock()
+        db.in_transaction.return_value = False
         return db
 
     @pytest.mark.parametrize("backend", [
@@ -122,13 +123,15 @@ class TestFetchMediasAllBackendsUseViewer:
 
         fetch_mock.assert_called_once_with(source.ig_username, amount=10)
         assert result == fake_medias
-        assert source.last_crawl_error is None
+        assert source.last_crawl_error == "old error"
+        db.commit.assert_not_called()
 
 
 class TestFetchMediasViewer:
 
     def _db_viewer(self):
         db = MagicMock()
+        db.in_transaction.return_value = False
         settings_row = MagicMock()
         settings_row.scraper_mode = "viewer"
 
@@ -163,8 +166,8 @@ class TestFetchMediasViewer:
         fetch_mock.assert_called_once_with(source.ig_username, amount=12)
         assert result == fake_medias
 
-    def test_viewer_scrape_error_sets_last_crawl_error_and_returns_empty(self):
-        """ViewerScrapeError → [] and last_crawl_error starts with 'Viewer: all tiers failed ('."""
+    def test_viewer_scrape_error_propagates(self):
+        """ViewerScrapeError must propagate out of _fetch_medias without clearing or writing error."""
         db = self._db_viewer()
         source = _make_source()
 
@@ -177,30 +180,11 @@ class TestFetchMediasViewer:
             "fetch_recent_posts",
             fetch_mock,
         ):
-            result = _fetch_medias(source, ScraperBackend.viewer, db, 12)
+            with pytest.raises(ViewerScrapeError):
+                _fetch_medias(source, ScraperBackend.viewer, db, 12)
 
-        assert result == []
-        assert source.last_crawl_error is not None
-        assert source.last_crawl_error.startswith("Viewer: all tiers failed (")
-        assert "gramsnap: timeout" in source.last_crawl_error
-        assert "anonyig: cf" in source.last_crawl_error
-
-    def test_viewer_scrape_error_truncated_to_512(self):
-        """Huge tier error strings → last_crawl_error <= 512 chars."""
-        db = self._db_viewer()
-        source = _make_source()
-
-        tier_errors = {f"tier{i}": "x" * 200 for i in range(10)}
-        exc = ViewerScrapeError(tier_errors=tier_errors)
-
-        with patch.object(
-            _viewer_mod,
-            "fetch_recent_posts",
-            MagicMock(side_effect=exc),
-        ):
-            _fetch_medias(source, ScraperBackend.viewer, db, 12)
-
-        assert len(source.last_crawl_error) <= 512
+        assert source.last_crawl_error == "old error"
+        db.commit.assert_not_called()
 
     def test_viewer_busy_error_propagates(self):
         """ViewerBusyError must propagate out of _fetch_medias (not swallowed)."""
@@ -220,18 +204,15 @@ class TestFetchMediasViewer:
 # 3. crawl_single_source — ViewerBusyError → task.retry
 # ═════════════════════════════════════════════════════════════════════════════
 
-def _run_crawl_single_source_with_busy(source_id, source, settings_row, fixed_countdown=None):
-    """Helper: run crawl_single_source.__wrapped__ with mocked DB and _fetch_medias→ViewerBusyError.
-
-    For bind=True tasks, __wrapped__ is a bound method on the task instance.
-    We patch crawl_single_source.retry directly (it IS self.retry inside the fn).
-    Returns the recorded retry call kwargs.
-    """
-    from app.tasks.crawler import crawl_single_source
+def _make_crawl_db(source, settings_row, in_tx=False, eligible=True):
     from app.models.ig_sources import IGSource
     from app.models.settings import Settings as DBSettings
 
     mock_db = MagicMock()
+    mock_db.in_transaction.return_value = in_tx
+    mock_db.new = set()
+    mock_db.dirty = set()
+    mock_db.deleted = set()
 
     def _query(model):
         q = MagicMock()
@@ -242,10 +223,53 @@ def _run_crawl_single_source_with_busy(source_id, source, settings_row, fixed_co
         else:
             q.filter_by.return_value.first.return_value = None
             q.filter.return_value.all.return_value = []
+            q.scalar.return_value = eligible
         return q
 
     mock_db.query.side_effect = _query
+    return mock_db
 
+
+def _make_crawl_scenario(last_crawl_error=None):
+    from app.models.ig_sources import ScraperBackend
+
+    source = _make_source()
+    source.id = 42
+    source.is_active = True
+    source.scraper_backend = ScraperBackend.viewer
+    source.last_crawl_error = last_crawl_error
+    source.last_checked_at = None
+
+    settings_row = MagicMock()
+    settings_row.scraper_mode = "viewer"
+    settings_row.max_post_age_days = 7
+    settings_row.crawl_interval_minutes = 30
+    return source, settings_row
+
+
+def _run_crawl_single_source_with_busy(source_id, source, settings_row, fixed_countdown=None):
+    """Helper: run crawl_single_source.__wrapped__ with mocked DB and _fetch_medias→ViewerBusyError."""
+    return _run_crawl_single_source(
+        source_id,
+        source,
+        settings_row,
+        fixed_countdown=fixed_countdown,
+        fetch_medias_side_effect=ViewerBusyError("locked"),
+    )
+
+
+def _run_crawl_single_source(
+    source_id,
+    source,
+    settings_row,
+    fixed_countdown=None,
+    fetch_medias_side_effect=None,
+    viewer_fetch_side_effect=None,
+    eligible=True,
+):
+    from app.tasks.crawler import crawl_single_source
+
+    mock_db = _make_crawl_db(source, settings_row, eligible=eligible)
     recorded = {}
 
     def _fake_retry(**kwargs):
@@ -254,15 +278,25 @@ def _run_crawl_single_source_with_busy(source_id, source, settings_row, fixed_co
 
     patches = [
         patch("app.tasks.crawler.SessionLocal", return_value=mock_db),
-        patch("app.tasks.crawler._fetch_medias", side_effect=ViewerBusyError("locked")),
         patch.object(crawl_single_source, "retry", side_effect=_fake_retry),
     ]
+    if fetch_medias_side_effect is not None:
+        patches.append(patch("app.tasks.crawler._fetch_medias", side_effect=fetch_medias_side_effect))
+    if viewer_fetch_side_effect is not None:
+        patches.append(patch.object(_viewer_mod, "fetch_recent_posts", side_effect=viewer_fetch_side_effect))
     if fixed_countdown is not None:
         patches.append(patch("random.randint", return_value=fixed_countdown))
 
-    with patches[0], patches[1], patches[2]:
-        if fixed_countdown is not None:
-            with patches[3]:
+    with patches[0], patches[1]:
+        extra = patches[2:]
+        if len(extra) == 1:
+            with extra[0]:
+                try:
+                    crawl_single_source.__wrapped__(source_id)
+                except Exception:
+                    pass
+        elif len(extra) == 2:
+            with extra[0], extra[1]:
                 try:
                     crawl_single_source.__wrapped__(source_id)
                 except Exception:
@@ -280,22 +314,8 @@ class TestCrawlSingleSourceViewerBusy:
     """When _fetch_medias raises ViewerBusyError, crawl_single_source must call
     self.retry(countdown=120-300, max_retries=8) without writing last_crawl_error."""
 
-    def _make_scenario(self):
-        from app.models.ig_sources import ScraperBackend
-        source = _make_source()
-        source.id = 42
-        source.is_active = True
-        source.scraper_backend = ScraperBackend.viewer
-        source.last_crawl_error = None
-
-        settings_row = MagicMock()
-        settings_row.scraper_mode = "viewer"
-        settings_row.max_post_age_days = 7
-        settings_row.crawl_interval_minutes = 30
-        return source, settings_row
-
     def test_viewer_busy_calls_retry_correct_params(self):
-        source, settings_row = self._make_scenario()
+        source, settings_row = _make_crawl_scenario()
         fixed_countdown = 180
 
         recorded, mock_db = _run_crawl_single_source_with_busy(
@@ -311,13 +331,77 @@ class TestCrawlSingleSourceViewerBusy:
 
     def test_viewer_busy_countdown_range(self):
         """Countdown arg to retry must be in [120, 300] with real randint."""
-        source, settings_row = self._make_scenario()
+        source, settings_row = _make_crawl_scenario()
 
         recorded, _ = _run_crawl_single_source_with_busy(42, source, settings_row)
 
         assert recorded, "retry was never called"
         countdown = recorded.get("countdown")
         assert 120 <= countdown <= 300, f"countdown {countdown} out of [120,300]"
+
+
+class TestCrawlSourceViewerScrapeAndEmpty:
+
+    def test_crawl_single_source_viewer_scrape_error_records_error_and_retries(self):
+        source, settings_row = _make_crawl_scenario()
+        exc = ViewerScrapeError(tier_errors={"gramsnap": "timeout", "anonyig": "cf"})
+
+        with (
+            patch("app.tasks.crawler._ingest_mode1_medias") as ingest_mock,
+            patch("app.tasks.crawler._try_radar_ingest") as radar_mock,
+        ):
+            recorded, mock_db = _run_crawl_single_source(
+                source.id, source, settings_row, viewer_fetch_side_effect=exc
+            )
+
+        ingest_mock.assert_not_called()
+        radar_mock.assert_not_called()
+        assert recorded.get("countdown") == 300
+        assert "max_retries" not in recorded
+        assert isinstance(recorded.get("exc"), ViewerScrapeError)
+        mock_db.rollback.assert_called_once_with()
+        assert source.last_checked_at is not None
+        assert source.last_crawl_error == "Viewer: all tiers failed (gramsnap: timeout; anonyig: cf)"
+
+    def test_genuine_empty_results_clear_prior_error_via_ordinary_ingestion(self):
+        from app.tasks.crawler import _crawl_source
+
+        source, settings_row = _make_crawl_scenario(last_crawl_error="previous error")
+        mock_db = _make_crawl_db(source, settings_row, in_tx=True)
+        events = []
+        mock_db.commit.side_effect = lambda: events.append("commit")
+
+        def _fetch_empty(username, amount=12):
+            events.append("fetch")
+            return []
+
+        with (
+            patch.object(_viewer_mod, "fetch_recent_posts", side_effect=_fetch_empty) as fetch_mock,
+            patch("app.tasks.crawler._try_radar_ingest") as radar_mock,
+        ):
+            _crawl_source(mock_db, source.id)
+
+        fetch_mock.assert_called_once()
+        radar_mock.assert_called_once_with(mock_db, source, [])
+        assert events == ["commit", "fetch", "commit"]
+        assert source.last_checked_at is not None
+        assert source.last_crawl_error is None
+
+    def test_crawl_single_source_skips_unused_source_without_fetch_or_status_write(self):
+        source, settings_row = _make_crawl_scenario(last_crawl_error="prior error")
+        fetch_mock = MagicMock()
+
+        with (
+            patch("app.tasks.crawler._ingest_mode1_medias") as ingest_mock,
+            patch.object(_viewer_mod, "fetch_recent_posts", fetch_mock),
+        ):
+            recorded, _ = _run_crawl_single_source(source.id, source, settings_row, eligible=False)
+
+        fetch_mock.assert_not_called()
+        ingest_mock.assert_not_called()
+        assert recorded == {}
+        assert source.last_checked_at is None
+        assert source.last_crawl_error == "prior error"
 
 
 # ═════════════════════════════════════════════════════════════════════════════
@@ -376,6 +460,7 @@ class TestCrawlSourceImageSourceUrls:
                     q.filter_by.return_value.first.return_value = settings
                 else:
                     q.filter_by.return_value.first.return_value = None
+                    q.scalar.return_value = True
                 return q
 
             def add(self, obj):

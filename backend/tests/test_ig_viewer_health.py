@@ -7,7 +7,7 @@ import pytest
 from app.services.ig_viewer_health import (
     TIERS, HEALTH_TTL_SECONDS, HealthUnavailableError, _UPDATE_LUA,
     ALERT_RECENT_HOURS,
-    get_health, is_unhealthy, record_tier_result,
+    get_health, get_tier_deferral_reason, is_unhealthy, record_tier_result,
 )
 
 NOW = datetime(2026, 10, 5, 12, tzinfo=timezone.utc)
@@ -20,6 +20,7 @@ class FakeRedis:
         self.lists = {}
         self.ttls = {}
         self.scripts = []
+        self.pipe_ops = []
 
     def eval(self, script, count, key, users, events, action, timestamp, username, error, kind, ttl, event_json):
         assert count == 3
@@ -52,12 +53,15 @@ class FakeRedis:
 
         class Pipeline:
             def hgetall(self, key):
+                self_redis.pipe_ops.append(("hgetall", key))
                 pending.append(("hgetall", key))
 
             def scard(self, key):
+                self_redis.pipe_ops.append(("scard", key))
                 pending.append(("scard", key))
 
             def lrange(self, key, start, end):
+                self_redis.pipe_ops.append(("lrange", key, start, end))
                 pending.append(("lrange", key, start, end))
 
             def execute(self):
@@ -255,3 +259,80 @@ def test_redis_timeout_options():
     factory.assert_called_once_with("redis://localhost", decode_responses=True,
                                     socket_connect_timeout=REDIS_TIMEOUT_SECONDS,
                                     socket_timeout=REDIS_TIMEOUT_SECONDS)
+
+
+@pytest.mark.parametrize(
+    ("overrides", "expected_deferred"),
+    [
+        ({}, True),
+        ({"last_error_kind": "blocked"}, True),
+        ({"last_failure_at": (NOW - timedelta(minutes=29, seconds=59)).isoformat()}, True),
+        ({"last_failure_at": (NOW - timedelta(minutes=30)).isoformat()}, False),
+        ({"last_failure_at": (NOW - timedelta(minutes=31)).isoformat()}, False),
+        ({"last_failure_at": (NOW + timedelta(seconds=1)).isoformat()}, False),
+        ({"distinct_users": 1}, False),
+        ({"consecutive_failures": 4}, False),
+        ({"streak_started_at": (NOW - timedelta(minutes=59)).isoformat()}, False),
+        ({"last_error_kind": "site_down"}, False),
+        ({"consecutive_failures": 0, "streak_started_at": ""}, False),
+        ({"last_failure_at": "bad-iso"}, False),
+        ({"last_failure_at": ""}, False),
+        ({"consecutive_failures": "corrupt"}, False),
+    ],
+)
+def test_get_tier_deferral_reason_eligibility(overrides, expected_deferred):
+    r = FakeRedis()
+    distinct_users = overrides.get("distinct_users", 2)
+    mapping = {
+        "consecutive_failures": str(overrides.get("consecutive_failures", 5)),
+        "streak_started_at": overrides.get("streak_started_at", (NOW - timedelta(minutes=60)).isoformat()),
+        "last_failure_at": overrides.get("last_failure_at", NOW.isoformat()),
+        "last_error_kind": overrides.get("last_error_kind", "script"),
+    }
+    r.hset("ig_viewer:health:igstoryviewer", mapping)
+    for idx in range(int(distinct_users)):
+        r.sadd("ig_viewer:health:igstoryviewer:users", f"u{idx}")
+
+    reason = get_tier_deferral_reason("igstoryviewer", redis_client=r, now=NOW)
+    assert bool(reason) is expected_deferred
+    if expected_deferred:
+        assert "30m" in reason and mapping["last_error_kind"] in reason
+    assert r.pipe_ops == [
+        ("hgetall", "ig_viewer:health:igstoryviewer"),
+        ("scard", "ig_viewer:health:igstoryviewer:users"),
+    ]
+
+
+def test_get_tier_deferral_reason_lifecycle_fail_open_and_cancellations(caplog):
+    r = FakeRedis()
+    assert get_tier_deferral_reason("igstoryviewer", redis_client=r, now=NOW) is None
+    assert get_tier_deferral_reason("unknown", redis_client=r, now=NOW) is None
+
+    for i in range(5):
+        record_tier_result(
+            "igstoryviewer", "alice" if i < 4 else "bob", False, "script", "err",
+            redis_client=r, now=NOW - timedelta(minutes=60) if i == 0 else NOW - timedelta(minutes=5),
+        )
+    assert get_tier_deferral_reason("igstoryviewer", redis_client=r, now=NOW) is not None
+    assert get_tier_deferral_reason("igstoryviewer", redis_client=r, now=NOW + timedelta(minutes=25)) is None
+
+    record_tier_result("igstoryviewer", "carol", True, posts=3, redis_client=r, now=NOW)
+    assert get_tier_deferral_reason("igstoryviewer", redis_client=r, now=NOW + timedelta(minutes=1)) is None
+
+    class BrokenRedis:
+        def pipeline(self, **kwargs):
+            raise ConnectionError("secret-host")
+
+    assert get_tier_deferral_reason("igstoryviewer", redis_client=BrokenRedis(), now=NOW) is None
+    assert "ConnectionError" in caplog.text
+    assert "secret-host" not in caplog.text
+
+    class SoftTimeLimitExceeded(Exception):
+        pass
+
+    class CancelledRedis:
+        def pipeline(self, **kwargs):
+            raise SoftTimeLimitExceeded("worker timeout")
+
+    with pytest.raises(SoftTimeLimitExceeded):
+        get_tier_deferral_reason("igstoryviewer", redis_client=CancelledRedis(), now=NOW)

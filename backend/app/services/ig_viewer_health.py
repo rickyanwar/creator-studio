@@ -16,6 +16,7 @@ ALERT_MIN_STREAK_MINUTES = 60
 ALERT_RECENT_HOURS = 6
 HEALTH_TTL_SECONDS = 14 * 24 * 60 * 60
 REDIS_TIMEOUT_SECONDS = 2
+_FALLBACK_COOLDOWN_SECONDS = 30 * 60
 
 
 class HealthUnavailableError(Exception):
@@ -78,6 +79,14 @@ def _text(value):
     return value.decode() if isinstance(value, bytes) else value
 
 
+def _redis_error_types() -> tuple[type[BaseException], ...]:
+    try:
+        from redis.exceptions import RedisError
+    except ImportError:
+        return (OSError, ValueError, TypeError, AttributeError, IndexError, KeyError)
+    return (RedisError, OSError, ValueError, TypeError, AttributeError, IndexError, KeyError)
+
+
 def is_unhealthy(tier_state: dict, now) -> bool:
     """Alert only for sustained script/blocked failures across accounts within the last 6 hours."""
     started = tier_state.get("streak_started_at")
@@ -97,6 +106,35 @@ def is_unhealthy(tier_state: dict, now) -> bool:
                 >= ALERT_MIN_STREAK_MINUTES * 60)
     except (ValueError, TypeError):
         return False
+
+
+def get_tier_deferral_reason(tier: str, *, redis_client=None, now=None) -> str | None:
+    """Return a short deferral reason if `tier` is unhealthy within the 30m window, else None."""
+    if tier not in TIERS:
+        return None
+    key = f"ig_viewer:health:{tier}"
+    try:
+        r = _redis(redis_client)
+        with r.pipeline(transaction=True) as pipe:
+            pipe.hgetall(key)
+            pipe.scard(f"{key}:users")
+            results = pipe.execute()
+        if not isinstance(results, (list, tuple)) or len(results) != 2:
+            raise ValueError("partial pipeline result")
+        state = {_text(k): _text(v) for k, v in results[0].items()}
+        state["consecutive_failures"] = int(state.get("consecutive_failures") or 0)
+        state["distinct_users"] = int(results[1])
+        now_utc = _now(now)
+        if not is_unhealthy(state, now_utc):
+            return None
+        elapsed = (now_utc - _now(datetime.fromisoformat(state["last_failure_at"]))).total_seconds()
+    except _redis_error_types() as exc:
+        logger.warning("IG viewer health Redis read failed for %s: %s", tier, type(exc).__name__)
+        return None
+    if not (0 <= elapsed < _FALLBACK_COOLDOWN_SECONDS):
+        return None
+    kind = state.get("last_error_kind") or "script"
+    return f"deferred for 30m after repeated {kind} failures"
 
 
 def record_tier_result(tier: str, username: str, ok: bool,
