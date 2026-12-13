@@ -67,6 +67,8 @@ import { DesignTab } from "@/components/fanpages/tabs/DesignTab";
 import { IdeasTab } from "@/components/fanpages/tabs/IdeasTab";
 import { useSidebar } from "@/contexts/SidebarContext";
 
+const SAVED_ON_THEIR_OWN = ["facebook_photo_sources"];
+
 const fetcher = (id: number) => getFanpage(id).then((r) => r.data as FanpageDetail);
 
 function getInitials(name: string): string {
@@ -567,7 +569,9 @@ export default function BrandEditPage() {
   }, [fp]);
 
   function set(key: string, value: unknown) {
-    hasEdited.current = true;
+    if (!SAVED_ON_THEIR_OWN.includes(key)) {
+      hasEdited.current = true;
+    }
     setForm((prev) => ({ ...prev, [key]: value }));
   }
 

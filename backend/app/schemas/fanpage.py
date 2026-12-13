@@ -503,6 +503,12 @@ class DiscussionContentIdeaCreate(BaseModel):
     label: Optional[str] = None  # "DISCUSSION" | "HOT TAKE" — override, else AI picks per discussion_label_mode
 
 
+def _reject_bool_minimum_likes(v):
+    if isinstance(v, bool):
+        raise ValueError("minimum_likes must be an integer")
+    return v
+
+
 class FacebookPhotoSourceRef(BaseModel):
     id: int
     page_url: str
@@ -512,6 +518,7 @@ class FacebookPhotoSourceRef(BaseModel):
     last_used_at: Optional[datetime] = None
     format: str = "follow"
     chatgpt_edit_prompt: str | None = None
+    minimum_likes: int | None = None
     last_fetched_at: datetime | None = None
 
     @field_validator("format", mode="before")
@@ -527,6 +534,12 @@ class FacebookPhotoSourceAdd(BaseModel):
     page_url: str
     label: Optional[str] = None
     format: str | None = None
+    minimum_likes: int | None = Field(default=None, ge=1, le=10_000_000)
+
+    @field_validator("minimum_likes", mode="before")
+    @classmethod
+    def validate_minimum_likes(cls, v):
+        return _reject_bool_minimum_likes(v)
 
     @field_validator("format")
     @classmethod
@@ -542,6 +555,12 @@ class FacebookPhotoSourceUpdate(BaseModel):
     is_active: Optional[bool] = None
     format: str | None = None
     chatgpt_edit_prompt: str | None = None
+    minimum_likes: int | None = Field(default=None, ge=1, le=10_000_000)
+
+    @field_validator("minimum_likes", mode="before")
+    @classmethod
+    def validate_minimum_likes(cls, v):
+        return _reject_bool_minimum_likes(v)
 
     @field_validator("format")
     @classmethod
@@ -568,6 +587,10 @@ class FacebookPhotoIdeaRef(BaseModel):
     design_title: str
     design_subtitle: Optional[str] = None
     design_caption: Optional[str] = None
+    source_post_url: Optional[str] = None
+    source_likes: Optional[int] = None
+    source_comments: Optional[int] = None
+    source_reactions: Optional[int] = None
     status: str
     created_at: datetime
     used_at: Optional[datetime] = None

@@ -9,6 +9,7 @@ import type {
   FacebookPhotoIdeaRef,
 } from "@/lib/types";
 import { draftDiscussionIdeas } from "@/lib/discussionDraftApi";
+import { FacebookIdeaMetrics } from "@/components/fanpages/FacebookIdeaMetrics";
 import { YtClipIdeaQueue, YtVideoList } from "@/components/fanpages/YtClipLists";
 
 export type IdeaSubTab = "discussion" | "pinterest" | "facebook" | "youtube";
@@ -642,6 +643,7 @@ export function IdeasTab({
                         {idea.design_caption && (
                           <p className="text-xs text-text2 line-clamp-2 mt-1">{idea.design_caption}</p>
                         )}
+                        <FacebookIdeaMetrics idea={idea} />
                       </div>
                       <div className="flex items-center gap-1.5 shrink-0">
                         <button

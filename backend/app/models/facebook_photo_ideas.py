@@ -47,6 +47,10 @@ class FacebookPhotoIdea(Base):
     design_title = Column(Text, nullable=False)      # news: headline / quote: the bare quote / discussion: question
     design_subtitle = Column(Text, nullable=True)     # quote: speaker name / discussion: "DISCUSSION" | "HOT TAKE"
     design_caption = Column(Text, nullable=True)      # discussion only: subject name
+    source_post_url = Column(Text, nullable=True)
+    source_likes = Column(Integer, nullable=True)
+    source_comments = Column(Integer, nullable=True)
+    source_reactions = Column(Integer, nullable=True)
     # "pending" | "used" — consumed rows are kept (not deleted) as an audit
     # trail, same convention as PinterestContentIdea/DiscussionContentIdea.
     status = Column(String(16), default="pending", nullable=False, server_default="pending", index=True)

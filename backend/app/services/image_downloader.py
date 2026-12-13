@@ -233,7 +233,7 @@ def _9router_fetch_markdown(
 
 def _9router_fetch(
     search_url: str, context: str = "unknown", keyword: str | None = None, niche: str | None = None,
-    *, response_format: str | None = None,
+    *, response_format: str | None = None, provider: str | None = None, timeout: float = 60.0,
 ) -> str:
     """Fetch URL content through 9Router web-fetch. Raises on transport/HTTP/API error.
 
@@ -253,7 +253,7 @@ def _9router_fetch(
 
     started = time.monotonic()
     error_message: str | None = None
-    payload = {"url": search_url, "provider": settings.gallery_fetch_provider}
+    payload = {"url": search_url, "provider": provider or settings.gallery_fetch_provider}
     if response_format:
         payload["format"] = response_format
     try:
@@ -264,7 +264,7 @@ def _9router_fetch(
                 "Content-Type": "application/json",
             },
             json=payload,
-            timeout=60.0,
+            timeout=timeout,
         )
         resp.raise_for_status()
         data = resp.json()

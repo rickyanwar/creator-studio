@@ -274,12 +274,19 @@ export const deletePinterestContentIdea = (fanpageId: number, ideaId: number) =>
 // ── Fanpage Mode 6 (Facebook photo recreate) ─────────────────────────────────
 export const addFacebookPhotoSource = (
   fanpageId: number,
-  data: { page_url: string; label?: string }
+  data: { page_url: string; label?: string; minimum_likes?: number | null }
 ) => api.post(`/fanpages/${fanpageId}/facebook-photo-sources`, data);
 export const updateFacebookPhotoSource = (
   fanpageId: number,
   sourceId: number,
-  data: { page_url?: string; label?: string | null; is_active?: boolean; format?: "follow" | "repost" | "template" | "chatgpt"; chatgpt_edit_prompt?: string | null }
+  data: {
+    page_url?: string;
+    label?: string | null;
+    is_active?: boolean;
+    format?: "follow" | "repost" | "template" | "chatgpt";
+    chatgpt_edit_prompt?: string | null;
+    minimum_likes?: number | null;
+  }
 ) => api.put(`/fanpages/${fanpageId}/facebook-photo-sources/${sourceId}`, data);
 export const deleteFacebookPhotoSource = (fanpageId: number, sourceId: number) =>
   api.delete(`/fanpages/${fanpageId}/facebook-photo-sources/${sourceId}`);

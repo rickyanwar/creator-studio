@@ -25,6 +25,7 @@ class FacebookPhotoSource(Base):
     is_active = Column(Boolean, default=True, nullable=False, server_default="true")
     format = Column(String(16), nullable=True)  # NULL inherits the fanpage's Mode 6 behaviour.
     chatgpt_edit_prompt = Column(Text, nullable=True)
+    minimum_likes = Column(Integer, nullable=True)
     last_fetched_at = Column(DateTime, nullable=True)
 
     times_used = Column(Integer, default=0, nullable=False, server_default="0")

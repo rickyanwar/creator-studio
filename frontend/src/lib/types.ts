@@ -248,6 +248,7 @@ export interface FacebookPhotoSourceRef {
   last_used_at: string | null;
   format: "follow" | "repost" | "template" | "chatgpt";
   chatgpt_edit_prompt: string | null;
+  minimum_likes?: number | null;
   last_fetched_at: string | null;
 }
 
@@ -258,6 +259,10 @@ export interface FacebookPhotoIdeaRef {
   design_title: string;
   design_subtitle: string | null;
   design_caption: string | null;
+  source_post_url?: string | null;
+  source_likes?: number | null;
+  source_comments?: number | null;
+  source_reactions?: number | null;
   status: string; // "pending" | "used"
   created_at: string;
   used_at: string | null;

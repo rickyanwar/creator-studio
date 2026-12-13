@@ -868,6 +868,7 @@ def add_facebook_photo_source(fanpage_id: int, body: FacebookPhotoSourceAdd, db:
         page_url=url,
         label=(body.label or "").strip() or None,
         format=normalize_format(body.format),
+        minimum_likes=body.minimum_likes,
     )
     db.add(source)
     db.commit()

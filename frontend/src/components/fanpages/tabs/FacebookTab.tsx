@@ -1,7 +1,9 @@
 "use client";
 
+import { useRef } from "react";
 import { Icon } from "@iconify/react";
 import { FacebookSourceCard } from "@/components/fanpages/FacebookSourceCard";
+import { FacebookIdeaMetrics } from "@/components/fanpages/FacebookIdeaMetrics";
 import type { FacebookPhotoSourceRef, FacebookPhotoIdeaRef, FanpageDetail } from "@/lib/types";
 
 export interface FacebookTabProps {
@@ -63,6 +65,16 @@ export function FacebookTab({
   fbPhotoIdeasLoadingMore,
   hideIdeas,
 }: FacebookTabProps) {
+  const sources = (form.facebook_photo_sources as FacebookPhotoSourceRef[] | undefined) ?? [];
+  const sourcesRef = useRef<FacebookPhotoSourceRef[]>(sources);
+  sourcesRef.current = sources;
+
+  function handleSourceSaved(updated: FacebookPhotoSourceRef) {
+    const next = sourcesRef.current.map((source) => (source.id === updated.id ? updated : source));
+    sourcesRef.current = next;
+    set("facebook_photo_sources", next);
+  }
+
   return (
     <div role="tabpanel" id="tab-panel-facebook" aria-labelledby="tab-facebook" className="space-y-8">
       {/* ── Section: Mode 6 — Facebook Photo Recreate ───────── */}
@@ -143,8 +155,8 @@ export function FacebookTab({
             <p className="text-[11px] text-text2">
               Renders on the News/Quote/Discussion Templates set in the Global tab (Design Templates) — no
               separate template setting for FB photo recreate. Captions use the IG Repost caption settings, without the
-              &quot;via @source&quot; attribution line. No like-count/growth check in this version — a photo not seen
-              before on the source page&apos;s public gallery is the only filter.
+              &quot;via @source&quot; attribution line. Set Minimum Likes on any source card below to filter and rank
+              newly collected eligible photos by verified Likes.
             </p>
 
             {/* Curated source pages */}
@@ -157,18 +169,17 @@ export function FacebookTab({
               </div>
 
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-2">
-                {((form.facebook_photo_sources as FacebookPhotoSourceRef[] | undefined) ?? []).length === 0 ? (
+                {sources.length === 0 ? (
                   <p className="text-[11px] text-text2 italic">No source pages yet.</p>
                 ) : (
-                  ((form.facebook_photo_sources as FacebookPhotoSourceRef[] | undefined) ?? []).map((s) => (
+                  sources.map((s) => (
                     <FacebookSourceCard
                       key={s.id}
                       source={s}
                       fanpageId={fanpageId}
                       onToggle={() => handleToggleFbPhotoSource(s)}
                       onRemove={() => handleDeleteFbPhotoSource(s.id)}
-                      onSaved={(updated) => set("facebook_photo_sources",
-                        (form.facebook_photo_sources ?? []).map((source) => source.id === updated.id ? updated : source))}
+                      onSaved={handleSourceSaved}
                     />
                   ))
                 )}
@@ -217,8 +228,9 @@ export function FacebookTab({
                 {fbPhotoIdeas.length === 0 ? (
                   <p className="text-[11px] text-text2 italic">No pending ideas yet — they&apos;ll appear here automatically.</p>
                 ) : (
-                  fbPhotoIdeas.map((idea) =>
-                      editingFbIdeaId === idea.id ? (
+                  fbPhotoIdeas.map((idea) => {
+                    if (editingFbIdeaId === idea.id) {
+                      return (
                         <div key={idea.id} className="p-2.5 rounded-lg border border-pri space-y-2">
                           <input
                             type="text"
@@ -263,38 +275,42 @@ export function FacebookTab({
                             </button>
                           </div>
                         </div>
-                      ) : (
-                        <div key={idea.id} className="flex items-start gap-3 p-2.5 rounded-lg border border-line">
-                          <div className="min-w-0 flex-1">
-                            <p className="text-sm font-medium leading-tight text-text truncate">{idea.design_title}</p>
-                            {idea.design_subtitle && (
-                              <p className="text-[11px] text-text2 line-clamp-2">
-                                {idea.design_subtitle}{idea.design_caption ? ` · ${idea.design_caption}` : ""}
-                              </p>
-                            )}
-                            <p className="text-[10px] text-text2 mt-0.5 uppercase tracking-wide">
-                              {idea.category}
+                      );
+                    }
+
+                    return (
+                      <div key={idea.id} className="flex items-start gap-3 p-2.5 rounded-lg border border-line">
+                        <div className="min-w-0 flex-1">
+                          <p className="text-sm font-medium leading-tight text-text truncate">{idea.design_title}</p>
+                          {idea.design_subtitle && (
+                            <p className="text-[11px] text-text2 line-clamp-2">
+                              {idea.design_subtitle}{idea.design_caption ? ` · ${idea.design_caption}` : ""}
                             </p>
-                          </div>
-                          <div className="flex items-center gap-1 shrink-0">
-                            <button
-                              onClick={() => startEditFbIdea(idea)}
-                              className="text-text2 hover:text-text transition-colors"
-                              title="Edit"
-                            >
-                              <Icon icon="solar:pen-new-round-bold-duotone" width={16} />
-                            </button>
-                            <button
-                              onClick={() => handleDeleteFbIdea(idea.id)}
-                              className="text-text2 hover:text-bad transition-colors"
-                              title="Delete"
-                            >
-                              <Icon icon="solar:trash-bin-trash-bold-duotone" width={16} />
-                            </button>
-                          </div>
+                          )}
+                          <p className="text-[10px] text-text2 mt-0.5 uppercase tracking-wide">
+                            {idea.category}
+                          </p>
+                          <FacebookIdeaMetrics idea={idea} />
                         </div>
-                      )
-                    )
+                        <div className="flex items-center gap-1 shrink-0">
+                          <button
+                            onClick={() => startEditFbIdea(idea)}
+                            className="text-text2 hover:text-text transition-colors"
+                            title="Edit"
+                          >
+                            <Icon icon="solar:pen-new-round-bold-duotone" width={16} />
+                          </button>
+                          <button
+                            onClick={() => handleDeleteFbIdea(idea.id)}
+                            className="text-text2 hover:text-bad transition-colors"
+                            title="Delete"
+                          >
+                            <Icon icon="solar:trash-bin-trash-bold-duotone" width={16} />
+                          </button>
+                        </div>
+                      </div>
+                    );
+                  })
                 )}
               </div>
               {fbPhotoIdeasHasMore && handleLoadMoreFbPhotoIdeas && (

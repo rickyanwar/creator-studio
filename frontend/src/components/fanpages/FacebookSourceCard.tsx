@@ -5,6 +5,39 @@ import { Icon } from "@iconify/react";
 import { updateFacebookPhotoSource } from "@/lib/api";
 import type { FacebookPhotoSourceRef } from "@/lib/types";
 
+const MAX_MINIMUM_LIKES = 10_000_000;
+
+function formatMinLikesDraft(value: number | null | undefined): string {
+  return typeof value === "number" && Number.isFinite(value) ? String(value) : "";
+}
+
+function parseMinimumLikesInput(
+  raw: string
+): { valid: true; value: number | null } | { valid: false; error: string } {
+  const trimmed = raw.trim();
+  if (trimmed === "") return { valid: true, value: null };
+  if (!/^\d+$/.test(trimmed)) {
+    return { valid: false, error: "Enter a whole number from 1 to 10,000,000, or leave blank." };
+  }
+  const parsed = Number(trimmed);
+  if (!Number.isSafeInteger(parsed) || parsed < 1 || parsed > MAX_MINIMUM_LIKES) {
+    return { valid: false, error: "Minimum Likes must be between 1 and 10,000,000." };
+  }
+  return { valid: true, value: parsed };
+}
+
+function extractErrorMessage(err: unknown, fallback: string): string {
+  const detail = (err as { response?: { data?: { detail?: unknown } } })?.response?.data?.detail;
+  if (typeof detail === "string" && detail.trim()) return detail;
+  if (Array.isArray(detail)) {
+    const messages = detail
+      .map((entry) => (entry as { msg?: string })?.msg)
+      .filter((msg): msg is string => typeof msg === "string" && msg.trim().length > 0);
+    if (messages.length > 0) return messages.join("; ");
+  }
+  return fallback;
+}
+
 export function FacebookSourceCard({ source, fanpageId, onToggle, onRemove, onSaved }: {
   source: FacebookPhotoSourceRef;
   fanpageId: number;
@@ -17,11 +50,28 @@ export function FacebookSourceCard({ source, fanpageId, onToggle, onRemove, onSa
   const [editPrompt, setEditPrompt] = useState(source.chatgpt_edit_prompt ?? "");
   const [promptSaving, setPromptSaving] = useState(false);
   const [actionSaving, setActionSaving] = useState(false);
+  const [minLikesDraft, setMinLikesDraft] = useState(() => formatMinLikesDraft(source.minimum_likes));
+  const [minLikesSaving, setMinLikesSaving] = useState(false);
+  const [minLikesSaved, setMinLikesSaved] = useState(false);
+  const [minLikesError, setMinLikesError] = useState<string | null>(null);
   const promptDraft = useRef(editPrompt);
   const savedPrompt = useRef(editPrompt.trim());
   const promptInFlight = useRef(false);
+  const prevMinLikesRef = useRef<number | null>(source.minimum_likes ?? null);
+  const latestSourceRef = useRef(source);
+  latestSourceRef.current = source;
   const onSavedRef = useRef(onSaved);
   onSavedRef.current = onSaved;
+
+  useEffect(() => {
+    const nextServer = source.minimum_likes ?? null;
+    const prevServer = prevMinLikesRef.current;
+    if (nextServer === prevServer) return;
+    prevMinLikesRef.current = nextServer;
+    setMinLikesDraft((current) =>
+      current.trim() === formatMinLikesDraft(prevServer) ? formatMinLikesDraft(nextServer) : current
+    );
+  }, [source.minimum_likes]);
 
   const saveEditPrompt = useCallback(async function savePrompt() {
     const value = promptDraft.current.trim();
@@ -31,7 +81,13 @@ export function FacebookSourceCard({ source, fanpageId, onToggle, onRemove, onSa
     try {
       const response = await updateFacebookPhotoSource(fanpageId, source.id, { chatgpt_edit_prompt: value || null });
       savedPrompt.current = response.data.chatgpt_edit_prompt ?? "";
-      onSavedRef.current(response.data);
+      const merged: FacebookPhotoSourceRef = {
+        ...response.data,
+        format: latestSourceRef.current.format,
+        minimum_likes: latestSourceRef.current.minimum_likes,
+      };
+      latestSourceRef.current = merged;
+      onSavedRef.current(merged);
     } catch (err: any) {
       alert(err.response?.data?.detail || "Failed to save ChatGPT edit prompt");
     } finally {
@@ -56,13 +112,72 @@ export function FacebookSourceCard({ source, fanpageId, onToggle, onRemove, onSa
     setFormatSaving(true);
     try {
       const response = await updateFacebookPhotoSource(fanpageId, source.id, { format: value });
-      onSavedRef.current(response.data);
+      const merged: FacebookPhotoSourceRef = {
+        ...response.data,
+        chatgpt_edit_prompt: latestSourceRef.current.chatgpt_edit_prompt,
+        minimum_likes: latestSourceRef.current.minimum_likes,
+      };
+      latestSourceRef.current = merged;
+      onSavedRef.current(merged);
     } catch (err: any) {
       setLocalFormat(previous);
       alert(err.response?.data?.detail || "Failed to update format");
     } finally {
       setFormatSaving(false);
     }
+  }
+
+  async function saveMinimumLikes(rawValue: string) {
+    if (minLikesSaving) return;
+    const parsed = parseMinimumLikesInput(rawValue);
+    if (!parsed.valid) {
+      setMinLikesSaved(false);
+      setMinLikesError(parsed.error);
+      return;
+    }
+    setMinLikesSaving(true);
+    setMinLikesError(null);
+    setMinLikesSaved(false);
+    try {
+      const response = await updateFacebookPhotoSource(fanpageId, source.id, {
+        minimum_likes: parsed.value,
+      });
+      const updated = response.data as FacebookPhotoSourceRef;
+      const savedValue = updated.minimum_likes ?? null;
+      prevMinLikesRef.current = savedValue;
+      setMinLikesDraft(formatMinLikesDraft(savedValue));
+      setMinLikesSaved(true);
+      const merged: FacebookPhotoSourceRef = {
+        ...updated,
+        format: latestSourceRef.current.format,
+        chatgpt_edit_prompt: latestSourceRef.current.chatgpt_edit_prompt,
+      };
+      latestSourceRef.current = merged;
+      onSavedRef.current(merged);
+    } catch (err: unknown) {
+      setMinLikesError(extractErrorMessage(err, "Failed to update Minimum Likes"));
+    } finally {
+      setMinLikesSaving(false);
+    }
+  }
+
+  function handleMinimumLikesChange(nextValue: string) {
+    setMinLikesDraft(nextValue);
+    setMinLikesSaved(false);
+    if (nextValue.trim() === "") {
+      setMinLikesError(null);
+      return;
+    }
+    const parsed = parseMinimumLikesInput(nextValue);
+    setMinLikesError(parsed.valid ? null : parsed.error);
+  }
+
+  function handleClearMinimumLikes() {
+    setMinLikesDraft("");
+    setMinLikesError(null);
+    setMinLikesSaved(false);
+    if ((source.minimum_likes ?? null) === null) return;
+    void saveMinimumLikes("");
   }
 
   async function handleAction(action: () => Promise<void>) {
@@ -77,6 +192,8 @@ export function FacebookSourceCard({ source, fanpageId, onToggle, onRemove, onSa
   }
 
   const id = `facebook-${fanpageId}-${source.id}`;
+  const savedMinLikes = source.minimum_likes ?? null;
+  const isMinLikesDirty = minLikesDraft.trim() !== formatMinLikesDraft(savedMinLikes);
   const minutes = source.last_fetched_at
     ? Math.max(0, Math.floor((Date.now() - new Date(source.last_fetched_at).getTime()) / 60000))
     : null;
@@ -154,6 +271,68 @@ export function FacebookSourceCard({ source, fanpageId, onToggle, onRemove, onSa
             </p>
           </div>
         )}
+      </div>
+      <div className="space-y-1.5">
+        <div className="flex items-center justify-between gap-2">
+          <div className="flex items-center gap-1.5">
+            <Icon icon="solar:heart-bold-duotone" width={13} className="text-text2" aria-hidden="true" />
+            <label htmlFor={`${id}-min-likes`} className="text-[11px] font-medium text-text2 uppercase tracking-wide">
+              Minimum Likes
+            </label>
+            {minLikesSaving && (
+              <Icon icon="svg-spinners:ring-resize" width={11} className="text-pri" aria-label="Saving Minimum Likes" role="status" />
+            )}
+          </div>
+          {minLikesSaving ? (
+            <span role="status" className="text-[10px] text-text2">Saving…</span>
+          ) : minLikesSaved && !minLikesError ? (
+            <span role="status" className="text-[10px] font-medium text-pri-text">Saved</span>
+          ) : null}
+        </div>
+        <div className="flex items-center gap-1.5">
+          <input
+            id={`${id}-min-likes`}
+            type="text"
+            inputMode="numeric"
+            value={minLikesDraft}
+            disabled={minLikesSaving}
+            onChange={(e) => handleMinimumLikesChange(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === "Enter") {
+                e.preventDefault();
+                void saveMinimumLikes(minLikesDraft);
+              }
+            }}
+            placeholder="Off (blank)"
+            aria-describedby={`${id}-min-likes-help`}
+            aria-invalid={Boolean(minLikesError)}
+            className="min-w-0 flex-1 text-xs rounded-md bg-surface border border-line text-text px-2.5 py-1.5 focus:outline-none focus:border-pri disabled:opacity-50"
+          />
+          <button
+            type="button"
+            onClick={() => void saveMinimumLikes(minLikesDraft)}
+            disabled={minLikesSaving || !isMinLikesDirty}
+            className="btn-primary text-xs px-2.5 py-1.5 shrink-0 disabled:opacity-50"
+          >
+            Save
+          </button>
+          <button
+            type="button"
+            onClick={handleClearMinimumLikes}
+            disabled={minLikesSaving || (minLikesDraft.trim() === "" && savedMinLikes === null)}
+            className="btn-secondary text-xs px-2.5 py-1.5 shrink-0 disabled:opacity-50"
+          >
+            Clear
+          </button>
+        </div>
+        {minLikesError && (
+          <p role="alert" className="text-[10px] text-bad">
+            {minLikesError}
+          </p>
+        )}
+        <p id={`${id}-min-likes-help`} className="text-[10px] text-text2">
+          Ranks new eligible photos by Likes (1–10,000,000). Leave blank to turn off.
+        </p>
       </div>
       <p className="text-[10px] text-text2">Captions are written by AI from the text in the photo (Facebook hides post captions without login).</p>
       <p className="text-[10px] text-text2">Last checked: {lastChecked}</p>

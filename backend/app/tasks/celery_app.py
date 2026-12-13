@@ -78,6 +78,8 @@ celery_app.conf.update(
         "app.tasks.gallery_downloader.*": {"queue": "gallery"},
         "app.tasks.gallery_labels.*": {"queue": "gallery"},
         "app.tasks.gallery_link_import.*": {"queue": "gallery"},
+        # Mode 6 top-up fetches public photo grids and per-candidate post engagement HTML via 9Router.
+        "app.tasks.facebook_photo.generate_facebook_photo_content": {"queue": "gallery"},
         # Mode 7: YouTube analysis + clip renders are minutes of CPU/network
         # each — their own single-slot worker-video service, same reasoning
         # as the gallery queue above.

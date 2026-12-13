@@ -34,15 +34,61 @@ def _enrich_job(job, db) -> PublishJobOut:
     out.design_engine = getattr(job, "design_engine", None)
     out.design_engine_note = getattr(job, "design_engine_note", None)
 
-    # S9: Mode-6 source photo link — resolve gallery_image keyword → fbid → URL.
+    # S9: Mode-6 source photo link — prefer verified persisted idea.source_post_url,
+    # otherwise extract the final numeric fbid from `facebook_photo:<fanpage_id>:<fbid>`
+    # or legacy `facebook_photo:<fbid>`, rejecting malformed markers.
     from app.models.publish_jobs import ContentType as CT
     if job.content_type == CT.facebook_recreate and job.source_gallery_image_id:
+        import re
+        from urllib.parse import urlparse
+        from app.models.facebook_photo_ideas import FacebookPhotoIdea
         from app.models.gallery import GalleryImage
         from app.services.facebook_photo_source import _MARKER_PREFIX, fbid_to_url
-        gi = db.query(GalleryImage).filter_by(id=job.source_gallery_image_id).first()
-        if gi and gi.keyword and gi.keyword.startswith(_MARKER_PREFIX):
-            fbid = gi.keyword[len(_MARKER_PREFIX):]
-            out.source_photo_url = fbid_to_url(fbid)
+
+        source_url = None
+        if job.fanpage_id is not None:
+            idea = (
+                db.query(FacebookPhotoIdea)
+                .filter_by(fanpage_id=job.fanpage_id, gallery_image_id=job.source_gallery_image_id)
+                .order_by(FacebookPhotoIdea.created_at.desc(), FacebookPhotoIdea.id.desc())
+                .first()
+            )
+            raw_post_url = idea.source_post_url.strip() if idea and isinstance(idea.source_post_url, str) else ""
+            if raw_post_url and not any(ch.isspace() for ch in raw_post_url):
+                try:
+                    parsed = urlparse(raw_post_url)
+                    port = parsed.port
+                except ValueError:
+                    parsed = None
+                    port = None
+                netloc = parsed.netloc.lower() if parsed else ""
+                host = (parsed.hostname or "").lower() if parsed else ""
+                if (
+                    parsed
+                    and parsed.scheme in {"http", "https"}
+                    and parsed.username is None
+                    and parsed.password is None
+                    and port is None
+                    and netloc == host
+                    and (host == "facebook.com" or (host.endswith(".facebook.com") and not host.startswith(".")))
+                    and (parsed.path.strip("/") or parsed.query)
+                ):
+                    source_url = raw_post_url
+
+        if source_url is None:
+            gi = db.query(GalleryImage).filter_by(id=job.source_gallery_image_id).first()
+            if gi and isinstance(gi.keyword, str) and gi.keyword.startswith(_MARKER_PREFIX):
+                marker = gi.keyword[len(_MARKER_PREFIX):]
+                fbid = None
+                if re.fullmatch(r"[0-9]+", marker):
+                    fbid = marker
+                else:
+                    parts = marker.split(":")
+                    if len(parts) == 2 and all(re.fullmatch(r"[0-9]+", p) for p in parts):
+                        fbid = parts[1]
+                source_url = fbid_to_url(fbid)
+
+        out.source_photo_url = source_url
 
     return out
 

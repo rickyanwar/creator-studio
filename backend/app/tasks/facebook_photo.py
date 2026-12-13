@@ -17,17 +17,23 @@ on-card text), and design_renderer.render_facebook_photo builds the card
 around a clean photo of the subject — the other page's graphic never
 reaches the design.
 
-v1 has NO like-count/growth-verification gate — "new to us" (fbid not
-already evaluated) is the only filter. Deferred to a later phase, see
-memory feature-facebook-trending-source.
+When a source's ``minimum_likes`` is ``None``, candidates are evaluated in
+grid discovery order with no engagement fetch. When ``minimum_likes`` is
+configured, ``_topup_queue`` reads public post engagement for at most
+``_TOPUP_BATCH`` candidates, keeps only verified ``likes >= minimum_likes``
+(missing or below-threshold photos are never downloaded or marked seen),
+sorts descending by exact likes (preserving discovery order on ties), and
+stages ideas in that priority order with their engagement counters.
 """
 
 import logging
 import random
 from datetime import datetime, timezone, timedelta
 
+from celery.exceptions import SoftTimeLimitExceeded
+
 from app.tasks.celery_app import celery_app
-from app.database import SessionLocal
+from app.database import SessionLocal, release_read_tx
 
 logger = logging.getLogger(__name__)
 
@@ -78,13 +84,15 @@ def _topup_queue(db, fanpage) -> int:
     from sqlalchemy import func
     from app.models.facebook_photo_ideas import FacebookPhotoIdea
     from app.models.facebook_photo_sources import FacebookPhotoSource
+    from app.services.facebook_photo_engagement import fetch_photo_engagement
     from app.services.facebook_photo_source import (
         fetch_photo_candidates, build_idea_from_candidate, _seen_fbids,
     )
 
+    fanpage_id = fanpage.id
     pending_count = (
         db.query(func.count(FacebookPhotoIdea.id))
-        .filter(FacebookPhotoIdea.fanpage_id == fanpage.id, FacebookPhotoIdea.status == "pending")
+        .filter(FacebookPhotoIdea.fanpage_id == fanpage_id, FacebookPhotoIdea.status == "pending")
         .scalar()
     ) or 0
     if pending_count >= _MIN_QUEUE_SIZE:
@@ -92,7 +100,7 @@ def _topup_queue(db, fanpage) -> int:
 
     sources = (
         db.query(FacebookPhotoSource)
-        .filter_by(fanpage_id=fanpage.id, is_active=True)
+        .filter_by(fanpage_id=fanpage_id, is_active=True)
         .order_by(FacebookPhotoSource.last_fetched_at.asc().nullsfirst(), FacebookPhotoSource.id.asc())
         .limit(MAX_SOURCES_PER_TICK)
         .all()
@@ -102,12 +110,20 @@ def _topup_queue(db, fanpage) -> int:
     for source in sources:
         if pending_count >= _MIN_QUEUE_SIZE:
             break
+        source_id = source.id
+        source_page_url = source.page_url
+        minimum_likes = source.minimum_likes
+        seen_fbids = _seen_fbids(db, fanpage_id)
+        release_read_tx(db)
+
         try:
             candidates = fetch_photo_candidates(
-                source.page_url, limit=_TOPUP_BATCH, skip_fbids=_seen_fbids(db, fanpage.id),
+                source_page_url, limit=_TOPUP_BATCH, skip_fbids=seen_fbids,
             )
+        except SoftTimeLimitExceeded:
+            raise
         except Exception as exc:
-            logger.error("Facebook photo: candidate fetch failed for source %d (%s): %s", source.id, source.page_url, exc)
+            logger.error("Facebook photo: candidate fetch failed for source %d (%s): %s", source_id, source_page_url, exc)
             candidates = None
         source.last_fetched_at = datetime.now(timezone.utc).replace(tzinfo=None)
         if candidates is not None:
@@ -115,16 +131,57 @@ def _topup_queue(db, fanpage) -> int:
             source.times_used = (source.times_used or 0) + 1
         db.commit()
 
-        for candidate in candidates or []:
+        if minimum_likes is None:
+            for candidate in candidates or []:
+                if pending_count >= _MIN_QUEUE_SIZE:
+                    break
+                try:
+                    if build_idea_from_candidate(db, fanpage, candidate, source_id=source_id):
+                        created += 1
+                        pending_count += 1
+                except SoftTimeLimitExceeded:
+                    db.rollback()
+                    raise
+                except Exception as exc:
+                    db.rollback()
+                    logger.error("Facebook photo: idea build failed for fanpage %d: %s", fanpage_id, exc)
+            continue
+
+        eligible = []
+        for idx, candidate in enumerate(list(candidates or [])[:_TOPUP_BATCH]):
+            try:
+                engagement = fetch_photo_engagement(source_page_url, candidate.fbid)
+            except SoftTimeLimitExceeded:
+                raise
+            except Exception as exc:
+                logger.warning(
+                    "Facebook photo: engagement fetch failed for source %d fbid=%s: %s",
+                    source_id, candidate.fbid, exc,
+                )
+                continue
+            if engagement is None:
+                continue
+            likes = getattr(engagement, "likes", None)
+            if likes is None or isinstance(likes, bool) or likes < minimum_likes:
+                continue
+            eligible.append((candidate, engagement, idx))
+
+        eligible.sort(key=lambda item: (-item[1].likes, item[2]))
+        for candidate, engagement, _ in eligible:
             if pending_count >= _MIN_QUEUE_SIZE:
                 break
             try:
-                if build_idea_from_candidate(db, fanpage, candidate, source_id=source.id):
+                if build_idea_from_candidate(
+                    db, fanpage, candidate, source_id=source_id, engagement=engagement,
+                ):
                     created += 1
                     pending_count += 1
+            except SoftTimeLimitExceeded:
+                db.rollback()
+                raise
             except Exception as exc:
                 db.rollback()
-                logger.error("Facebook photo: idea build failed for fanpage %d: %s", fanpage.id, exc)
+                logger.error("Facebook photo: idea build failed for fanpage %d: %s", fanpage_id, exc)
     return created
 
 
@@ -179,7 +236,7 @@ def _consume_one(db, fanpage) -> bool:
     idea = (
         db.query(FacebookPhotoIdea)
         .filter(FacebookPhotoIdea.fanpage_id == fanpage.id, FacebookPhotoIdea.status == "pending")
-        .order_by(FacebookPhotoIdea.created_at.asc())
+        .order_by(FacebookPhotoIdea.created_at.asc(), FacebookPhotoIdea.id.asc())
         .first()
     )
     if not idea:
@@ -248,7 +305,11 @@ def _consume_one(db, fanpage) -> bool:
     return True
 
 
-@celery_app.task(name="app.tasks.facebook_photo.generate_facebook_photo_content")
+@celery_app.task(
+    name="app.tasks.facebook_photo.generate_facebook_photo_content",
+    soft_time_limit=1500,
+    time_limit=1620,
+)
 def generate_facebook_photo_content():
     """Beat tick: top up each Mode-6 fanpage's idea queue, then consume
     toward today's paced quota."""
@@ -281,29 +342,38 @@ def generate_facebook_photo_content():
         topped_up = 0
         created = 0
         for fp in fanpages:
-            topped_up += _topup_queue(db, fp)
+            fp_id = fp.id
+            try:
+                topped_up += _topup_queue(db, fp)
 
-            quota = fp.facebook_photo_daily_count or 0
-            count_today = (
-                db.query(func.count(PublishJob.id))
-                .filter(
-                    PublishJob.fanpage_id == fp.id,
-                    PublishJob.content_type == ContentType.facebook_recreate,
-                    PublishJob.is_deleted == False,
-                    PublishJob.created_at >= day_start_utc,
-                    PublishJob.created_at < day_end_utc,
-                )
-                .scalar()
-            ) or 0
+                quota = fp.facebook_photo_daily_count or 0
+                count_today = (
+                    db.query(func.count(PublishJob.id))
+                    .filter(
+                        PublishJob.fanpage_id == fp_id,
+                        PublishJob.content_type == ContentType.facebook_recreate,
+                        PublishJob.is_deleted == False,
+                        PublishJob.created_at >= day_start_utc,
+                        PublishJob.created_at < day_end_utc,
+                    )
+                    .scalar()
+                ) or 0
 
-            target_now = _target_by_now(quota, now_hour)
-            catchup_left = _MAX_CATCHUP_PER_TICK
-            while count_today < quota and count_today < target_now and catchup_left > 0:
-                if not _consume_one(db, fp):
-                    break
-                count_today += 1
-                catchup_left -= 1
-                created += 1
+                target_now = _target_by_now(quota, now_hour)
+                catchup_left = _MAX_CATCHUP_PER_TICK
+                while count_today < quota and count_today < target_now and catchup_left > 0:
+                    if not _consume_one(db, fp):
+                        break
+                    count_today += 1
+                    catchup_left -= 1
+                    created += 1
+            except SoftTimeLimitExceeded:
+                db.rollback()
+                logger.warning("Facebook photo: soft time limit exceeded during sweep (fanpage %d)", fp_id)
+                break
+            except Exception:
+                db.rollback()
+                logger.exception("Facebook photo: sweep failed for fanpage %d", fp_id)
 
         if topped_up or created:
             logger.info(

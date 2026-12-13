@@ -7,8 +7,9 @@ Vision extracts each photo's text and decides the card type
 rendering; rejected downloads are deleted.
 
 The public grid embeds a signed viewer image, photo ID and accessibility
-caption for each photo. Facebook keeps post captions and engagement data
-behind login.
+caption for each photo. Facebook keeps post captions behind login; public
+post engagement (Likes, comments, reactions) can be read separately via
+app.services.facebook_photo_engagement when a source configures minimum_likes.
 """
 
 import io
@@ -470,11 +471,13 @@ def is_incomplete_quote(text: str) -> bool:
     return last_word in connectors
 
 
-def build_idea_from_candidate(db, fanpage, candidate: FacebookPhotoCandidate, source_id: int):
+def build_idea_from_candidate(
+    db, fanpage, candidate: FacebookPhotoCandidate, source_id: int, engagement=None,
+):
     """Download one candidate photo, classify its text via vision, rewrite
     that text into the fanpage's language, and stage a pending
-    FacebookPhotoIdea, retaining the original for source-card rendering.
-    Returns None on any
+    FacebookPhotoIdea (recording optional verified engagement counters),
+    retaining the original for source-card rendering. Returns None on any
     rejection; every rejection except a failed download/classify/rewrite
     call (all transient) is still recorded as seen."""
     from app.config import get_settings
@@ -502,12 +505,16 @@ def build_idea_from_candidate(db, fanpage, candidate: FacebookPhotoCandidate, so
                 candidate.fbid, (item.width, item.height), candidate.viewer_size,
             )
             return None
-        return _build_downloaded_idea(db, fanpage, candidate, source_id, item, niche, s, direct=direct)
+        return _build_downloaded_idea(
+            db, fanpage, candidate, source_id, item, niche, s, direct=direct, engagement=engagement,
+        )
     finally:
         Path(item.local_path).unlink(missing_ok=True)
 
 
-def _build_downloaded_idea(db, fanpage, candidate, source_id, item, niche, settings, direct: bool = False):
+def _build_downloaded_idea(
+    db, fanpage, candidate, source_id, item, niche, settings, direct: bool = False, engagement=None,
+):
     from app.models.facebook_photo_ideas import FacebookPhotoIdea
     from app.services.facebook_content_classifier import classify_facebook_photo
 
@@ -578,6 +585,10 @@ def _build_downloaded_idea(db, fanpage, candidate, source_id, item, niche, setti
         gallery_image_id=gi.id,
         category=ctype,
         status="pending",
+        source_post_url=engagement.post_url if engagement is not None else None,
+        source_likes=engagement.likes if engagement is not None else None,
+        source_comments=engagement.comments if engagement is not None else None,
+        source_reactions=engagement.reactions if engagement is not None else None,
         **fields,
     )
     db.add(idea)
