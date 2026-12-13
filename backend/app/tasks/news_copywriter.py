@@ -119,6 +119,22 @@ def copywrite_article(self, article_id: int):
         if not article or article.status != ArticleStatus.scraped:
             return
 
+        from app.services.news_article_policy import mode2_article_skip_reason
+
+        title = article.scraped_title if isinstance(article.scraped_title, str) else ""
+        content = article.scraped_content if isinstance(article.scraped_content, str) else ""
+        url = article.article_url if isinstance(article.article_url, str) else None
+        policy_skip_reason = mode2_article_skip_reason(title, content, url)
+        if policy_skip_reason:
+            article.status = ArticleStatus.skipped
+            article.is_processed = True
+            db.commit()
+            logger.info(
+                "Copywriter: policy-skipped article %s (source %s, reason=%s)",
+                article.id, article.news_source_id, policy_skip_reason,
+            )
+            return
+
         fanpages = _subscribed_fanpages(db, article.news_source_id)
         if not fanpages:
             # no subscriber yet — leave as 'scraped'; the sweep only dispatches

@@ -219,6 +219,33 @@ def _collect_rss_items(engine, source):
     return new_items, len(items), None
 
 
+def _save_skipped_article(db, source, extracted, *, policy_exclusion: bool = False):
+    """Persist a ScrapedArticle(status=skipped) dedup record with IntegrityError safety.
+
+    Policy exclusions have completed Mode 2 processing. Keep their title,
+    content, image URL, and publish timestamp for Mode 4 (which ignores status).
+    """
+    from app.models.scraped_articles import ScrapedArticle, ArticleStatus
+
+    row = ScrapedArticle(
+        news_source_id=source.id,
+        article_url=extracted.url,
+        scraped_title=extracted.title or "(extraction failed)",
+        scraped_content=extracted.content or "",
+        scraped_image_url=getattr(extracted, "image_url", None) if policy_exclusion else None,
+        article_published_at=getattr(extracted, "published_at", None) if policy_exclusion else None,
+        is_processed=policy_exclusion,
+        status=ArticleStatus.skipped,
+    )
+    db.add(row)
+    try:
+        db.commit()
+    except IntegrityError:
+        db.rollback()  # already saved by a concurrent run — fine, same outcome
+        return None
+    return row
+
+
 def _save_failed_article(db, source, extracted, reason: str) -> None:
     """Persist a stub row (status=skipped) for a URL that was genuinely
     fetched and attempted but couldn't be extracted (e.g. a duplicate/thin
@@ -230,28 +257,16 @@ def _save_failed_article(db, source, extracted, reason: str) -> None:
     (even with empty title/content, which the NOT NULL columns tolerate)
     makes it match the same existing-URL dedup check a successful scrape
     uses, so it naturally stops being retried after this one attempt."""
-    from sqlalchemy.exc import IntegrityError
-    from app.models.scraped_articles import ScrapedArticle, ArticleStatus
-
-    stub = ScrapedArticle(
-        news_source_id=source.id,
-        article_url=extracted.url,
-        scraped_title=extracted.title or "(extraction failed)",
-        scraped_content=extracted.content or "",
-        status=ArticleStatus.skipped,
-    )
-    db.add(stub)
-    try:
-        db.commit()
-    except IntegrityError:
-        db.rollback()  # already saved by a concurrent run — fine, same outcome
+    _save_skipped_article(db, source, extracted)
 
 
 def _save_extracted_articles(db, source, extracted_list):
     """Shared save path for both scrape modes: dedup already done by the
-    collectors above (against ALL matched links); max_age filtering and the
-    actual ScrapedArticle insert + copywriter dispatch happen here."""
+    collectors above (against ALL matched links); max_age filtering, Mode 2
+    editorial policy filtering, and the actual ScrapedArticle insert +
+    copywriter dispatch happen here."""
     from app.models.scraped_articles import ScrapedArticle
+    from app.services.news_article_policy import mode2_article_skip_reason
 
     saved = 0
     skipped_old = 0
@@ -288,6 +303,19 @@ def _save_extracted_articles(db, source, extracted_list):
             logger.info(
                 "News scraper: skipping article older than %dd (published %s): %s",
                 source.max_age_days, extracted.published_at.date(), extracted.url,
+            )
+            continue
+
+        title = extracted.title if isinstance(extracted.title, str) else ""
+        content = extracted.content if isinstance(extracted.content, str) else ""
+        url = extracted.url if isinstance(extracted.url, str) else None
+        policy_skip_reason = mode2_article_skip_reason(title, content, url)
+        if policy_skip_reason:
+            skipped_article = _save_skipped_article(db, source, extracted, policy_exclusion=True)
+            article_id = skipped_article.id if skipped_article is not None else None
+            logger.info(
+                "News scraper: policy-skipped article %s (source %s, reason=%s)",
+                article_id, source.id, policy_skip_reason,
             )
             continue
 
