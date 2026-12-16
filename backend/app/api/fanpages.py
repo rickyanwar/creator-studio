@@ -51,6 +51,7 @@ def get_fanpage(fanpage_id: int, db: DB, _: CurrentUser):
     recreate_by_source = {l.ig_source_id: l.ig_recreate_enabled for l in links}
     override_by_source = {l.ig_source_id: l.visual_engine_override for l in links}
     edit_prompt_by_source = {l.ig_source_id: l.chatgpt_edit_prompt for l in links}
+    min_likes_by_source = {l.ig_source_id: l.minimum_likes for l in links}
     trigger_by_source = {l.ig_source_id: l.trigger for l in links}
     sources = db.query(IGSource).filter(IGSource.id.in_(source_ids)).all() if source_ids else []
 
@@ -65,6 +66,7 @@ def get_fanpage(fanpage_id: int, db: DB, _: CurrentUser):
             ig_recreate_enabled=recreate_by_source.get(s.id),
             visual_engine_override=override_by_source.get(s.id),
             chatgpt_edit_prompt=edit_prompt_by_source.get(s.id),
+            minimum_likes=min_likes_by_source.get(s.id),
             format=format_from_source(recreate_by_source.get(s.id), override_by_source.get(s.id)),
             trigger=trigger_by_source.get(s.id, "every_post"),
             caption_tone=s.caption_tone,
@@ -279,6 +281,9 @@ def set_source_recreate_override(fanpage_id: int, ig_source_id: int, body: Fanpa
     if "chatgpt_edit_prompt" in body.model_fields_set:
         link.chatgpt_edit_prompt = body.chatgpt_edit_prompt
 
+    if "minimum_likes" in body.model_fields_set:
+        link.minimum_likes = body.minimum_likes
+
     db.commit()
     fmt = format_from_source(link.ig_recreate_enabled, link.visual_engine_override)
     return {
@@ -287,6 +292,7 @@ def set_source_recreate_override(fanpage_id: int, ig_source_id: int, body: Fanpa
         "visual_engine_override": link.visual_engine_override,
         "format": fmt,
         "chatgpt_edit_prompt": link.chatgpt_edit_prompt,
+        "minimum_likes": link.minimum_likes,
     }
 
 

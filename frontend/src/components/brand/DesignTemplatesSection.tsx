@@ -3,8 +3,8 @@
 import { useState, useEffect, useId } from "react";
 import useSWR from "swr";
 import Link from "next/link";
-import type { Fanpage, Template } from "@/lib/types";
-import { updateFanpage, listTemplates } from "@/lib/api";
+import type { AppSettings, Fanpage, ImageFormatInfo, Template } from "@/lib/types";
+import { updateFanpage, listTemplates, listImageFormats, getSettings } from "@/lib/api";
 import {
   listTemplateStyles,
   type StyleInfo,
@@ -38,8 +38,15 @@ export default function DesignTemplatesSection({ fanpage, onSaved }: Props) {
   const badgeCustomId = useId();
   const inkCustomId = useId();
   const quoteCustomId = useId();
+  const imageFormatId = useId();
 
   const { data: styles = [] } = useSWR<StyleInfo[]>("template-styles", listTemplateStyles);
+  const { data: imageFormats = [] } = useSWR<ImageFormatInfo[]>("image-formats", () =>
+    listImageFormats().then((r) => (Array.isArray(r.data) ? r.data : []))
+  );
+  const { data: appSettings } = useSWR<AppSettings>("settings", () =>
+    getSettings().then((r) => r.data as AppSettings)
+  );
   const { data: templates = [] } = useSWR<Template[]>(
     ["templates", fanpage.id],
     () => listTemplates(fanpage.id).then((r) => r.data as Template[])
@@ -58,7 +65,15 @@ export default function DesignTemplatesSection({ fanpage, onSaved }: Props) {
 
   const [style, setStyle] = useState<TemplateStyle>(initStyle);
   const [styleTouched, setStyleTouched] = useState(false);
+  const [imageFormatKey, setImageFormatKey] = useState<string>(fanpage.image_format_key ?? "");
+  const [formatTouched, setFormatTouched] = useState(false);
   const [override, setOverride] = useState<boolean>(fanpage.brand_override === true);
+
+  useEffect(() => {
+    if (!formatTouched) {
+      setImageFormatKey(fanpage.image_format_key ?? "");
+    }
+  }, [fanpage.image_format_key, formatTouched]);
 
   useEffect(() => {
     if (styleTouched || fanpage.template_style || styles.length === 0) return;
@@ -192,6 +207,7 @@ export default function DesignTemplatesSection({ fanpage, onSaved }: Props) {
 
       const payload = {
         template_style: style,
+        image_format_key: imageFormatKey || null,
         brand_override: override,
         accent_color: override ? primary : null,
         accent_secondary_color: override ? secVal : null,
@@ -204,6 +220,7 @@ export default function DesignTemplatesSection({ fanpage, onSaved }: Props) {
         default_discussion_template_id: effectiveId(advDiscId, styleDiscId) ?? null,
       };
       await updateFanpage(fanpage.id, payload);
+      setFormatTouched(false);
       setSaveMsg("Saved. New cards use this style and these colors.");
       setTimeout(() => setSaveMsg(null), 4000);
       onSaved?.();
@@ -251,6 +268,45 @@ export default function DesignTemplatesSection({ fanpage, onSaved }: Props) {
             );
           })}
         </div>
+      </div>
+
+      <div className="space-y-2">
+        <label htmlFor={imageFormatId} className="block text-xs font-bold uppercase tracking-wider text-text-secondary">
+          Image format
+        </label>
+        <select
+          id={imageFormatId}
+          className="input w-full max-w-md text-sm"
+          value={imageFormatKey}
+          onChange={(e) => {
+            setImageFormatKey(e.target.value);
+            setFormatTouched(true);
+          }}
+        >
+          <option value="">Current design (default)</option>
+          {imageFormats.map((fmt) => (
+            <option key={fmt.key} value={fmt.key}>
+              {fmt.name}
+            </option>
+          ))}
+          {imageFormatKey && !imageFormats.some((fmt) => fmt.key === imageFormatKey) && (
+            <option value={imageFormatKey}>{imageFormatKey}</option>
+          )}
+        </select>
+        {(() => {
+          const selectedFormat = imageFormats.find((fmt) => fmt.key === imageFormatKey);
+          return selectedFormat?.description ? (
+            <p className="text-xs text-text-primary">{selectedFormat.description}</p>
+          ) : null;
+        })()}
+        <p className="text-xs text-text-secondary">
+          Used for News, Instagram recreate and Facebook recreate, including Group Share.
+        </p>
+        {appSettings !== undefined && !appSettings.local_layout_enabled && (
+          <p className="text-xs text-amber-700 font-medium">
+            Turned off in Settings &gt; Image.
+          </p>
+        )}
       </div>
 
       <div className="flex flex-col lg:flex-row gap-8 items-start">

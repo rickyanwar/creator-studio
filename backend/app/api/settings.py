@@ -161,6 +161,7 @@ def get_settings(db: DB, _: CurrentUser):
         codex_usage_url=getattr(row, "codex_usage_url", None),
         pro_poster_enabled=getattr(row, "pro_poster_enabled", False) or False,
         pro_poster_fanpage_ids=list(getattr(row, "pro_poster_fanpage_ids", None) or []),
+        local_layout_enabled=getattr(row, "local_layout_enabled", False) or False,
         prompt_polish_base_url=getattr(row, "prompt_polish_base_url", "http://172.17.0.1:8098") or "http://172.17.0.1:8098",
         has_prompt_polish_token=bool(getattr(row, "prompt_polish_token_encrypted", None)),
         prompt_polish_model=getattr(row, "prompt_polish_model", "gemini-argon") or "gemini-argon",

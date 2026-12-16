@@ -977,8 +977,8 @@ def _anonyig_item_to_node(item: dict) -> dict:
         "display_url": first_url,
         "display_resources": [{"src": first_url}] if first_url else [],
         "edge_media_to_caption": {"edges": [{"node": {"text": item.get("caption") or ""}}]},
-        "edge_media_preview_like": {"count": item.get("likeCount", 0)},
-        "edge_media_to_comment": {"count": item.get("commentCount", 0)},
+        "edge_media_preview_like": {"count": item.get("likeCount")},
+        "edge_media_to_comment": {"count": item.get("commentCount")},
         "edge_sidecar_to_children": {"edges": sidecar_edges} if sidecar_edges else None,
     }
 

@@ -146,7 +146,8 @@ services:
     env_file: .env
     volumes:
       - media_data:/opt/studio/media
-    mem_limit: 1200m
+    # Two vehicle layouts of ~940 MB plus ~535 MB base; ram_gate checks host memory before each start.
+    mem_limit: 2600m
     depends_on:
       db:
         condition: service_healthy

@@ -668,3 +668,7 @@ export const deleteMediaLibraryItem = (id: number) =>
 
 export const getEnhanceOptions = () =>
   api.get<EnhanceOptions>("/media-library/enhance-options");
+
+// ── Image Formats (local photo composites) ───────────────────────────────────
+export const listImageFormats = () =>
+  api.get<import("./types").ImageFormatInfo[]>("/image-formats");

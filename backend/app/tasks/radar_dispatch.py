@@ -35,11 +35,7 @@ def _wib_day_bounds_utc(now_utc: datetime) -> tuple[datetime, datetime]:
     from app.services.radar_time import to_naive_utc
     day_wib = now_utc.replace(tzinfo=timezone.utc).astimezone(WIB)
     start_wib = day_wib.replace(hour=0, minute=0, second=0, microsecond=0)
-    end_wib = start_wib + timedelta(days=1)
-    return (
-        to_naive_utc(start_wib),
-        to_naive_utc(end_wib),
-    )
+    return to_naive_utc(start_wib), to_naive_utc(start_wib + timedelta(days=1))
 
 
 @celery_app.task(name="app.tasks.radar_dispatch.radar_dispatch_tick", bind=True)
@@ -95,14 +91,9 @@ def radar_dispatch_tick(self):
 
 def _process_story(db, story, sharing_mode: str, share_max: int, news_stagger_max: int):
     # Get queued decisions for this story
-    decisions = (
-        db.query(RadarStoryDecision)
-        .filter(
-            RadarStoryDecision.story_id == story.id,
-            RadarStoryDecision.status == DecisionStatus.QUEUED
-        )
-        .all()
-    )
+    decisions = db.query(RadarStoryDecision).filter(
+        RadarStoryDecision.story_id == story.id, RadarStoryDecision.status == DecisionStatus.QUEUED,
+    ).all()
     if not decisions:
         return
 
@@ -189,15 +180,9 @@ def _process_story(db, story, sharing_mode: str, share_max: int, news_stagger_ma
         # PublishJob (any mode) in the last 48 h whose post's ig_post_url contains any member shortcode, 
         # OR whose design_title/caption has token-jaccard >= 0.5 with the story's best caption
         cutoff = now_utc - timedelta(hours=48)
-        recent_jobs = (
-            db.query(PublishJob)
-            .join(Post)
-            .filter(
-                PublishJob.fanpage_id == d.fanpage_id,
-                PublishJob.created_at >= cutoff
-            )
-            .all()
-        )
+        recent_jobs = db.query(PublishJob).join(Post).filter(
+            PublishJob.fanpage_id == d.fanpage_id, PublishJob.created_at >= cutoff,
+        ).all()
 
         member_shortcodes = {m.shortcode for m in story.posts}
         best_caption_ts = token_set(best_post.caption or "")
@@ -254,12 +239,11 @@ def _process_story(db, story, sharing_mode: str, share_max: int, news_stagger_ma
                     d.post_id = post.id
                     db.commit()
                     continue
-                c = 0 if d.rule in ('fast', 'burst') else _fanpage_stagger(slot)
-                if d.rule in ('fast', 'burst'):
-                    c = 0 if slot == 0 else random.randint(0, news_stagger_max * 60)
-                else:
-                    c = _fanpage_stagger(slot)
-                
+
+                if not _passes_radar_minimum_likes(db, story, d, post, link, now_utc):
+                    continue
+
+                c = _decision_countdown(d, slot, news_stagger_max)
                 if fanout_link(db, post, link, countdown=c, radar_decision_id=d.id):
                     if d.status != DecisionStatus.CREATED:
                         d.status = DecisionStatus.DISPATCHED
@@ -281,62 +265,130 @@ def _process_story(db, story, sharing_mode: str, share_max: int, news_stagger_ma
                 db.commit()
         else:
             # niche (radar) decisions
-            ig_source = db.query(IGSource).filter_by(ig_username=best_post.ig_username).first()
-            if not ig_source:
-                ig_source = IGSource(ig_username=best_post.ig_username, is_active=False)
-                db.add(ig_source)
-                db.flush()
-            
-            post = db.query(Post).filter_by(ig_post_url=f"https://www.instagram.com/p/{best_post.shortcode}/").first()
-            if not post:
-                post = Post(
-                    ig_source_id=ig_source.id,
-                    ig_media_id=f"radar:{best_post.shortcode}",
-                    ig_post_url=f"https://www.instagram.com/p/{best_post.shortcode}/",
-                    media_type=best_post.media_type,
-                    original_caption=best_post.caption,
-                    taken_at=best_post.taken_at,
-                    image_source_urls=best_post.image_source_urls,
-                    status=PostStatus.stored
-                )
-                db.add(post)
-                db.flush()
-                
-                if post.image_source_urls:
-                    from pathlib import Path
-                    
-                    post_dir = Path(app_settings.storage_base_path) / "posts" / str(post.uuid)
-                    post_dir.mkdir(parents=True, exist_ok=True)
-                    
-                    local_paths = []
-                    public_urls = []
-                    
-                    for idx, url in enumerate(post.image_source_urls):
-                        filename = f"{idx}.jpg"
-                        local_path = post_dir / filename
-                        try:
-                            download_ig_image(url, local_path)
-                            local_paths.append(str(local_path))
-                            public_urls.append(f"{app_settings.storage_base_url.rstrip('/')}/posts/{post.uuid}/{filename}")
-                        except Exception as e:
-                            logger.error("Failed to download image %s for radar post %d: %s", url, post.id, e)
-                            
-                    post.image_local_paths = local_paths
-                    post.image_public_urls = public_urls
-                    db.flush()
-            
-            c = 0
-            if d.rule in ('fast', 'burst'):
-                c = 0 if slot == 0 else random.randint(0, news_stagger_max * 60)
-            else:
-                c = _fanpage_stagger(slot)
-                
+            post = _ensure_niche_post(db, best_post)
+            link = _active_source_link(db, d.fanpage_id, post.ig_source_id)
+            if link is not None and getattr(link, "minimum_likes", None) is not None:
+                if not _passes_radar_minimum_likes(db, story, d, post, link, now_utc):
+                    continue
+
+            c = _decision_countdown(d, slot, news_stagger_max)
             recreate_post_for_fanpage.apply_async(args=[post.id, d.fanpage_id], kwargs={"radar_decision_id": d.id}, countdown=c)
-            
             d.status = DecisionStatus.DISPATCHED
             d.post_id = post.id
             db.commit()
             slot += 1
+
+
+def _decision_countdown(decision, slot: int, news_stagger_max: int) -> int:
+    if decision.rule in ("fast", "burst"):
+        return 0 if slot == 0 else random.randint(0, news_stagger_max * 60)
+    return _fanpage_stagger(slot)
+
+
+def _active_source_link(db, fanpage_id: int, ig_source_id: int | None):
+    if ig_source_id is None:
+        return None
+    from sqlalchemy.exc import OperationalError
+
+    try:
+        return db.query(FanpageSource).filter(
+            FanpageSource.fanpage_id == fanpage_id,
+            FanpageSource.ig_source_id == ig_source_id,
+            FanpageSource.is_active == True,
+        ).first()
+    except OperationalError as exc:
+        if "no such table" in str(exc).lower():
+            return None
+        raise
+
+
+def _download_niche_images(post) -> None:
+    if not post.image_source_urls:
+        return
+    from pathlib import Path
+
+    post_dir = Path(app_settings.storage_base_path) / "posts" / str(post.uuid)
+    post_dir.mkdir(parents=True, exist_ok=True)
+    local_paths, public_urls = [], []
+    for idx, url in enumerate(post.image_source_urls):
+        filename = f"{idx}.jpg"
+        local_path = post_dir / filename
+        try:
+            download_ig_image(url, local_path)
+            local_paths.append(str(local_path))
+            public_urls.append(f"{app_settings.storage_base_url.rstrip('/')}/posts/{post.uuid}/{filename}")
+        except Exception as e:
+            logger.error("Failed to download image %s for radar post %d: %s", url, post.id, e)
+    post.image_local_paths = local_paths
+    post.image_public_urls = public_urls
+
+
+def _ensure_niche_post(db, best_post):
+    from app.services.radar_time import to_naive_utc
+
+    ig_source = db.query(IGSource).filter_by(ig_username=best_post.ig_username).first()
+    if not ig_source:
+        ig_source = IGSource(ig_username=best_post.ig_username, is_active=False)
+        db.add(ig_source)
+        db.flush()
+
+    post_url = f"https://www.instagram.com/p/{best_post.shortcode}/"
+    post = db.query(Post).filter_by(ig_post_url=post_url).first()
+    best_likes = getattr(best_post, "latest_like_count", None)
+    best_obs = getattr(best_post, "latest_observed_at", None)
+    if not post:
+        post = Post(
+            ig_source_id=ig_source.id, ig_media_id=f"radar:{best_post.shortcode}",
+            ig_post_url=post_url, media_type=best_post.media_type,
+            original_caption=best_post.caption, taken_at=best_post.taken_at,
+            latest_like_count=best_likes,
+            likes_checked_at=best_obs if best_likes is not None else None,
+            image_source_urls=best_post.image_source_urls, status=PostStatus.stored,
+        )
+        db.add(post)
+        db.flush()
+        _download_niche_images(post)
+        db.commit()
+    elif best_likes is not None and (
+        post.latest_like_count is None
+        or (best_obs is not None and post.likes_checked_at is not None
+            and to_naive_utc(best_obs) > to_naive_utc(post.likes_checked_at))
+    ):
+        post.latest_like_count = best_likes
+        post.likes_checked_at = best_obs
+        db.commit()
+    return post
+
+
+def _passes_radar_minimum_likes(db, story, decision, post, link, now_utc: datetime) -> bool:
+    """Enforce per-source minimum_likes on links without discarding waiting decisions."""
+    min_likes = getattr(link, "minimum_likes", None)
+    if min_likes is None:
+        return True
+    have_likes = getattr(post, "latest_like_count", None)
+    if have_likes is not None and have_likes >= min_likes:
+        return True
+
+    from app.models.radar import StoryStatus
+    from app.services.radar_time import to_naive_utc
+
+    expires_at = to_naive_utc(getattr(story, "expires_at", None))
+    story_status = getattr(story, "status", None)
+    if story_status in (StoryStatus.STALE, StoryStatus.SKIPPED) or (
+        expires_at is not None and now_utc > expires_at
+    ):
+        decision.status = DecisionStatus.SKIPPED_STALE
+        decision.reason = "expired while waiting for likes"
+        decision.post_id = post.id
+        db.commit()
+    else:
+        logger.info(
+            "Radar decision %d (post=%d, fanpage=%d) waiting for likes (have %s, need %d)",
+            decision.id, post.id, decision.fanpage_id,
+            "unknown" if have_likes is None else have_likes, min_likes,
+        )
+    return False
+
 
 def _fanpage_stagger(slot: int) -> int:
     from app.tasks.fan_out import _FANPAGE_STAGGER_MIN, _FANPAGE_STAGGER_MAX

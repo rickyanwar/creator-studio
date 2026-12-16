@@ -18,6 +18,8 @@ def _ensure_sqlite_fanpage_columns(conn, cursor, statement, parameters, context,
                 cursor.execute("ALTER TABLE target_fanpages ADD COLUMN badge_discussion_enabled INTEGER NOT NULL DEFAULT 1")
             if cols and "news_badge_percent" not in cols:
                 cursor.execute("ALTER TABLE target_fanpages ADD COLUMN news_badge_percent INTEGER NOT NULL DEFAULT 100")
+            if cols and "image_format_key" not in cols:
+                cursor.execute("ALTER TABLE target_fanpages ADD COLUMN image_format_key TEXT")
         except Exception:
             pass
     return statement, parameters
@@ -89,6 +91,7 @@ class TargetFanpage(Base):
     default_discussion_template_id = Column(Integer, nullable=True)  # FK to design_templates (Mode 4)
     accent_color = Column(String(9), nullable=True)
     template_style = Column(String(16), nullable=True)  # gp | highlight | classic
+    image_format_key = Column(String(64), nullable=True)
     brand_override = Column(Boolean, default=False, nullable=False, server_default="false")
     accent_secondary_color = Column(String(9), nullable=True)
     badge_color = Column(String(9), nullable=True)

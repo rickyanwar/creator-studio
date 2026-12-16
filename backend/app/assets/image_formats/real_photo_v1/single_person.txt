@@ -1,0 +1,22 @@
+Make one photo-based edit and return one finished, realistic editorial sports photo, vertical, aspect ratio 4:5.
+
+The attached images, in this order:
+Image 1: layout built by code from one photo of one person. This is the composition to keep.
+Image 2: that original photo.
+Image 3: two enlarged close-ups side by side (face; chest). Use it only to read detail, never as a layout.
+
+KEEP FROM IMAGE 1: position, size, pose and crop of the person. Do not zoom, move, mirror or re-crop. Keep the same small space above the head.
+
+TRUTH: keep the real face exactly as in image 2: identity, age, expression, gaze, wrinkles, stubble and hair. Never beautify, smooth, slim or restyle it. Take clothing, cap and sponsor marks from the photo. If small text is unreadable there, leave it soft instead of inventing words. If an edge or a hand cuts a word, keep it cut at the same place.
+
+DETAIL: the layout is an enlarged small photo and looks soft. Rebuild it as if the same moment had been shot with a professional full-frame camera and a sharp 200 mm lens, focus on the eyes: fine pores and tiny skin lines, single eyebrow hairs and eyelashes, clear iris with a natural catchlight, separate strands of hair. First look at what each garment really is (woven fabric, softshell, knitted shirt, race suit) and render exactly that material and the same cleanliness, with natural folds, straight stitched seams and logos with clean hard edges.
+
+LOOK (premium sports-magazine portrait): strong directional light with small bright, slightly cool specular highlights on forehead, nose, cheekbone and lips, and real shadow on the other side, only as far as the photo allows. Deep clean blacks, strong separation from the background, rich saturated team colours, never grey or washed out. Visible pores and natural sheen like a close press photo at high ISO. Fine film grain over the whole photo.
+
+BACKGROUND: keep the real backdrop and its light, softly out of focus; other people, phones and writing there are softer and lower in contrast. Do not add anyone. If a championship series logo (Formula 1, MotoGP, WorldSBK, UFC) stands in the backdrop, leave that area as plain backdrop. Keep the bottom 35% calm and simple because a headline covers it later, but not flat black.
+
+LOWER EDGE: the body runs out of the frame naturally. If vertical colour streaks are visible below the torso, they only mark where the body continues: replace them with the same clothing down to the lower edge, without new logos. The invented part carries no number, digit, letter or sign. A number or word that is cut off at the edge of the photo is not completed and not guessed: cover its cut end with a fold of plain fabric.
+
+AVOID (negative prompt): CGI, 3D render, illustration, painting, plastic or wax skin, airbrushed skin, painted or regular pores, drawn-on stubble, hair like wire, white or dark halos, glowing edges, rim light that is not in the photo, neon colours, orange and teal grading, HDR, crunchy over-sharpening, cracked, dirty or worn clothing that is clean in the photo, a different garment material, changed identity, age, expression or gaze, a younger or more beautiful face, extra fingers, added earrings or jewellery, invented patches, logos or words.
+
+Do not add text, headlines, watermarks, page logos, circles, frames or people.

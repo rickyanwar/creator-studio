@@ -3,11 +3,13 @@ import os
 from pathlib import Path
 import uuid
 import logging
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Literal
 import time
 
+from celery.exceptions import SoftTimeLimitExceeded
 from sqlalchemy.orm import Session
+from app.database import release_read_tx
 from app.models.publish_jobs import PublishJob
 from app.models.target_fanpages import TargetFanpage
 from app.models.posts import Post
@@ -27,6 +29,9 @@ from app.services.design_images import _vision_chat, _vision_datauri
 from app.services.upscaler import upscale_image_bytes
 from app.services.brand_look import brand_look
 from app.services.qa_toggles import qa_enabled
+from app.services.local_layout import adapters as local_layout_adapters, service as local_layout_service
+from app.services.local_layout.echo import is_upload_echo
+from app.services.local_layout.types import LocalLayoutError
 
 
 def _radio_ocr_ok(image_bytes: bytes, expected_header: tuple, expected_lines: tuple) -> tuple[bool, str]:
@@ -41,6 +46,8 @@ def _radio_ocr_ok(image_bytes: bytes, expected_header: tuple, expected_lines: tu
         if mismatch is None:
             return (True, "")
         return (False, mismatch)
+    except SoftTimeLimitExceeded:
+        raise
     except Exception as exc:
         return (False, f"ocr error: {type(exc).__name__}")
 
@@ -94,12 +101,16 @@ def _reuse_key(db, *, post: Post, fanpage: TargetFanpage, job: PublishJob | None
             link = db.query(FanpageSource).filter_by(fanpage_id=fanpage.id, ig_source_id=ig_source_id).first()
             prompt = getattr(link, "chatgpt_edit_prompt", None)
             owner_prompt = prompt.strip() if isinstance(prompt, str) else ""
+    except SoftTimeLimitExceeded:
+        raise
     except Exception as exc:
         logger.warning("IG redesign job=%s: no reuse key (%s)", job.id, exc)
         return None
     content_type = analysis.type if isinstance(analysis.type, str) else ""
     prompt_text = "\n".join((owner_prompt, f"type:{content_type}", f"sport:{sport}"))
-    return {"source_key": source_key, "format_key": _REUSE_FORMAT, "prompt_text": prompt_text}
+    fmt_key = local_layout_service.configured_format_key(db, fanpage)
+    format_key = f"{_REUSE_FORMAT}:{fmt_key}" if fmt_key else _REUSE_FORMAT
+    return {"source_key": source_key, "format_key": format_key, "prompt_text": prompt_text}
 
 
 def _redesign_from_sibling(db, *, post: Post, fanpage: TargetFanpage, job: PublishJob,
@@ -127,19 +138,33 @@ def _redesign_from_sibling(db, *, post: Post, fanpage: TargetFanpage, job: Publi
         return RedesignResult(ok=False, layout=layout, image_path=None, image_url=None, final_text_rendered_by=final_text_rendered_by, notes=notes, problems=problems, content_type=analysis.type, mood=analysis.mood)
     save_path, url = saved
     engine = reusable.record.get("engine")
-    ai_image_reuse.remember(job, own_path, engine=engine, qa_checked=bool(reusable.record.get("qa_checked")),
-                            layout=layout, reused_from=reusable, **reuse_key)
+    local_meta = reusable.record.get("local_layout")
+    if isinstance(local_meta, dict) and isinstance(local_meta.get("format"), str):
+        local_layout_service.record_job_analysis(job, local_meta)
+        engine_note = local_layout_service.append_note(
+            ai_image_reuse.reused_note(None, reusable.job_id),
+            local_layout_service.note_from_meta(local_meta),
+        ) or ""
+    else:
+        local_layout_service.clear_job_analysis(job)
+        engine_note = ai_image_reuse.reused_note(None, reusable.job_id)
+    ai_image_reuse.remember(
+        job, own_path, engine=engine, qa_checked=bool(reusable.record.get("qa_checked")),
+        layout=layout, reused_from=reusable,
+        **({"local_layout": local_meta} if isinstance(local_meta, dict) and isinstance(local_meta.get("format"), str) else {}),
+        **reuse_key,
+    )
     logger.info("IG redesign job=%s reused the AI image of job %s", job.id, reusable.job_id)
     return RedesignResult(
         ok=True, layout=layout, image_path=save_path, image_url=url,
         final_text_rendered_by=final_text_rendered_by, notes=notes, problems=problems,
         content_type=analysis.type, mood=analysis.mood, engine=engine,
-        engine_note=ai_image_reuse.reused_note(None, reusable.job_id),
+        engine_note=engine_note,
     )
 
 
 def _remember_raw(db, *, fanpage: TargetFanpage, job: PublishJob, raw_bytes: bytes, reuse_key: dict,
-                  engine: str | None, qa_checked: bool, layout: str) -> None:
+                  engine: str | None, qa_checked: bool, layout: str, local_layout: dict | None = None) -> None:
     """Keep the raw AI image (no title) so sibling fanpages can reuse it; only when siblings exist."""
     from app.services import ai_image_reuse
 
@@ -150,7 +175,11 @@ def _remember_raw(db, *, fanpage: TargetFanpage, job: PublishJob, raw_bytes: byt
     except OSError as exc:
         logger.warning("IG redesign job=%s could not keep the AI image for reuse: %s", job.id, exc)
         return
-    ai_image_reuse.remember(job, path, engine=engine, qa_checked=qa_checked, layout=layout, **reuse_key)
+    ai_image_reuse.remember(
+        job, path, engine=engine, qa_checked=qa_checked, layout=layout,
+        **({"local_layout": local_layout} if isinstance(local_layout, dict) else {}),
+        **reuse_key,
+    )
 
 
 def _finish_card(db, *, fanpage: TargetFanpage, job: PublishJob | None, decision: RadarStoryDecision | None,
@@ -292,15 +321,20 @@ def redesign_card(
     with open(source_image_path, "rb") as f:
         source_image_bytes = f.read()
 
-    niches = (fanpage.radar_niches or []) + (fanpage.mode2_gallery_niches or [])
+    niches = local_layout_adapters.fanpage_niches(db, fanpage)
     niche = (niches[0] if niches else "") or "general"
     is_f1 = is_f1_niche(niches)
-    
+    sport = _sport_for(is_f1, niche)
+    ll_active = local_layout_service.local_layout_format(db, fanpage, sport) is not None
+
     try:
         if pre_analysis is not None:
             analysis = pre_analysis
             notes.append(f"Reused pre-analysis: {analysis.type}")
         else:
+            if ll_active:
+                local_layout_service.commit_pending(db)
+                release_read_tx(db)
             analysis = analyze_ig_post(
                 source_image_bytes, 
                 post.original_caption or "", 
@@ -312,7 +346,7 @@ def redesign_card(
         # Edit once: a sibling fanpage (brand / group lane / same profile) already made the
         # AI image for this IG post with the same prompt; copy it and skip the engine.
         reuse_key = _reuse_key(db, post=post, fanpage=fanpage, job=job, analysis=analysis,
-                               sport=_sport_for(is_f1, niche))
+                               sport=sport)
         if reuse_key:
             reused = _redesign_from_sibling(db, post=post, fanpage=fanpage, job=job, decision=decision,
                                             analysis=analysis, niche=niche, reuse_key=reuse_key,
@@ -334,6 +368,9 @@ def redesign_card(
         if decision and decision.story_id:
             exclude_keys = decision_photo_keys(db, decision.story_id, fanpage.id)
 
+        if ll_active:
+            local_layout_service.commit_pending(db)
+            release_read_tx(db)
         plan = plan_photos(
             db, 
             analysis, 
@@ -509,19 +546,51 @@ def redesign_card(
             refs=tuple(refs),
             prompt=prompt
         )
+        local_layout_service.clear_job_analysis(job)
+        if ll_active:
+            local_layout_service.commit_pending(db)
+            release_read_tx(db)
+        local_bundle = local_layout_adapters.prepare_ig_redesign_edit(
+            db, fanpage, job, post, analysis, plan, layout, source_image_bytes, sport,
+        )
+        local_edit, local_decision, local_fmt = local_bundle if local_bundle is not None else (None, None, None)
+        if local_edit is not None:
+            req = replace(req, refs=local_edit.refs, prompt=local_edit.prompt, size=local_edit.size)
 
         try:
-            res = generate_ex(db, req, timeout=300, fanpage_id=fanpage.id)
-        except VisualEngineError as e:
-            problems.append(f"VisualEngineError: {str(e)}")
-            return RedesignResult(
-                ok=False, layout=layout, image_path=None, image_url=None, final_text_rendered_by='template',
-                notes=notes, problems=problems, content_type=analysis.type, mood=analysis.mood,
-                engine_unavailable=isinstance(e, NoAllowedEngine),
-            )
-        # VisualEngineDeferred is NOT caught here on purpose: render_ig_recreate defers the job (night).
+            try:
+                res = generate_ex(db, req, timeout=300, fanpage_id=fanpage.id)
+            except VisualEngineError as e:
+                problems.append(f"VisualEngineError: {str(e)}")
+                return RedesignResult(
+                    ok=False, layout=layout, image_path=None, image_url=None, final_text_rendered_by='template',
+                    notes=notes, problems=problems, content_type=analysis.type, mood=analysis.mood,
+                    engine_unavailable=isinstance(e, NoAllowedEngine),
+                )
+            # VisualEngineDeferred is NOT caught here on purpose: render_ig_recreate defers the job (night).
 
-        gen_bytes = res.image
+            if is_upload_echo(res.image, req.refs):
+                notes.append("engine returned an uploaded image")
+                problems.append("engine: returned an uploaded image")
+                return RedesignResult(
+                    ok=False, layout=layout, image_path=None, image_url=None, final_text_rendered_by='template',
+                    notes=notes, problems=problems, content_type=analysis.type, mood=analysis.mood,
+                )
+            if local_edit is not None and local_fmt is not None:
+                try:
+                    gen_bytes = local_layout_service.finalize(res.image, local_edit, local_fmt)
+                except LocalLayoutError as exc:
+                    notes.append(f"local_layout finalize failed: {exc}")
+                    problems.append(str(exc))
+                    return RedesignResult(
+                        ok=False, layout=layout, image_path=None, image_url=None, final_text_rendered_by='template',
+                        notes=notes, problems=problems, content_type=analysis.type, mood=analysis.mood,
+                    )
+            else:
+                gen_bytes = res.image
+        finally:
+            local_layout_service.cleanup(local_edit)
+
         skip_full_qa = False
         gptcli_rejected = False
         gptcli_reject_note = ""
@@ -531,16 +600,24 @@ def redesign_card(
             skip_full_qa = True
 
         if res.engine == "gptcli":
-            if qa_on:
+            if qa_on and local_edit is not None and local_edit.kind == "single_vehicle":
+                identity_passed = True
+                identity_reason = "vehicle only"
+            elif qa_on:
                 hero_ref_bytes = None
-                if refs:
+                hero_ref_path = local_edit.main.path if local_edit is not None else (refs[0] if refs else None)
+                if hero_ref_path:
                     try:
-                        with open(refs[0], "rb") as fh:
+                        with open(hero_ref_path, "rb") as fh:
                             hero_ref_bytes = fh.read()
                     except Exception:
                         hero_ref_bytes = None
                 if hero_ref_bytes is not None:
-                    idr = check_identity(hero_ref_bytes, res.image, subject=analysis.main_subject, context="ig", fanpage_id=fanpage.id)
+                    id_subject = (
+                        (local_decision.main if local_decision else None)
+                        or analysis.main_subject
+                    )
+                    idr = check_identity(hero_ref_bytes, gen_bytes, subject=id_subject, context="ig", fanpage_id=fanpage.id)
                 else:
                     idr = IdentityResult(passed=False, sface=None, gemini="skipped", reason="failed reading hero ref")
                 identity_passed = idr.passed
@@ -548,7 +625,7 @@ def redesign_card(
             else:
                 identity_passed = True
                 identity_reason = "qa off"
-            radio_ok, radio_note = (True, "") if layout != "team_radio" else _radio_ocr_ok(res.image, expected_header, expected_lines)
+            radio_ok, radio_note = (True, "") if layout != "team_radio" else _radio_ocr_ok(gen_bytes, expected_header, expected_lines)
             if identity_passed and radio_ok:
                 notes.append(f"engine=gptcli; identity ok ({identity_reason})")
                 skip_full_qa = True
@@ -586,22 +663,31 @@ def redesign_card(
             
             source_branding = (f"@{post.ig_source.ig_username}",) if post.ig_source else ()
             
-            inset_ref_paths = []
-            inset_modes = []
-            if layout in ('inset', 'inset2'):
-                if whatif_target_team:
-                    pass
-                else:
-                    for inst in getattr(plan, 'insets', []):
-                        if inst.mode in ('real', 'asset', 'imagined'):
-                            if inst.pick and inst.pick.path:
-                                inset_ref_paths.append(inst.pick.path)
-                            inset_modes.append(inst.mode)
+            if local_edit is not None:
+                qa_layout = "inset" if local_edit.kind == "inset" else ("solo" if local_edit.kind == "single_person" else "action")
+                # Vehicle-only layouts have no person hero; skip hero identity QA while keeping branding QA.
+                qa_hero_ref = None if local_edit.kind == "single_vehicle" else local_edit.main.path
+                inset_ref_paths = [local_edit.second.path] if (local_edit.kind == "inset" and local_edit.second is not None) else []
+                inset_modes = ["real"] if inset_ref_paths else []
+            else:
+                qa_layout = layout
+                qa_hero_ref = refs[0]
+                inset_ref_paths = []
+                inset_modes = []
+                if layout in ('inset', 'inset2'):
+                    if whatif_target_team:
+                        pass
+                    else:
+                        for inst in getattr(plan, 'insets', []):
+                            if inst.mode in ('real', 'asset', 'imagined'):
+                                if inst.pick and inst.pick.path:
+                                    inset_ref_paths.append(inst.pick.path)
+                                inset_modes.append(inst.mode)
                             
             qa_res = check_generated(
                 gen_bytes,
-                layout=layout,
-                hero_ref_path=refs[0],
+                layout=qa_layout,
+                hero_ref_path=qa_hero_ref,
                 inset_ref_paths=tuple(inset_ref_paths),
                 inset_modes=tuple(inset_modes),
                 expected_lines=expected_lines,
@@ -622,9 +708,19 @@ def redesign_card(
         if saved is None:
             return RedesignResult(ok=False, layout=layout, image_path=None, image_url=None, final_text_rendered_by=final_text_rendered_by, notes=notes, problems=problems, content_type=analysis.type, mood=analysis.mood)
         save_path, url = saved
+        local_meta = (
+            local_layout_service.metadata(local_decision, local_edit)
+            if (local_edit is not None and local_decision is not None)
+            else None
+        )
+        if local_meta is not None:
+            local_layout_service.record_job_analysis(job, local_meta)
+            engine_note = local_layout_service.append_note(
+                engine_note, local_layout_service.note(local_decision, local_edit),
+            ) or ""
         if reuse_key:
-            _remember_raw(db, fanpage=fanpage, job=job, raw_bytes=res.image, reuse_key=reuse_key,
-                          engine=engine_label, qa_checked=qa_on, layout=layout)
+            _remember_raw(db, fanpage=fanpage, job=job, raw_bytes=gen_bytes, reuse_key=reuse_key,
+                          engine=engine_label, qa_checked=qa_on, layout=layout, local_layout=local_meta)
 
         # 8. Record used_photo_key
         if decision:

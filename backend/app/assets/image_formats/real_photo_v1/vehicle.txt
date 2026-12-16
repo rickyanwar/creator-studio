@@ -1,0 +1,35 @@
+Make one photo-based edit and return one finished, realistic editorial sports photo, vertical, aspect ratio 4:5.
+
+The attached images, in this order:
+Image 1: layout built by code, one main person in front and a {vehicle} behind. This is the composition to keep.
+Image 2: original photo of the main person.
+Image 3: original photo of the {vehicle}.
+Image 4: three enlarged close-ups side by side (face of the main person; upper part of the {vehicle}; lower part of the {vehicle}). Use it only to read detail, never as a layout.
+
+KEEP FROM IMAGE 1: the position, size, direction and layer order of the person and the {vehicle}. Do not zoom, move, mirror or re-crop them. Keep the same small space above the head.
+
+TRUTH: keep the real face exactly as in image 2: identity, age, expression, gaze, wrinkles, stubble and hair. Never beautify, smooth or restyle it. Take clothing, race number, livery and sponsor marks from the source photos. Never change the race number or its shape. If the car or bike shows no readable number in its photo, the result shows none either; never place one. If small text is unreadable there, leave it soft instead of inventing words.
+
+FINISH THE BODY: vertical colour streaks below the torso only mark where the body continues. Replace them with the natural continuation of the same clothing down to the lower edge, with the same pose, folds, seams and material, without new logos. The body must not stop, fade out or end in a straight cut. The invented part carries no number, digit, letter or sign. A number or word that is cut off at the edge of the photo is not completed and not guessed: cover its cut end with a fold of plain fabric.
+
+CUT-OUT ERRORS: small pieces of the old background may still stick to the person in image 1 (a piece of a wall, sign, logo, seat or light beside the head, cap, arm or shoulder). They are not part of the person. Compare with image 2, remove them and continue the new background there. Keep a hand or microphone that image 2 really shows; a championship logo on a microphone becomes plain black foam.
+
+FINISH THE BACKGROUND: replace the blurred filler with the real scene of image 3, with the same motion blur, light and perspective. Keep the bottom 35% calm and simple because a headline covers it later, but not flat black.
+
+LOOK OF THE PERSON (premium sports-magazine portrait, strong contrast, crisp detail):
+- Light: directional light on the face with small bright, slightly cool specular highlights on nose, cheekbone and lips, and real shadow on the other side, as far as the photo allows. Face shape and expression stay the same.
+- Skin: visible pores, small marks, real stubble and natural sheen, like a close press photo at high ISO.
+- Hair: every strand crisp, bright strand highlights against dark gaps.
+- Clothes: the same material and the same cleanliness as in image 2. First look at what the garment really is (woven fabric, softshell jacket, knitted shirt, race suit) and render exactly that material: natural folds, fine surface, straight stitched seams, logos with clean hard edges. The invented lower part uses the same material and carries no logo at all.
+
+{vehicle_block}
+
+WHOLE IMAGE: deep clean blacks, strong separation between the person and the background, rich saturated team colours, never grey or washed out. The background is a little darker and softer than the two subjects. One consistent light, fine film grain, clean hair and cut-out edges without halos. No HDR look, no plastic skin.
+
+AVOID (negative prompt):
+- AI look: CGI, 3D render, video game, illustration, painting, toy or scale-model look, glossy plastic surfaces, wax skin, airbrushed skin, perfectly clean or perfectly symmetric parts, even sharpness everywhere, glowing edges, white or dark halos, rim light that is not in the photos, neon colours, orange and teal grading, HDR, crunchy over-sharpening, smeared or repeating texture, cut-out or sticker look.
+- Vehicle errors: changed shape, lean or proportions, invented parts, melted or merged mechanics, bent or oval wheels, floating tires, a wrong, mirrored or restyled race number, invented or garbled sponsor words.
+- Clothing errors: a different material than in the photo, cracks, stains, dirt, wear, swirl patterns, heavy crumpling, shiny vinyl panels, logos that are not in the photo.
+- Person errors: changed identity, age, expression or gaze, younger or more beautiful face, painted or regular pores, drawn-on stubble, hair like wire, extra fingers, added earrings or jewellery, invented patches or logos.
+
+Do not add text, headlines, watermarks, page logos, circles, frames or extra people. If a championship series logo (Formula 1, MotoGP, WorldSBK, UFC) stands in the background, leave that area as plain background.

@@ -1,0 +1,397 @@
+"""Resolve who is the main subject and who goes in the inset from text and source image."""
+from __future__ import annotations
+
+import hashlib
+import json
+import logging
+import math
+import re
+import unicodedata
+from dataclasses import asdict, dataclass
+from pathlib import Path
+from typing import Any, Literal
+
+from app.services import design_images, vision_cache
+from app.services.visual_sourcing import _names_are_same_person, get_name_variants
+
+logger = logging.getLogger(__name__)
+
+CONF_MIN = 0.6
+Mode = Literal["news", "ig_recreate", "facebook_recreate"]
+
+_PROMPT_PATH = Path(__file__).resolve().parents[2] / "assets" / "prompts" / "image_roles.txt"
+_MAX_POST_TEXT_CHARS = 3000
+_SIGNIFICANT_SURNAME_MIN_LEN = 4
+_CACHE_KIND = "image_roles"
+_VALID_MODES = frozenset({"news", "ig_recreate", "facebook_recreate"})
+_VALID_ROLES = frozenset({"main", "inset", "second", "background"})
+_VALID_SOURCES = frozenset({"printed_text", "caption", "number_or_livery", "face", "none"})
+_VALID_VEHICLE_KINDS = frozenset({"motorcycle", "car", "none"})
+_VALID_VEHICLE_ROLES = frozenset({"main", "second", "background"})
+_VALID_STYLES = frozenset({"single", "inset", "split", "photo"})
+_CLOSING_TAG_RE = re.compile(r"</\s*post_text\s*>", re.IGNORECASE)
+_PLACEHOLDER_RE = re.compile(r"\{sport\}|\{names\}|\{text\}")
+
+
+@dataclass(frozen=True)
+class TextRoles:
+    main: str | None                 # main subject according to the text
+    second: str | None = None        # second PERSON according to the text
+    people: tuple[str, ...] = ()     # all people named in the text
+    text: str = ""                   # headline + story, or on-image text + caption
+
+
+@dataclass(frozen=True)
+class SeenPerson:
+    name: str
+    name_source: str
+    role: str
+    face_visible: bool
+    area: float
+
+
+@dataclass(frozen=True)
+class SeenImage:
+    people: tuple[SeenPerson, ...]
+    vehicle_present: bool
+    vehicle_kind: str
+    race_number: str
+    vehicle_role: str
+    style: str
+    confidence: float
+
+
+@dataclass(frozen=True)
+class RoleDecision:
+    confident: bool
+    main: str | None
+    second: str | None               # second person for the inset; None = no second person
+    vehicle_only: bool               # the source shows only a vehicle as its subject
+    vehicle_kind: str                # "motorcycle" | "car" | "none", from the image
+    reason: str                      # short, for logs and the job note
+
+
+def _normalize(value: str) -> str:
+    folded = "".join(
+        ch for ch in unicodedata.normalize("NFKD", value or "") if not unicodedata.combining(ch)
+    ).casefold()
+    return " ".join(folded.replace(".", " ").replace("-", " ").replace("\u2019", "'").split())
+
+
+def _match_word_tuples(va: tuple[str, ...], vb: tuple[str, ...]) -> bool:
+    if not va or not vb:
+        return False
+    if va == vb:
+        return True
+    if len(va) >= 2 and len(vb) >= 2:
+        sa, sb, fa, fb = va[-1], vb[-1], va[0], vb[0]
+        if len(sa) < 3 or sa != sb:
+            return False
+        if fa == fb:
+            return not (len(va) > 2 and len(vb) > 2 and va[1:-1] != vb[1:-1])
+        # Allow a single-letter initial ("M. Marquez"), never two differing full first names.
+        if (len(fa) == 1 or len(fb) == 1) and fa[0] == fb[0]:
+            return True
+        return (len(va) == 2 and len(vb) > 2 and fa in vb[1:-1]) or (len(vb) == 2 and len(va) > 2 and fb in va[1:-1])
+    return _names_are_same_person(" ".join(va), " ".join(vb))
+
+
+def _same_person(a: str, b: str) -> bool:
+    va_base, vb_base = tuple(_normalize(a).split()), tuple(_normalize(b).split())
+    if not va_base or not vb_base:
+        return False
+    if va_base == vb_base:
+        return True
+    a_vars = {tuple(_normalize(v).split()) for v in get_name_variants(" ".join(va_base))}
+    b_vars = {tuple(_normalize(v).split()) for v in get_name_variants(" ".join(vb_base))}
+    return any(_match_word_tuples(va, vb) for va in a_vars for vb in b_vars)
+
+
+def _text_named_people(text: TextRoles) -> tuple[str, ...]:
+    return tuple(c.strip() for c in (text.main, text.second, *text.people) if c and c.strip())
+
+
+def _is_supported(person: SeenPerson, text: TextRoles) -> bool:
+    name = person.name.strip()
+    if not name:
+        return False
+    named_in_text = _text_named_people(text)
+    if person.name_source == "printed_text" or any(_same_person(name, ref) for ref in named_in_text):
+        return True
+    words = _normalize(name).split()
+    if not words or not text.text or len(words[-1]) < _SIGNIFICANT_SURNAME_MIN_LEN:
+        return False
+    surname, norm_text = words[-1], _normalize(text.text)
+    if not re.search(rf"\b{re.escape(surname)}\b", norm_text):
+        return False
+    conflicting = any(
+        len(ow := _normalize(other).split()) >= 2 and ow[-1] == surname and not _same_person(name, other)
+        for other in named_in_text
+    )
+    if len(words) >= 2 and conflicting:
+        first = words[0]
+        if len(first) >= 2 and re.search(rf"\b{re.escape(first)}\b", norm_text):
+            return True
+        return bool(re.search(rf"\b{re.escape(first[0])}\s+{re.escape(surname)}\b", norm_text))
+    return True
+
+
+def _build_prompt(text: TextRoles, sport: str) -> str:
+    def _clean(val: str) -> str:
+        while _CLOSING_TAG_RE.search(val):
+            val = _CLOSING_TAG_RE.sub("", val)
+        return val
+
+    unique_names: list[str] = []
+    seen_norm: set[str] = set()
+    for raw in _text_named_people(text):
+        item = _clean(raw)
+        key = _normalize(item)
+        if item and key not in seen_norm:
+            seen_norm.add(key)
+            unique_names.append(item)
+    safe_sport = _clean((sport or "").strip()) or "sports"
+    safe_text = _clean(text.text or "")[:_MAX_POST_TEXT_CHARS]
+    # Single-pass replacement avoids str.format() on JSON braces and keeps caption tokens inert.
+    parts = {"{sport}": safe_sport, "{names}": ", ".join(unique_names) or "(none)", "{text}": safe_text}
+    return _PLACEHOLDER_RE.sub(lambda match: parts[match.group(0)], _PROMPT_PATH.read_text(encoding="utf-8"))
+
+
+def _parse_json_object(raw: str) -> dict[str, Any]:
+    text = (raw or "").strip()
+    if "```json" in text:
+        text = text.split("```json", 1)[1].split("```", 1)[0].strip()
+    elif "```" in text:
+        text = text.split("```", 1)[1].split("```", 1)[0].strip()
+    if not text:
+        raise ValueError("empty vision response")
+    try:
+        data = json.loads(text)
+    except json.JSONDecodeError:
+        start, end = text.find("{"), text.rfind("}")
+        if start == -1 or end <= start:
+            raise
+        data = json.loads(text[start : end + 1])
+    if not isinstance(data, dict):
+        raise ValueError("vision response is not a JSON object")
+    return data
+
+
+def _norm_choice(raw: Any, valid: frozenset[str], default: str) -> str:
+    value = str(raw or "").strip().lower()
+    return value if value in valid else default
+
+
+def _parse_bool(value: Any, field_name: str) -> bool:
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str) and value.strip().lower() in ("true", "false"):
+        return value.strip().lower() == "true"
+    raise ValueError(f"invalid boolean for {field_name}: {value!r}")
+
+
+def _parse_unit_float(value: Any, field_name: str) -> float:
+    if isinstance(value, bool) or value is None:
+        raise ValueError(f"invalid number for {field_name}: {value!r}")
+    num = float(value)
+    if not math.isfinite(num):
+        raise ValueError(f"non-finite number for {field_name}: {value!r}")
+    return max(0.0, min(1.0, num))
+
+
+def _parse_person(raw: Any) -> SeenPerson:
+    if not isinstance(raw, dict):
+        raise ValueError("person entry must be a JSON object")
+    raw_name, raw_area = raw.get("name"), raw.get("area")
+    if raw_name is not None and not isinstance(raw_name, str):
+        raise ValueError(f"invalid person name: {raw_name!r}")
+    return SeenPerson(
+        name=(raw_name or "").strip(),
+        name_source=_norm_choice(raw.get("name_source"), _VALID_SOURCES, "none"),
+        role=_norm_choice(raw.get("role"), _VALID_ROLES, "background"),
+        face_visible=_parse_bool(raw.get("face_visible", False), "face_visible"),
+        area=0.0 if raw_area is None else _parse_unit_float(raw_area, "area"),
+    )
+
+
+def _enforce_single_main(people: list[SeenPerson]) -> tuple[SeenPerson, ...]:
+    main_indices = [idx for idx, p in enumerate(people) if p.role == "main"]
+    if len(main_indices) <= 1:
+        return tuple(people)
+    winner = max(main_indices, key=lambda idx: people[idx].area)
+    return tuple(
+        SeenPerson(p.name, p.name_source, "second", p.face_visible, p.area)
+        if p.role == "main" and idx != winner else p
+        for idx, p in enumerate(people)
+    )
+
+
+def _parse_seen_image(data: dict[str, Any]) -> SeenImage:
+    raw_people = data.get("people")
+    if not isinstance(raw_people, list) or "confidence" not in data:
+        raise ValueError("missing or invalid 'people'/'confidence'")
+    confidence = _parse_unit_float(data["confidence"], "confidence")
+    people = _enforce_single_main([_parse_person(item) for item in raw_people])
+    raw_vehicle = data.get("vehicle")
+    if raw_vehicle is None:
+        v_present, v_kind, v_number, v_role = False, "none", "", "background"
+    elif isinstance(raw_vehicle, dict):
+        raw_num = raw_vehicle.get("race_number")
+        v_present = _parse_bool(raw_vehicle.get("present", False), "vehicle.present")
+        v_kind = _norm_choice(raw_vehicle.get("kind"), _VALID_VEHICLE_KINDS, "none")
+        v_number = "" if raw_num is None else str(raw_num).strip()
+        v_role = _norm_choice(raw_vehicle.get("role"), _VALID_VEHICLE_ROLES, "background")
+    else:
+        raise ValueError("vehicle must be a JSON object")
+    return SeenImage(
+        people=people, vehicle_present=v_present, vehicle_kind=v_kind, race_number=v_number,
+        vehicle_role=v_role, style=_norm_choice(data.get("style"), _VALID_STYLES, "photo"), confidence=confidence,
+    )
+
+
+def _seen_to_dict(seen: SeenImage) -> dict[str, Any]:
+    return {
+        "people": [asdict(p) for p in seen.people],
+        "vehicle": {"present": seen.vehicle_present, "kind": seen.vehicle_kind, "race_number": seen.race_number, "role": seen.vehicle_role},
+        "style": seen.style, "confidence": seen.confidence,
+    }
+
+
+def read_source_image(image: bytes, text: TextRoles, sport: str) -> SeenImage:
+    """Ask vision to identify people and vehicles in the source image."""
+    digest = vision_cache.image_digest(image)
+    key = hashlib.sha256(json.dumps(
+        {"sport": (sport or "").strip().lower(), "main": text.main or "", "second": text.second or "", "people": list(text.people), "text": text.text or ""},
+        sort_keys=True,
+    ).encode("utf-8")).hexdigest()
+    try:
+        cached = vision_cache.get_cached(_CACHE_KIND, digest, key)
+        if cached is not None:
+            return _parse_seen_image(cached)
+    except Exception as exc:
+        logger.warning("read_source_image cache lookup failed: %s", exc)
+    content = [{"type": "text", "text": _build_prompt(text, sport)}, {"type": "image_url", "image_url": {"url": design_images._vision_datauri(image, max_dim=1024)}}]
+    raw = design_images._vision_chat(content, max_tokens=900, temperature=0, context="local_layout_roles")
+    seen = _parse_seen_image(_parse_json_object(raw))
+    try:
+        vision_cache.put_cached(_CACHE_KIND, digest, key, _seen_to_dict(seen))
+    except Exception as exc:
+        logger.warning("read_source_image cache write failed: %s", exc)
+    return seen
+
+
+def _rejected(vehicle_kind: str, reason: str, *, vehicle_only: bool = False) -> RoleDecision:
+    return RoleDecision(False, None, None, vehicle_only, vehicle_kind, reason)
+
+
+def _pick_seen_main(seen: SeenImage) -> SeenPerson | None:
+    mains = [p for p in seen.people if p.role == "main"]
+    return max(mains, key=lambda p: p.area) if mains else None
+
+
+def _pick_news_second(text: TextRoles, seen: SeenImage | None, main: str) -> str | None:
+    text_second = (text.second or "").strip()
+    if text_second and not _same_person(text_second, main):
+        return text_second
+    if seen is None:
+        return None
+    for role in ("inset", "second", "main"):
+        for person in sorted((p for p in seen.people if p.role == role), key=lambda p: p.area, reverse=True):
+            name = person.name.strip()
+            if name and _is_supported(person, text) and not _same_person(name, main):
+                return name
+    return None
+
+
+def _decide_news(text: TextRoles, seen: SeenImage | None, vehicle_kind: str) -> RoleDecision:
+    text_main = (text.main or "").strip()
+    if not text_main:
+        return _rejected(vehicle_kind, "no main person in text")
+    if seen is None:
+        return RoleDecision(True, text_main, _pick_news_second(text, None, text_main), False, "none", "decided from text alone (no image)")
+    seen_main = _pick_seen_main(seen)
+    if seen.confidence >= CONF_MIN and seen_main and seen_main.name.strip():
+        main_visible = any(p.name.strip() and _same_person(p.name, text_main) for p in seen.people)
+        seen_in_text = bool(
+            (text.second and text.second.strip() and _same_person(seen_main.name, text.second))
+            or any(p.strip() and _same_person(seen_main.name, p) for p in text.people)
+        )
+        if not main_visible and not seen_in_text:
+            return _rejected(vehicle_kind, f"image shows {seen_main.name.strip()}, not {text_main}")
+    return RoleDecision(True, text_main, _pick_news_second(text, seen, text_main), False, vehicle_kind, "text confirmed by image")
+
+
+def _pick_recreate_second(seen: SeenImage, text: TextRoles, chosen_main: str) -> str | None:
+    insets = [p for p in seen.people if p.role == "inset"]
+    seconds = [p for p in seen.people if p.role == "second"]
+    secondary_count = len(insets) + len(seconds)
+    if secondary_count == 0:
+        return None
+    cand = max(insets, key=lambda p: p.area) if insets else max(seconds, key=lambda p: p.area)
+    cand_name = cand.name.strip()
+    if cand_name:
+        return cand_name if (_is_supported(cand, text) and not _same_person(cand_name, chosen_main)) else None
+    if secondary_count != 1:
+        return None
+    for fallback in ((text.second or "").strip(), (text.main or "").strip()):
+        if fallback and not _same_person(fallback, chosen_main):
+            return fallback
+    return None
+
+
+def _decide_recreate(text: TextRoles, seen: SeenImage | None, vehicle_kind: str) -> RoleDecision:
+    if seen is None or seen.confidence < CONF_MIN:
+        return _rejected(vehicle_kind, "low or missing image confidence")
+    non_bg = [p for p in seen.people if p.role != "background"]
+    if not non_bg:
+        if seen.vehicle_present and seen.vehicle_role == "main":
+            owner = (text.main or "").strip() or None
+            if owner is None:
+                return _rejected(vehicle_kind, "vehicle-only image without main in text", vehicle_only=True)
+            return RoleDecision(True, owner, None, True, vehicle_kind, "vehicle-only subject")
+        return _rejected(vehicle_kind, "no main subject in image")
+    seen_main = _pick_seen_main(seen)
+    if seen_main is None:
+        return _rejected(vehicle_kind, "no main person in image")
+    text_main = (text.main or "").strip()
+    if seen_main.name.strip():
+        if not _is_supported(seen_main, text):
+            return _rejected(vehicle_kind, "seen main not supported by text")
+        agrees = (
+            not text_main or _same_person(text_main, seen_main.name)
+            or any(p.role in ("inset", "second") and p.name.strip() and _same_person(p.name, text_main) for p in seen.people)
+            or bool(text.second and text.second.strip() and _same_person(seen_main.name, text.second))
+        )
+        if not agrees:
+            return _rejected(vehicle_kind, "image and text disagree")
+        chosen_main = seen_main.name.strip()
+    else:
+        if len(non_bg) != 1 or not text_main:
+            return _rejected(vehicle_kind, "unnamed main person is ambiguous")
+        chosen_main = text_main
+    chosen_second = _pick_recreate_second(seen, text, chosen_main)
+    if chosen_second and _same_person(chosen_second, chosen_main):
+        chosen_second = None
+    return RoleDecision(True, chosen_main, chosen_second, False, vehicle_kind, "image confirmed by text")
+
+
+def decide(mode: Mode, text: TextRoles, seen: SeenImage | None) -> RoleDecision:
+    """Decide main and inset people from text and image analysis without I/O."""
+    if mode not in _VALID_MODES:
+        raise ValueError(f"unknown mode: {mode!r}")
+    vehicle_kind = seen.vehicle_kind if (seen and seen.vehicle_present and seen.vehicle_kind in ("motorcycle", "car")) else "none"
+    return _decide_news(text, seen, vehicle_kind) if mode == "news" else _decide_recreate(text, seen, vehicle_kind)
+
+
+def resolve_roles(*, mode: Mode, text: TextRoles, source_image: bytes | None, sport: str) -> RoleDecision:
+    """Read the source image (fail-safe on vision errors) and resolve subject roles."""
+    if mode not in _VALID_MODES:
+        raise ValueError(f"unknown mode: {mode!r}")
+    seen: SeenImage | None = None
+    if source_image:
+        try:
+            seen = read_source_image(source_image, text, sport)
+        except Exception as exc:
+            logger.warning("resolve_roles vision failed (%s): %s", mode, exc)
+            seen = None
+    return decide(mode, text, seen)

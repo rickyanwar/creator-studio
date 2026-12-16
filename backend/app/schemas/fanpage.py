@@ -46,6 +46,7 @@ class FanpageBase(BaseModel):
     default_news_template_id: Optional[int] = None
     accent_color: Optional[str] = Field(None, pattern=r"^#[0-9A-Fa-f]{6}$")
     template_style: Optional[str] = Field(None, pattern=r"^(gp|highlight|classic)$")
+    image_format_key: Optional[str] = None
     brand_override: bool = False
     accent_secondary_color: Optional[str] = Field(None, pattern=r"^#[0-9A-Fa-f]{6}$")
     badge_color: Optional[str] = Field(None, pattern=r"^#[0-9A-Fa-f]{6}$")
@@ -316,6 +317,22 @@ class FanpageUpdate(FanpageBase):
             raise ValueError("target_country must be a 2-letter ISO code")
         return v
 
+    @field_validator("image_format_key", mode="before")
+    @classmethod
+    def validate_image_format_key(cls, v):
+        if v is None:
+            return None
+        if not isinstance(v, str):
+            raise ValueError("image_format_key must be a string")
+        v = v.strip()
+        if not v:
+            return None
+        from app.services.local_layout.formats import is_known_format
+
+        if not is_known_format(v):
+            raise ValueError(f"Unknown image format: {v}")
+        return v
+
 
 class FanpageSourceAdd(BaseModel):
     ig_username: str
@@ -325,11 +342,23 @@ class FanpageSourceRemove(BaseModel):
     ig_source_id: int
 
 
+def _reject_bool_minimum_likes(v):
+    if isinstance(v, bool):
+        raise ValueError("minimum_likes must be an integer")
+    return v
+
+
 class FanpageSourceRecreateUpdate(BaseModel):
     ig_recreate_enabled: Optional[bool] = None  # null = inherit the fanpage's setting
     visual_engine_override: Optional[str] = None
     format: Optional[str] = None
     chatgpt_edit_prompt: str | None = None
+    minimum_likes: int | None = Field(default=None, ge=1, le=10_000_000)
+
+    @field_validator("minimum_likes", mode="before")
+    @classmethod
+    def validate_minimum_likes(cls, v):
+        return _reject_bool_minimum_likes(v)
 
     @field_validator("chatgpt_edit_prompt")
     @classmethod
@@ -398,6 +427,7 @@ class IGSourceRef(BaseModel):
     visual_engine_override: Optional[str] = None
     format: str = "follow"
     chatgpt_edit_prompt: str | None = None
+    minimum_likes: int | None = None
     trigger: str = "every_post"
     # Per-source caption criteria (global; managed from the fanpage page)
     caption_tone: Optional[str] = None
@@ -501,12 +531,6 @@ class DiscussionContentIdeaCreate(BaseModel):
     seed_text: str
     subject_hint: Optional[str] = None
     label: Optional[str] = None  # "DISCUSSION" | "HOT TAKE" — override, else AI picks per discussion_label_mode
-
-
-def _reject_bool_minimum_likes(v):
-    if isinstance(v, bool):
-        raise ValueError("minimum_likes must be an integer")
-    return v
 
 
 class FacebookPhotoSourceRef(BaseModel):

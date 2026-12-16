@@ -63,6 +63,7 @@ export interface BrandSummaryOut {
   publish_sleep_start_hour: number | null;
   publish_sleep_end_hour: number | null;
   template_style: string | null;
+  image_format_key?: string | null;
   niche: string | null;
   gptcli_enabled_for_brand: boolean;
   gptcli_global_enabled: boolean;

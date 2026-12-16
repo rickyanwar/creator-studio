@@ -8,6 +8,7 @@ export interface IGFormatUpdateResponse {
   visual_engine_override: string | null;
   format: IGFormat;
   chatgpt_edit_prompt: string | null;
+  minimum_likes: number | null;
 }
 
 export const setSourceFormat = (
@@ -28,4 +29,14 @@ export const setSourceEditPrompt = (
   api.put<IGFormatUpdateResponse>(
     `/fanpages/${fanpageId}/sources/${igSourceId}/recreate`,
     { chatgpt_edit_prompt: prompt }
+  );
+
+export const setSourceMinimumLikes = (
+  fanpageId: number,
+  igSourceId: number,
+  minimumLikes: number | null
+) =>
+  api.put<IGFormatUpdateResponse>(
+    `/fanpages/${fanpageId}/sources/${igSourceId}/recreate`,
+    { minimum_likes: minimumLikes }
   );

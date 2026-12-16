@@ -14,12 +14,16 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
+from celery.exceptions import SoftTimeLimitExceeded
 from PIL import Image
 from sqlalchemy import String, cast, func, or_
 
+from app.database import release_read_tx
 from app.models.gallery import GalleryImage
 from app.services.gallery_filters import not_keyword_mismatch, not_label_pending
 from app.services import design_images, visual_engine
+from app.services.local_layout import adapters as local_layout_adapters, service as local_layout_service
+from app.services.local_layout.echo import is_upload_echo
 from app.services.prompt_rules import avoid_block
 from app.services.qa_toggles import qa_enabled, qa_mode_for_content_kind
 from app.services.visual_engine import GenerationRequest, VisualEngineError
@@ -40,6 +44,7 @@ class SpeakerDesignResult(bytes):
     used_gallery_images: list[GalleryImage]
     engine: str | None
     engine_note: str
+    local_layout: dict | None
 
     def __new__(
         cls,
@@ -47,11 +52,13 @@ class SpeakerDesignResult(bytes):
         used_gallery_images: list[GalleryImage] | None = None,
         engine: str | None = None,
         engine_note: str = "",
+        local_layout: dict | None = None,
     ):
         obj = super().__new__(cls, image_bytes)
         obj.used_gallery_images = list(used_gallery_images or [])
         obj.engine = engine
         obj.engine_note = engine_note
+        obj.local_layout = local_layout
         return obj
 
     @property
@@ -423,15 +430,16 @@ def pick_moment_photos(db, names: list[str], around: datetime, *, article_text: 
     return [ranked[0][3]]
 
 
-def pick_bike_photos(db, rider: str) -> list[GalleryImage]:
+def pick_bike_photos(db, rider: str, *, limit: int = 2) -> list[GalleryImage]:
+    scan_limit = 15 if limit <= 2 else max(50, limit * 8)
     rows = []
-    for row in _rows(db, get_name_variants(rider))[:15]:
+    for row in _rows(db, get_name_variants(rider))[:scan_limit]:
         attrs = row.attributes or {}
         shot = attrs.get("shot_type") if isinstance(attrs, dict) else None
         if getattr(row, "label", None) == "action" or shot in ("car_on_track", "athlete_in_action"):
             rows.append(row)
     # Put photo with visible race number first
-    return sorted(rows, key=lambda r: _race_number(r) != "unknown", reverse=True)[:2]
+    return sorted(rows, key=lambda r: _race_number(r) != "unknown", reverse=True)[:limit]
 
 
 def plan_layout(moment_photos: list, bike_photos: list) -> str | None:
@@ -557,6 +565,8 @@ def verify_speaker_photo(photo: GalleryImage | Any, speaker: str) -> str:
         except Exception:
             pass
         return answer
+    except SoftTimeLimitExceeded:
+        raise
     except Exception as exc:
         logger.warning("verify_speaker_photo error for speaker %s: %s", speaker, exc)
         return "error"
@@ -567,78 +577,160 @@ def compose_speaker_design(
     sport: str, around: datetime, story_photo_path: str | None = None,
     story_photo_desc: str | None = None,
     content_kind: str = "news",
+    source_image_path: str | None = None,
+    source_text: str = "",
+    job: Any = None,
 ) -> bytes | None:
     try:
+        local_layout_service.clear_job_analysis(job)
         mood = story_mood(article_text)
         candidate_speakers = pick_speaker_photos(db, speaker, mood=mood)
         if not candidate_speakers:
             logger.info("speaker design skipped: missing speaker candidates")
             return None
 
-        verified_speaker = None
-        for cand in candidate_speakers:
-            gallery_id = getattr(cand, "id", None)
-            ans = verify_speaker_photo(cand, speaker)
+        local_fmt = local_layout_service.local_layout_format(db, fanpage, sport)
+        preloaded_speakers = [
+            (
+                cand,
+                getattr(cand, "id", None),
+                Path(cand.local_path).read_bytes()
+                if (
+                    local_fmt is not None
+                    and isinstance(getattr(cand, "local_path", None), str)
+                    and Path(cand.local_path).is_file()
+                )
+                else None,
+            )
+            for cand in candidate_speakers
+        ]
+        if local_fmt is not None:
+            local_layout_service.commit_pending(db)
+            release_read_tx(db)
+        verified_speakers: list[Any] = []
+        for cand, gallery_id, cand_bytes in preloaded_speakers:
+            ans = verify_speaker_photo(cand_bytes if cand_bytes is not None else cand, speaker)
             logger.info("speaker reference check: speaker=%s gallery_id=%s answer=%s", speaker, gallery_id, ans)
             if ans == "yes":
-                verified_speaker = cand
-                break
+                verified_speakers.append(cand)
+                if local_fmt is None:
+                    break
 
-        if not verified_speaker:
+        verified_speaker = verified_speakers[0] if verified_speakers else None
+        ll_source_path = source_image_path if content_kind == "facebook" else (source_image_path or story_photo_path)
+        local_bundle = (
+            local_layout_adapters.prepare_speaker_edit(
+                db, fanpage, job,
+                speaker=speaker, subjects=subjects, article_text=article_text,
+                sport=sport, mood=mood, content_kind=content_kind,
+                source_image_path=ll_source_path, source_text=source_text,
+                verified_speakers=verified_speakers, candidate_speakers=candidate_speakers,
+            )
+            if local_fmt is not None
+            else None
+        )
+        local_edit, local_decision, local_fmt, gallery_by_path = (
+            local_bundle if local_bundle is not None else (None, None, None, {})
+        )
+
+        if local_edit is None and not verified_speaker:
             logger.info("speaker design skipped: no candidate photo verified as %s", speaker)
             return None
 
-        speakers = [verified_speaker] + [c for c in candidate_speakers if c is not verified_speaker]
-        moments = pick_moment_photos(db, subjects, around, article_text=article_text, speaker=speaker)
-        bikes = pick_bike_photos(db, subjects[0] if subjects else speaker)
-
-        if story_photo_path:
-            story_photo_row = SimpleNamespace(
-                local_path=story_photo_path,
-                attributes={"caption": story_photo_desc},
-            )
-            s_event = story_event(article_text)
-            chosen_moments = [story_photo_row]
-            for m in moments:
-                if getattr(m, "local_path", None) == story_photo_path:
-                    continue
-                m_event = photo_event(m)
-                # Matches story event and no contradiction
-                if s_event in ("crash", "battle") and m_event == "win":
-                    continue
-                if m_event == s_event or (s_event == "general" and m_event != "win"):
-                    chosen_moments.append(m)
-                    break
-            moments = chosen_moments
-            layout = "inset"
-        else:
-            layout = plan_layout(moments, bikes)
-
-        if not speakers or not layout:
-            logger.info("speaker design skipped: missing speaker or layout")
-            return None
-        refs = [speakers[0]] + (moments[:MAX_INSETS] if layout == "inset" else bikes[:1] + speakers[1:2])
-        paths = [row.local_path for row in refs]
-        speaker_bytes = _read_photo(speakers[0])
-        framing = speaker_framing(speaker_bytes, row=speakers[0])
-        request = GenerationRequest(layout="inset" if layout == "inset" else "action", refs=tuple(paths), prompt=_build_prompt(layout, speaker, speaker_side(speaker_bytes), sport, moments, bikes, framing=framing, speaker_photo=speakers[0], mood=mood), size="1024x1536", quality="high")
         fanpage_id = getattr(fanpage, "id", None)
-        res = visual_engine.generate_ex(db, request, fanpage_id=fanpage_id)
+        if local_edit is not None:
+            request = GenerationRequest(
+                layout="inset" if local_edit.kind == "inset" else "action",
+                refs=local_edit.refs,
+                prompt=local_edit.prompt,
+                size=local_edit.size,
+                quality="high",
+            )
+            refs = []
+            speaker_bytes = None
+        else:
+            speakers = [verified_speaker] + [c for c in candidate_speakers if c is not verified_speaker]
+            moments = pick_moment_photos(db, subjects, around, article_text=article_text, speaker=speaker)
+            bikes = pick_bike_photos(db, subjects[0] if subjects else speaker)
+
+            if story_photo_path:
+                story_photo_row = SimpleNamespace(
+                    local_path=story_photo_path,
+                    attributes={"caption": story_photo_desc},
+                )
+                s_event = story_event(article_text)
+                chosen_moments = [story_photo_row]
+                for m in moments:
+                    if getattr(m, "local_path", None) == story_photo_path:
+                        continue
+                    m_event = photo_event(m)
+                    # Matches story event and no contradiction
+                    if s_event in ("crash", "battle") and m_event == "win":
+                        continue
+                    if m_event == s_event or (s_event == "general" and m_event != "win"):
+                        chosen_moments.append(m)
+                        break
+                moments = chosen_moments
+                layout = "inset"
+            else:
+                layout = plan_layout(moments, bikes)
+
+            if not speakers or not layout:
+                logger.info("speaker design skipped: missing speaker or layout")
+                return None
+            refs = [speakers[0]] + (moments[:MAX_INSETS] if layout == "inset" else bikes[:1] + speakers[1:2])
+            paths = [row.local_path for row in refs]
+            speaker_bytes = _read_photo(speakers[0])
+            framing = speaker_framing(speaker_bytes, row=speakers[0])
+            request = GenerationRequest(layout="inset" if layout == "inset" else "action", refs=tuple(paths), prompt=_build_prompt(layout, speaker, speaker_side(speaker_bytes), sport, moments, bikes, framing=framing, speaker_photo=speakers[0], mood=mood), size="1024x1536", quality="high")
+
+        try:
+            res = visual_engine.generate_ex(db, request, fanpage_id=fanpage_id)
+            generated = res.image
+            if is_upload_echo(generated, request.refs):
+                logger.warning("speaker design rejected: engine returned an uploaded image")
+                return None
+            finished_bytes = (
+                local_layout_service.finalize(generated, local_edit, local_fmt)
+                if (local_edit is not None and local_fmt is not None)
+                else None
+            )
+        finally:
+            local_layout_service.cleanup(local_edit)
+
         gptcli_rejected = False
         gptcli_reject_reason = ""
-        generated = res.image
         if qa_enabled(fanpage, qa_mode_for_content_kind(content_kind)):
-            if res.engine == "gptcli":
-                from app.services.identity_check import check_identity
-                idr = check_identity(speaker_bytes, res.image, subject=speaker, context=content_kind, fanpage_id=fanpage_id)
-                if not idr.passed:
-                    logger.info("speaker design: gpt-cli image rejected by face check (%s)", idr.reason)
+            if local_edit is not None and local_edit.kind == "single_vehicle":
+                pass
+            else:
+                if local_edit is not None:
+                    main_path = Path(local_edit.main.path)
+                    qa_bytes = main_path.read_bytes() if main_path.is_file() else (
+                        _read_photo(verified_speaker) if verified_speaker else b""
+                    )
+                    qa_subject = local_edit.main.subject or (local_decision.main if local_decision else None) or speaker
+                    qa_out = finished_bytes or generated
+                else:
+                    qa_bytes = speaker_bytes
+                    qa_subject = speaker
+                    qa_out = generated
+                if res.engine == "gptcli":
+                    from app.services.identity_check import check_identity
+                    idr = check_identity(qa_bytes, qa_out, subject=qa_subject, context=content_kind, fanpage_id=fanpage_id)
+                    if not idr.passed:
+                        logger.info("speaker design: gpt-cli image rejected by face check (%s)", idr.reason)
+                        return None
+                if res.engine == "9router" and identity_score(qa_bytes, qa_out) < IDENTITY_THRESHOLD:
+                    logger.warning("speaker design rejected: identity score below threshold")
                     return None
-            if res.engine == "9router" and identity_score(speaker_bytes, generated) < IDENTITY_THRESHOLD:
-                logger.warning("speaker design rejected: identity score below threshold")
-                return None
-        finished_bytes = _finish(generated)
-        used_gallery = [r for r in refs if isinstance(r, GalleryImage)]
+        if finished_bytes is None:
+            finished_bytes = _finish(generated)
+        if local_edit is not None:
+            used_paths = [local_edit.main.path] + ([local_edit.second.path] if local_edit.second is not None else [])
+            used_gallery = [gallery_by_path[p] for p in used_paths if isinstance(gallery_by_path.get(p), GalleryImage)]
+        else:
+            used_gallery = [r for r in refs if isinstance(r, GalleryImage)]
 
         if res.engine == "gptcli":
             engine_label = "chatgpt"
@@ -657,12 +749,26 @@ def compose_speaker_design(
             engine_label = None
             engine_note = ""
 
+        local_meta = (
+            local_layout_service.metadata(local_decision, local_edit)
+            if (local_edit is not None and local_decision is not None)
+            else None
+        )
+        if local_meta is not None:
+            local_layout_service.record_job_analysis(job, local_meta)
+            engine_note = local_layout_service.append_note(
+                engine_note, local_layout_service.note(local_decision, local_edit),
+            ) or ""
+
         return SpeakerDesignResult(
             image_bytes=finished_bytes,
             used_gallery_images=used_gallery,
             engine=engine_label,
             engine_note=engine_note,
+            local_layout=local_meta,
         )
+    except SoftTimeLimitExceeded:
+        raise
     except visual_engine.VisualEngineDeferred:
         raise
     except Exception as exc:
@@ -745,12 +851,14 @@ def _face_feature_score(model, reference_feature, image, face: dict) -> float:
 SPEAKER_REUSE_FORMAT = "speaker"
 
 
-def speaker_reuse_key(db, job, article, *, mode: str, speaker: str, subjects: list[str], sport: str) -> dict | None:
+def speaker_reuse_key(db, job, article, *, mode: str, speaker: str, subjects: list[str], sport: str,
+                      fanpage: Any = None, format_sport: str | None = None) -> dict | None:
     """Edit-once key of a speaker design, or None (no job id or no source id).
 
     The design carries no title (the template adds it), so the same story gives the same image
     when the speaker, the other subjects and the sport in the AI prompt are equal.
     """
+    from app.models.target_fanpages import TargetFanpage
     from app.services import ai_image_reuse
 
     if not isinstance(getattr(job, "id", None), int):
@@ -762,9 +870,23 @@ def speaker_reuse_key(db, job, article, *, mode: str, speaker: str, subjects: li
         source_key = ai_image_reuse.news_source_key(article_id) if article_id else None
     if not source_key:
         return None
+    fp = fanpage
+    if fp is None and db is not None and getattr(job, "fanpage_id", None) is not None and callable(getattr(db, "get", None)):
+        try:
+            fp = db.get(TargetFanpage, job.fanpage_id)
+        except SoftTimeLimitExceeded:
+            raise
+        except Exception:
+            fp = None
+    fmt_key = (
+        local_layout_service.active_format_key(db, fp, format_sport if format_sport is not None else sport)
+        if fp is not None
+        else ""
+    )
+    format_key = f"{SPEAKER_REUSE_FORMAT}:{fmt_key}" if fmt_key else SPEAKER_REUSE_FORMAT
     names = sorted(name.strip().lower() for name in subjects if isinstance(name, str) and name.strip())
     prompt_text = "\n".join((f"speaker:{speaker.strip().lower()}", f"subjects:{'|'.join(names)}", f"sport:{sport}"))
-    return {"source_key": source_key, "format_key": SPEAKER_REUSE_FORMAT, "prompt_text": prompt_text}
+    return {"source_key": source_key, "format_key": format_key, "prompt_text": prompt_text}
 
 
 def reuse_sibling_speaker_design(db, fanpage, job, reuse_key: dict, *, mode: str) -> SpeakerDesignResult | None:
@@ -782,13 +904,28 @@ def reuse_sibling_speaker_design(db, fanpage, job, reuse_key: dict, *, mode: str
         logger.warning("speaker design job=%s could not reuse job %s image: %s", job.id, reusable.job_id, exc)
         return None
     engine = reusable.record.get("engine")
-    ai_image_reuse.remember(job, own_path, engine=engine, qa_checked=bool(reusable.record.get("qa_checked")),
-                            reused_from=reusable, **reuse_key)
+    local_meta = reusable.record.get("local_layout")
+    if isinstance(local_meta, dict) and isinstance(local_meta.get("format"), str):
+        local_layout_service.record_job_analysis(job, local_meta)
+        engine_note = local_layout_service.append_note(
+            ai_image_reuse.reused_note(None, reusable.job_id),
+            local_layout_service.note_from_meta(local_meta),
+        ) or ""
+    else:
+        local_layout_service.clear_job_analysis(job)
+        engine_note = ai_image_reuse.reused_note(None, reusable.job_id)
+    ai_image_reuse.remember(
+        job, own_path, engine=engine, qa_checked=bool(reusable.record.get("qa_checked")),
+        reused_from=reusable,
+        **({"local_layout": local_meta} if isinstance(local_meta, dict) and isinstance(local_meta.get("format"), str) else {}),
+        **reuse_key,
+    )
     logger.info("speaker design job=%s reused the AI image of job %s", job.id, reusable.job_id)
     return SpeakerDesignResult(
         image_bytes=image_bytes,
         engine=engine,
-        engine_note=ai_image_reuse.reused_note(None, reusable.job_id),
+        engine_note=engine_note,
+        local_layout=local_meta if isinstance(local_meta, dict) else None,
     )
 
 
@@ -804,7 +941,10 @@ def remember_speaker_design(db, fanpage, job, result: bytes, reuse_key: dict, *,
     except OSError as exc:
         logger.warning("speaker design job=%s could not keep the AI image for reuse: %s", job.id, exc)
         return
+    local_meta = getattr(result, "local_layout", None)
     ai_image_reuse.remember(
         job, path, engine=getattr(result, "engine", None),
-        qa_checked=qa_enabled(fanpage, qa_mode_for_content_kind(mode)), **reuse_key,
+        qa_checked=qa_enabled(fanpage, qa_mode_for_content_kind(mode)),
+        **({"local_layout": local_meta} if isinstance(local_meta, dict) else {}),
+        **reuse_key,
     )

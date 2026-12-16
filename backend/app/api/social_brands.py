@@ -477,6 +477,7 @@ def _build_brand_summary(
         publish_sleep_start_hour=brand.publish_sleep_start_hour,
         publish_sleep_end_hour=brand.publish_sleep_end_hour,
         template_style=getattr(brand, "template_style", None),
+        image_format_key=getattr(brand, "image_format_key", None),
         niche=niche,
         gptcli_enabled_for_brand=gptcli_enabled_for_brand,
         gptcli_global_enabled=gptcli_global_enabled,

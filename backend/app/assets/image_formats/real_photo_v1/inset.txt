@@ -1,0 +1,37 @@
+Make one photo-based edit and return one finished, realistic editorial sports photo, vertical, aspect ratio 4:5.
+
+The attached images, in this order:
+Image 1: layout built by code, one main person in front and a second person inside a circle behind the shoulder. This is the composition to keep.
+Image 2: original photo of the main person.
+Image 3: original photo of the person in the circle.
+Image 4: three enlarged close-ups side by side (face of the main person; chest of the main person; face of the person in the circle). Use it only to read detail, never as a layout.
+
+KEEP FROM IMAGE 1: position, size, pose and crop of both people, and the circle with its size, place and thin clean white rim. The circle stays behind the head and shoulder of the main person. Do not zoom, move, mirror or re-crop.
+
+TRUTH: keep both real faces exactly as in their own photo: identity, age, expression, gaze, wrinkles, stubble and hair. Never beautify, smooth, slim, restyle, swap or mix them. Take clothing, caps, helmets and sponsor marks from the same photos. If small text is unreadable there, leave it soft instead of inventing words. If an edge or a hand cuts a word, keep it cut at the same place.
+
+DETAIL: the layout is an enlarged small photo and looks soft. Rebuild it as if the same moment had been shot with a professional full-frame camera and a sharp 200 mm lens, focus on the eyes:
+- Face: fine pores, tiny skin lines, real stubble hairs where the photo shows them, single eyebrow hairs and eyelashes, clear iris with a natural catchlight, natural lip texture. Same face, same marks, same age.
+- Hair: separate strands with fine loose hairs at the edge, bright strand highlights against dark gaps.
+- Clothes and caps: first look at what each garment really is (woven fabric, softshell, knitted shirt, race suit) and render exactly that material and the same cleanliness: fine surface, natural folds, straight stitched seams, raised embroidery only where the photo shows it, logos with clean hard edges.
+- Hands, if visible: skin lines, knuckles, nails.
+- Helmet, if visible: clean painted edges and real reflections in the visor.
+- The person in the circle gets exactly the same clarity.
+Read the logos from the close-ups and draw each readable word with correct letters.
+
+LOOK (premium sports-magazine portrait, strong contrast, crisp detail):
+- Light: strong directional light on the faces, with small bright, slightly cool specular highlights on forehead, nose, cheekbone and lips, and real shadow on the other side. Relight only as far as the photo of each person allows; the face shape and expression stay the same.
+- Contrast: deep clean blacks, strong separation between subject and background, rich saturated team colours, never grey or washed out.
+- Skin: visible pores, small marks and natural sheen, like a close press photo at high ISO.
+- Circle: the same strong contrast and colour as the main person, with a darker, softer background behind the head.
+- Fine film grain over the whole photo.
+
+CUT-OUT ERRORS: small pieces of the old background may still stick to the main person in image 1 (a piece of a wall, sign, logo, seat or light beside the head, cap, arm or shoulder). They are not part of the person. Compare with image 2 and remove them. Keep a hand or microphone that image 2 really shows; a championship logo on a microphone becomes plain black foam.
+
+BACKGROUND: keep the real backdrop and its light, softly out of focus. Background people, phones and writing, also inside the circle, are softer and lower in contrast than the two subjects. Do not add anyone. If a championship series logo (Formula 1, MotoGP, WorldSBK, UFC) stands in the backdrop, leave that area as plain backdrop. Keep the bottom 35% calm and simple because a headline covers it later, but not flat black.
+
+LOWER EDGE: the body runs out of the frame naturally. If vertical colour streaks are visible below the torso, they only mark where the body continues: replace them with the same clothing down to the lower edge, without new logos. The invented part carries no number, digit, letter or sign. A number or word that is cut off at the edge of the photo is not completed and not guessed: cover its cut end with a fold of plain fabric.
+
+AVOID (negative prompt): CGI, 3D render, illustration, painting, plastic or wax skin, airbrushed skin, painted or regular pores, drawn-on stubble, hair like wire, white or dark halos, glowing edges, rim light that is not in the photos, neon colours, orange and teal grading, HDR, crunchy over-sharpening, cracked, dirty or worn clothing that is clean in the photo, a different garment material, changed identity, age, expression or gaze, a younger or more beautiful face, extra fingers, added earrings or jewellery, invented patches, logos or words.
+
+Do not add text, headlines, watermarks, page logos or extra frames.

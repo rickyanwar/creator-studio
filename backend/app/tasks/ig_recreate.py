@@ -217,7 +217,9 @@ def recreate_post_for_fanpage(self, post_id: int, fanpage_id: int, radar_decisio
         with open(post.image_local_paths[0], "rb") as f:
             image_bytes = f.read()
         try:
-            niches = (fanpage.radar_niches or []) + (fanpage.mode2_gallery_niches or [])
+            from app.services.local_layout.adapters import fanpage_niches
+
+            niches = fanpage_niches(db, fanpage)
             analysis = analyze_ig_post(
                 image_bytes, 
                 post.original_caption or "", 
@@ -437,6 +439,8 @@ def run_preview_redesign(self, decision_id: int):
             decision.preview_error = f"AI image engines resting until {exc.until.isoformat()} — try again later"[:300]
             db.commit()
             return
+        except SoftTimeLimitExceeded:
+            raise
         except Exception as e:
             from app.services.redesign_pipeline import RedesignResult
             logger.exception("redesign_card crashed in preview")
@@ -696,9 +700,15 @@ def render_ig_recreate(self, job_id: int):
             if effective_engine == 'gflow':
                 logger.info("Treating gflow as chatgpt for redesign_card")
                 
+            from app.database import release_read_tx
+            from app.services.local_layout import adapters as local_layout_adapters, service as local_layout_service
             from app.services.redesign_pipeline import redesign_card
             from app.services.visual_engine import VisualEngineDeferred
             try:
+                ll_sport = local_layout_adapters.ig_sport_for_fanpage(db, fanpage, "")
+                if local_layout_service.local_layout_format(db, fanpage, ll_sport) is not None:
+                    local_layout_service.commit_pending(db)
+                    release_read_tx(db)
                 res = redesign_card(db, post=post, fanpage=fanpage, job=job, decision=decision, pre_analysis=pre_analysis)
             except VisualEngineDeferred as exc:
                 from app.tasks.design_renderer import _defer_job
@@ -708,6 +718,8 @@ def render_ig_recreate(self, job_id: int):
                     exc = VisualEngineDeferred(min(exc.until, deadline), exc.reason)
                 _defer_job(db, job, exc)
                 return
+            except SoftTimeLimitExceeded:
+                raise
             except Exception as e:
                 from app.services.redesign_pipeline import RedesignResult
                 logger.exception("redesign_card crashed")

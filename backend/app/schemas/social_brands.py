@@ -82,6 +82,7 @@ class BrandSummaryOut(BaseModel):
     publish_sleep_start_hour: Optional[int] = None
     publish_sleep_end_hour: Optional[int] = None
     template_style: Optional[str] = None
+    image_format_key: Optional[str] = None
     niche: Optional[str] = None
     gptcli_enabled_for_brand: bool
     gptcli_global_enabled: bool

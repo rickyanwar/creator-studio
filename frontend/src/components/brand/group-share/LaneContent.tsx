@@ -3,8 +3,8 @@
 import { useState, type KeyboardEvent, type ReactNode } from "react";
 import useSWR from "swr";
 import { Icon } from "@iconify/react";
-import { listAiVideoTemplates, listGalleryNiches, listNewsSources, listRadarNiches, listTemplates } from "@/lib/api";
-import type { AiVideoTemplate, FanpageDetail, GroupShareSettings, ModeKey } from "@/lib/types";
+import { getFanpage, listAiVideoTemplates, listGalleryNiches, listImageFormats, listNewsSources, listRadarNiches, listTemplates } from "@/lib/api";
+import type { AiVideoTemplate, FanpageDetail, GroupShareSettings, ImageFormatInfo, ModeKey } from "@/lib/types";
 import { IgTab } from "@/components/fanpages/tabs/IgTab";
 import { NewsTab } from "@/components/fanpages/tabs/NewsTab";
 import { DiscussionTab } from "@/components/fanpages/tabs/DiscussionTab";
@@ -100,8 +100,18 @@ export function LaneContent({ brandId, lane, settings, onSettingsChange, onSave,
   const { data: allTemplates = [] } = useSWR<TemplateRef[]>(`templates-picker-${brandId}`, () =>
     listTemplates(brandId).then((r) => r.data as TemplateRef[])
   );
+  const { data: brandFp } = useSWR<FanpageDetail>(`fanpage-${brandId}`, () =>
+    getFanpage(brandId).then((r) => r.data as FanpageDetail)
+  );
+  const { data: imageFormats = [] } = useSWR<ImageFormatInfo[]>("image-formats", () =>
+    listImageFormats().then((r) => (Array.isArray(r.data) ? r.data : []))
+  );
 
   const { laneId, fp, form, set } = lane;
+  const formatKey = brandFp?.image_format_key ?? fp?.image_format_key ?? null;
+  const formatName = formatKey
+    ? (imageFormats.find((f) => f.key === formatKey)?.name ?? formatKey)
+    : "Current design (default)";
 
   function handleKeyDown(e: KeyboardEvent<HTMLButtonElement>, index: number) {
     if (e.key !== "ArrowRight" && e.key !== "ArrowLeft") return;
@@ -264,7 +274,12 @@ export function LaneContent({ brandId, lane, settings, onSettingsChange, onSave,
 
       <div className="rounded-xl border border-pri/30 bg-pri-soft p-3 flex items-start gap-2 text-xs text-text">
         <Icon icon="solar:info-circle-bold-duotone" width={18} className="text-pri-text shrink-0" aria-hidden="true" />
-        <p>These settings are for group content only. Posts made here never go to the brand page.</p>
+        <div className="space-y-1">
+          <p>These settings are for group content only. Posts made here never go to the brand page.</p>
+          <p className="text-text2">
+            Image format: {formatName} (set by the brand)
+          </p>
+        </div>
       </div>
 
       {lane.error ? (

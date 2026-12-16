@@ -582,7 +582,7 @@ export default function BrandEditPage() {
       delete payload.accent_color; delete payload.accent_secondary_color;
       delete payload.badge_color; delete payload.badge_text_color;
       delete payload.quote_mark_color; delete payload.quote_streak;
-      delete payload.brand_override; delete payload.template_style;
+      delete payload.brand_override; delete payload.template_style; delete payload.image_format_key;
       delete payload.default_news_template_id; delete payload.default_quote_template_id;
       delete payload.default_discussion_template_id;
       await updateFanpage(fanpageId, payload);

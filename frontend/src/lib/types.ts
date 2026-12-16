@@ -84,6 +84,7 @@ export interface Fanpage {
   default_quote_template_id: number | null;
   default_news_template_id: number | null;
   template_style?: "gp" | "highlight" | "classic" | null;
+  image_format_key?: string | null;
   brand_override?: boolean;
   accent_color: string | null;
   accent_secondary_color?: string | null;
@@ -192,6 +193,7 @@ export interface IGSourceRef {
   album_image_indices: number[];
   ig_recreate_enabled: boolean | null;
   chatgpt_edit_prompt?: string | null;
+  minimum_likes?: number | null;
   caption_tone: string | null;
   caption_language: string | null;
   caption_max_length: number | null;
@@ -593,6 +595,7 @@ export interface AppSettings {
   gallery_muse_fallback_hours?: number;
   pro_poster_enabled?: boolean;
   pro_poster_fanpage_ids?: number[];
+  local_layout_enabled?: boolean;
   gallery_labeling_daily_cap?: number;
   gallery_labeling_since?: string | null;
   gallery_labels_today?: number;
@@ -1501,6 +1504,14 @@ export type MediaLibraryItem = {
   url: string;
   created_at: string;
 };
+
+export interface ImageFormatInfo {
+  key: string;
+  name: string;
+  description: string;
+  sports: string[];
+  layouts: string[];
+}
 
 export type EnhanceOptions = {
   languages: string[];

@@ -158,3 +158,33 @@ def test_check_generated_unavailable(mock_file, mock_uri, mock_chat):
     
     assert res.passed is False
     assert res.problems == ("qa_unavailable",)
+
+
+@patch("app.services.visual_qa._vision_chat")
+@patch("app.services.visual_qa._vision_datauri", return_value="data:image/png;base64,xxx")
+@patch("builtins.open", new_callable=mock_open, read_data=b"img")
+def test_check_generated_skips_hero_identity_when_hero_ref_none(mock_file, mock_uri, mock_chat):
+    mock_chat.return_value = '{"identity_hero": false, "identity_inset": null, "source_branding_visible": false}'
+
+    res = check_generated(
+        b"gen",
+        layout="action",
+        hero_ref_path=None,
+        source_branding=("@f1",),
+    )
+
+    assert res.passed is True
+    assert res.problems == ()
+    mock_file.assert_not_called()
+    prompt_text = mock_chat.call_args.args[0][-1]["text"]
+    assert "identity_hero" not in prompt_text
+
+    mock_chat.return_value = '{"source_branding_visible": true}'
+    res_brand = check_generated(
+        b"gen",
+        layout="action",
+        hero_ref_path=None,
+        source_branding=("@f1",),
+    )
+    assert res_brand.passed is False
+    assert "source_branding" in res_brand.problems

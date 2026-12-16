@@ -10,12 +10,17 @@ from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
+from celery.exceptions import SoftTimeLimitExceeded
 from sqlalchemy.orm import Session
 
 from app.config import get_settings
+from app.database import release_read_tx
 from app.models.settings import Settings
 from app.services import speaker_design
 from app.services.gptcli_client import GptcliError
+from app.services.local_layout import adapters as local_layout_adapters, service as local_layout_service
+from app.services.local_layout.echo import is_upload_echo
+from app.services.local_layout.types import LocalLayoutError
 from app.services.pro_poster import art_direction, concept as concept_mod, photos, qa
 from app.services.pro_poster.brief import brief_from_dict, brief_to_dict, build_brief
 from app.services.pro_poster.types import (
@@ -178,6 +183,11 @@ _REUSE_FORMAT = "pro_poster"
 _REUSED_FROM_KEY = "pro_poster_reused_from"  # = ai_image_reuse.PRO_POSTER_REUSED_FROM_KEY
 
 
+def _poster_reuse_format(db: Session, fanpage: Any) -> str:
+    key = local_layout_service.configured_format_key(db, fanpage)
+    return f"{_REUSE_FORMAT}:{key}" if key else _REUSE_FORMAT
+
+
 def _article_id(job: Any, article: Any) -> int | None:
     return getattr(article, "id", None) or getattr(job, "source_article_id", None)
 
@@ -199,8 +209,9 @@ def _reuse_sibling_poster(db: Session, fanpage: Any, job: Any, article: Any) -> 
         analysis.pop(_REUSED_FROM_KEY)
         job.design_analysis_json = analysis
     source_key = ai_image_reuse.news_source_key(article_id)
+    reuse_fmt = _poster_reuse_format(db, fanpage)
     reusable = ai_image_reuse.find_reusable(
-        db, job, source_key=source_key, format_key=_REUSE_FORMAT, prompt_text="",
+        db, job, source_key=source_key, format_key=reuse_fmt, prompt_text="",
         qa_required=qa_enabled(fanpage, "news"),
     )
     if reusable is None:
@@ -218,14 +229,21 @@ def _reuse_sibling_poster(db: Session, fanpage: Any, job: Any, article: Any) -> 
     brief = brief_from_dict(brief_data, job_id=job.id)
     engine = reusable.record.get("engine")
     layout = reusable.record.get("layout") or "hero_solo"
-    job.design_analysis_json = {
+    ll_meta = reusable.record.get("local_layout") or (getattr(source, "design_analysis_json", None) or {}).get("local_layout")
+    new_analysis = {
         **(job.design_analysis_json or {}),
         "pro_poster_brief": brief_to_dict(brief),
         _REUSED_FROM_KEY: reusable.job_id,
     }
+    if isinstance(ll_meta, dict) and isinstance(ll_meta.get("format"), str):
+        new_analysis["local_layout"] = ll_meta
+    else:
+        new_analysis.pop("local_layout", None)
+    job.design_analysis_json = new_analysis
     ai_image_reuse.remember(
-        job, own_path, source_key=source_key, format_key=_REUSE_FORMAT, prompt_text="",
+        job, own_path, source_key=source_key, format_key=reuse_fmt, prompt_text="",
         engine=engine, qa_checked=bool(reusable.record.get("qa_checked")), layout=layout, reused_from=reusable,
+        **({"local_layout": ll_meta} if isinstance(ll_meta, dict) and isinstance(ll_meta.get("format"), str) else {}),
     )
     res = ProPosterResult(
         image=image,
@@ -242,7 +260,8 @@ def _reuse_sibling_poster(db: Session, fanpage: Any, job: Any, article: Any) -> 
 
 
 def _remember_poster(db: Session, fanpage: Any, job: Any, article: Any, image: bytes,
-                     *, engine: str | None, qa_checked: bool, layout: str) -> None:
+                     *, engine: str | None, qa_checked: bool, layout: str,
+                     sport: str | None = None, local_layout: dict[str, Any] | None = None) -> None:
     """Keep the raw AI poster on disk so sibling fanpages can reuse it (edit once)."""
     from app.services import ai_image_reuse
 
@@ -256,9 +275,11 @@ def _remember_poster(db: Session, fanpage: Any, job: Any, article: Any, image: b
     except OSError as exc:
         logger.warning("ProPoster job=%s could not keep the AI image for reuse: %s", job.id, exc)
         return
+    reuse_fmt = _poster_reuse_format(db, fanpage)
     ai_image_reuse.remember(
-        job, path, source_key=ai_image_reuse.news_source_key(article_id), format_key=_REUSE_FORMAT,
+        job, path, source_key=ai_image_reuse.news_source_key(article_id), format_key=reuse_fmt,
         prompt_text="", engine=engine, qa_checked=qa_checked, layout=layout,
+        **({"local_layout": local_layout} if isinstance(local_layout, dict) else {}),
     )
 
 
@@ -304,6 +325,13 @@ def compose_pro_poster(
             analysis["pro_poster_brief"] = brief_to_dict(brief)
             job.design_analysis_json = analysis
 
+    if not dry_run and job:
+        local_layout_service.clear_job_analysis(job)
+    ll_active = not dry_run and local_layout_service.local_layout_format(db, fanpage, brief.event.series) is not None
+    if ll_active:
+        local_layout_service.commit_pending(db)
+        release_read_tx(db)
+
     # 2. Story photo
     story_photo_path: str | None = None
     try:
@@ -316,6 +344,8 @@ def compose_pro_poster(
             target_file = designs_dir / f"pro_poster_story_{getattr(job, 'id', 0)}.{ext}"
             target_file.write_bytes(sp_bytes)
             story_photo_path = str(target_file)
+    except SoftTimeLimitExceeded:
+        raise
     except Exception as exc:
         logger.warning("Failed to fetch story photo for job %s: %s", getattr(job, "id", None), exc)
 
@@ -338,6 +368,9 @@ def compose_pro_poster(
     if selection.hero is None and selection.face_ref is None and not first_photo_errors:
         promoted = promote_secondary(brief)
         if promoted is not None:
+            if ll_active:
+                local_layout_service.commit_pending(db)
+                release_read_tx(db)
             alt = photos.select_photos(db, promoted, story_photo_path=story_photo_path, story=story)
             if alt.hero is not None or alt.face_ref is not None:
                 promoted_from = next(s.name for s in brief.subjects if s.role == "hero")
@@ -354,11 +387,17 @@ def compose_pro_poster(
             else:
                 extra_photo_errors = sum(1 for c in alt.rejected if c.person == "error")
 
+    if ll_active:
+        local_layout_service.commit_pending(db)
+        release_read_tx(db)
+
     concept: PosterConcept | None = None
     try:
         concept = concept_mod.build_concept(
             brief, selection, headline=headline, story_text=story_text
         )
+    except SoftTimeLimitExceeded:
+        raise
     except Exception as exc:
         logger.warning(
             "Failed to build poster concept for job %s: %s",
@@ -403,50 +442,110 @@ def compose_pro_poster(
         prompt=direction.prompt,
         size=direction.size,
     )
+    local_bundle = (
+        local_layout_adapters.prepare_pro_poster_edit(
+            db, fanpage, job, brief, selection,
+            headline=headline, story_text=story_text,
+            story_photo_path=story_photo_path, story=story,
+            promote_fn=promote_secondary,
+        )
+        if promoted_from is None
+        else None
+    )
+    local_edit, local_decision, local_fmt = local_bundle if local_bundle is not None else (None, None, None)
+    if local_edit is not None:
+        req = replace(req, refs=local_edit.refs, prompt=local_edit.prompt, size=local_edit.size)
+
     attempts = 0
     attempt_log: list[dict] = []
     fanpage_id = getattr(fanpage, "id", None) if fanpage else None
 
     # Let VisualEngineDeferred propagate to caller
     try:
-        gen_res = generate_ex(db, req, fanpage_id=fanpage_id)
-    except NoAllowedEngine:
-        # No engine could run (ChatGPT and Codex both unavailable), so nothing
-        # was generated. attempts=0 lets the caller fall back to the regular speaker design.
-        res = ProPosterResult(
-            image=None,
-            brief=brief,
-            selection=selection,
-            direction=direction,
-            qa=None,
-            engine=None,
-            attempts=0,
-            fallback_reason="engine: chatgpt not available",
-            attempt_log=(),
-        )
-        _log_job_summary(job, res)
-        return res
-    except (VisualEngineError, GptcliError) as exc:
-        kind = getattr(exc, "kind", None) or getattr(exc, "type", "error")
-        res = ProPosterResult(
-            image=None,
-            brief=brief,
-            selection=selection,
-            direction=direction,
-            qa=None,
-            engine=None,
-            attempts=1,
-            fallback_reason=f"engine: {kind}",
-            attempt_log=(),
-        )
-        _log_job_summary(job, res)
-        return res
+        try:
+            gen_res = generate_ex(db, req, fanpage_id=fanpage_id)
+        except NoAllowedEngine:
+            # No engine could run (ChatGPT and Codex both unavailable), so nothing
+            # was generated. attempts=0 lets the caller fall back to the regular speaker design.
+            res = ProPosterResult(
+                image=None,
+                brief=brief,
+                selection=selection,
+                direction=direction,
+                qa=None,
+                engine=None,
+                attempts=0,
+                fallback_reason="engine: chatgpt not available",
+                attempt_log=(),
+            )
+            _log_job_summary(job, res)
+            return res
+        except (VisualEngineError, GptcliError) as exc:
+            kind = getattr(exc, "kind", None) or getattr(exc, "type", "error")
+            res = ProPosterResult(
+                image=None,
+                brief=brief,
+                selection=selection,
+                direction=direction,
+                qa=None,
+                engine=None,
+                attempts=1,
+                fallback_reason=f"engine: {kind}",
+                attempt_log=(),
+            )
+            _log_job_summary(job, res)
+            return res
 
-    attempts = 1
-    current_engine = gen_res.engine
-    image = speaker_design._finish(gen_res.image)
+        attempts = 1
+        current_engine = gen_res.engine
+        if local_edit is not None and local_fmt is not None:
+            try:
+                image = local_layout_service.finalize(gen_res.image, local_edit, local_fmt)
+            except LocalLayoutError as exc:
+                msg = str(exc)
+                fallback = (
+                    "engine: returned an uploaded image"
+                    if "uploaded image" in msg
+                    else f"local_layout: {msg}"
+                )
+                res = ProPosterResult(
+                    image=None,
+                    brief=brief,
+                    selection=selection,
+                    direction=direction,
+                    qa=None,
+                    engine=current_engine,
+                    attempts=1,
+                    fallback_reason=fallback,
+                    attempt_log=(),
+                )
+                _log_job_summary(job, res)
+                return res
+        else:
+            if is_upload_echo(gen_res.image, req.refs):
+                res = ProPosterResult(
+                    image=None,
+                    brief=brief,
+                    selection=selection,
+                    direction=direction,
+                    qa=None,
+                    engine=current_engine,
+                    attempts=1,
+                    fallback_reason="engine: returned an uploaded image",
+                    attempt_log=(),
+                )
+                _log_job_summary(job, res)
+                return res
+            image = speaker_design._finish(gen_res.image)
+    finally:
+        local_layout_service.cleanup(local_edit)
+
     if qa_enabled(fanpage, "news"):
-        hero_bytes = _read_hero_ref_bytes(selection)
+        hero_bytes = (
+            None
+            if (local_edit is not None and local_edit.kind == "single_vehicle")
+            else _read_hero_ref_bytes(selection)
+        )
         qa_res = qa.check_safety(
             image,
             brief,
@@ -475,6 +574,14 @@ def compose_pro_poster(
         _log_job_summary(job, res)
         return res
 
+    local_meta = (
+        local_layout_service.metadata(local_decision, local_edit)
+        if (local_edit is not None and local_decision is not None)
+        else None
+    )
+    if not dry_run and job and local_meta is not None:
+        local_layout_service.record_job_analysis(job, local_meta)
+
     res = ProPosterResult(
         image=image,
         brief=brief,
@@ -487,7 +594,10 @@ def compose_pro_poster(
         attempt_log=tuple(attempt_log),
     )
     if not dry_run and job and image:
-        _remember_poster(db, fanpage, job, article, image, engine=current_engine,
-                         qa_checked=qa_res is not None, layout=direction.layout)
+        _remember_poster(
+            db, fanpage, job, article, image, engine=current_engine,
+            qa_checked=qa_res is not None, layout=direction.layout,
+            sport=brief.event.series, local_layout=local_meta,
+        )
     _log_job_summary(job, res)
     return res

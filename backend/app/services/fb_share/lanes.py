@@ -83,7 +83,7 @@ LOOK_FIELDS = frozenset({
     "accent_color", "template_style", "brand_override", "accent_secondary_color", "badge_color",
     "badge_text_color", "quote_mark_color", "quote_streak",
     "ig_recreate_quote_template_id", "ig_recreate_news_template_id", "ig_recreate_split_template_id",
-    "design_expand", "fb_visual_engine",
+    "design_expand", "fb_visual_engine", "image_format_key",
     # news captions and badges
     "mode2_caption_tone", "mode2_caption_language", "mode2_caption_max_length",
     "mode2_caption_hashtag_count", "mode2_caption_cta_text", "mode2_caption_custom_prompt",

@@ -134,6 +134,7 @@ class Settings(Base):
     news_copy_chatgpt_token_encrypted = Column(String(512), nullable=True)
     pro_poster_enabled = Column(Boolean, default=False, nullable=False, server_default="false")
     pro_poster_fanpage_ids = Column(JSON, default=list, nullable=False, server_default="[]")
+    local_layout_enabled = Column(Boolean, default=False, nullable=False, server_default="false")
     # Argon prompt polish (Mode 8): gemini-web-serve on the VPS host (Gemini web cookie client via the phone proxy).
     prompt_polish_base_url = Column(String(256), default="http://172.17.0.1:8098", nullable=False, server_default="http://172.17.0.1:8098")
     prompt_polish_token_encrypted = Column(String(512), nullable=True)

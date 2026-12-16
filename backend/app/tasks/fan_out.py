@@ -12,6 +12,57 @@ from app.database import SessionLocal
 # themselves don't form a predictable, obviously-formulaic pattern.
 _FANPAGE_STAGGER_MIN = 60
 _FANPAGE_STAGGER_MAX = 1500
+_RELEASE_LOCK_TTL_SECONDS = 26 * 3600
+_RELEASE_MAX_POSTS_PER_LINK = 5
+_RELEASE_LOOKBACK_HOURS = 24
+
+
+def _redis():
+    import redis
+    from app.config import get_settings
+
+    return redis.from_url(get_settings().redis_url, decode_responses=True, socket_connect_timeout=0.5, socket_timeout=0.5)
+
+
+def _release_lock_key(post_id: int, fanpage_id: int) -> str:
+    return f"fan_out:liked_release:{post_id}:{fanpage_id}"
+
+
+def _claim_release_lock(r, post_id: int, fanpage_id: int) -> tuple[bool, bool]:
+    """Claim per-(post, fanpage) dispatch lock. Returns (claimed, redis_ok)."""
+    if r is None:
+        return False, False
+    key = _release_lock_key(post_id, fanpage_id)
+    try:
+        return bool(r.set(key, "1", nx=True, ex=_RELEASE_LOCK_TTL_SECONDS)), True
+    except Exception as exc:
+        logger.warning("Redis unavailable for release lock %s: %s", key, exc)
+        return False, False
+
+
+def _release_claim(r, post_id: int, fanpage_id: int) -> None:
+    if r is not None:
+        try:
+            r.delete(_release_lock_key(post_id, fanpage_id))
+        except Exception:
+            pass
+
+
+def _passes_minimum_likes(post, link) -> bool:
+    min_likes = getattr(link, "minimum_likes", None)
+    if min_likes is None:
+        return True
+    have_likes = getattr(post, "latest_like_count", None)
+    if have_likes is None or have_likes < min_likes:
+        logger.info(
+            "Post %d: fanpage %d waiting for likes (have %s, need %d)",
+            post.id,
+            link.fanpage_id,
+            "unknown" if have_likes is None else have_likes,
+            min_likes,
+        )
+        return False
+    return True
 
 
 def _fanpage_stagger(slot: int) -> int:
@@ -38,6 +89,9 @@ def fanout_link(db, post, link, countdown: int, radar_decision_id: int | None = 
         post_id=post.id, fanpage_id=link.fanpage_id
     ).first()
     if existing:
+        return False
+
+    if not _passes_minimum_likes(post, link):
         return False
 
     # Mode 3: classify the IG post image and rebuild it on a quote/news
@@ -107,6 +161,35 @@ def fanout_link(db, post, link, countdown: int, radar_decision_id: int | None = 
 logger = logging.getLogger(__name__)
 
 
+def _dispatch_thresholded_link(db, post, link, stagger: int, redis_state: dict) -> bool:
+    if not _passes_minimum_likes(post, link) or redis_state["down"]:
+        return False
+    if redis_state["client"] is None:
+        try:
+            redis_state["client"] = _redis()
+        except Exception as exc:
+            logger.warning("Redis unavailable for fan_out post %d: %s", post.id, exc)
+            redis_state["down"] = True
+            return False
+    r = redis_state["client"]
+    claimed, redis_ok = _claim_release_lock(r, post.id, link.fanpage_id)
+    if not redis_ok:
+        redis_state["down"] = True
+        return False
+    if not claimed:
+        logger.info("Post %d: skipping fanpage %d — release lock already claimed", post.id, link.fanpage_id)
+        return False
+    dispatched = False
+    try:
+        dispatched = fanout_link(db, post, link, countdown=stagger)
+        if dispatched:
+            db.commit()
+        return dispatched
+    finally:
+        if not dispatched:
+            _release_claim(r, post.id, link.fanpage_id)
+
+
 @celery_app.task(name="app.tasks.fan_out.create_fanout_jobs", bind=True, max_retries=2)
 def create_fanout_jobs(self, post_id: int):
     """Find all active fanpages sourcing this post's IG account and create PublishJobs."""
@@ -120,8 +203,6 @@ def create_fanout_jobs(self, post_id: int):
         post = db.query(Post).filter_by(id=post_id).first()
         if not post:
             return
-
-        # Find active fanpages that subscribe to this IG source
         fanpage_links = (
             db.query(FanpageSource)
             .join(TargetFanpage, TargetFanpage.id == FanpageSource.fanpage_id)
@@ -133,32 +214,26 @@ def create_fanout_jobs(self, post_id: int):
             )
             .all()
         )
-
         created = 0
-        slot = 0  # stagger slot index for fanpages sharing this source
+        slot = 0
+        redis_state: dict = {"client": None, "down": False}
         for link in fanpage_links:
-            # Skip viral_only links; they wait for radar dispatcher.
             if getattr(link, "trigger", "every_post") == "viral_only":
-                logger.info(
-                    "Post %d: skipping fanpage %d — link trigger is viral_only",
-                    post_id, link.fanpage_id,
-                )
+                logger.info("Post %d: skipping fanpage %d — link trigger is viral_only", post_id, link.fanpage_id)
                 continue
-
             stagger = _fanpage_stagger(slot)
-            if fanout_link(db, post, link, countdown=stagger):
-                # When fanout_link returns True, we might have created a PublishJob
-                # (if Mode 1). We should commit here inside the loop for the newly created job
-                # to be persisted immediately, just like the old code.
-                db.commit()
+            if getattr(link, "minimum_likes", None) is None:
+                if fanout_link(db, post, link, countdown=stagger):
+                    db.commit()
+                    created += 1
+                    slot += 1
+            elif _dispatch_thresholded_link(db, post, link, stagger, redis_state):
                 created += 1
                 slot += 1
 
         post.status = PostStatus.pending_fanout
         db.commit()
-
         logger.info("Post %d: created %d publish jobs for %d fanpages", post_id, created, len(fanpage_links))
-
     except Exception as exc:
         db.rollback()
         logger.error("Fan-out error for post %d: %s", post_id, exc, exc_info=True)
@@ -199,5 +274,112 @@ def recover_stuck_posts():
         if stuck_ids:
             logger.warning("Recovery: found %d stuck stored posts — fan-out re-queued", len(stuck_ids))
 
+    finally:
+        db.close()
+
+
+def _eligible_liked_links(db):
+    from sqlalchemy import or_
+    from app.models.fanpage_sources import FanpageSource
+    from app.models.target_fanpages import TargetFanpage
+    from app.services.social_project_eligibility import project_can_generate
+
+    return db.query(FanpageSource).join(TargetFanpage, TargetFanpage.id == FanpageSource.fanpage_id).filter(
+        FanpageSource.is_active == True,
+        FanpageSource.minimum_likes.isnot(None),
+        or_(FanpageSource.trigger.is_(None), FanpageSource.trigger != "viral_only"),
+        TargetFanpage.is_active == True,
+        TargetFanpage.mode1_ig_repost_enabled == True,
+        project_can_generate(),
+    ).all()
+
+
+def _candidate_liked_posts(db, link, cutoff):
+    from sqlalchemy import exists, func
+    from app.models.posts import Post, PostStatus
+    from app.models.publish_jobs import PublishJob
+
+    post_time = func.coalesce(Post.taken_at, Post.crawled_at)
+    has_job = exists().where(
+        PublishJob.post_id == Post.id,
+        PublishJob.fanpage_id == link.fanpage_id,
+    )
+    return db.query(Post).filter(
+        Post.ig_source_id == link.ig_source_id,
+        Post.latest_like_count.isnot(None),
+        Post.latest_like_count >= link.minimum_likes,
+        post_time >= cutoff,
+        Post.status.in_([PostStatus.stored, PostStatus.pending_fanout, PostStatus.done]),
+        Post.image_local_paths != "{}",
+        ~has_job,
+    ).order_by(post_time.desc(), Post.id.desc()).limit(_RELEASE_MAX_POSTS_PER_LINK * 10).all()
+
+
+def _release_link_posts(db, r, link, cutoff, slot: int) -> tuple[int, int, bool]:
+    released = 0
+    attempts = 0
+    for post in _candidate_liked_posts(db, link, cutoff):
+        if not post.image_local_paths:
+            continue
+        key = _release_lock_key(post.id, link.fanpage_id)
+        try:
+            acquired = bool(r.set(key, "1", nx=True, ex=_RELEASE_LOCK_TTL_SECONDS))
+        except Exception as exc:
+            logger.warning("Redis unavailable for release lock %s: %s", key, exc)
+            return released, slot, False
+        if not acquired:
+            continue
+
+        attempts += 1
+        dispatched = False
+        try:
+            dispatched = fanout_link(db, post, link, countdown=_fanpage_stagger(slot))
+            if dispatched:
+                db.commit()
+                released += 1
+                slot += 1
+        except Exception:
+            db.rollback()
+            logger.error(
+                "Error releasing liked post %d for fanpage %d",
+                post.id, link.fanpage_id, exc_info=True,
+            )
+        finally:
+            if not dispatched:
+                _release_claim(r, post.id, link.fanpage_id)
+
+        if attempts >= _RELEASE_MAX_POSTS_PER_LINK:
+            break
+    return released, slot, True
+
+
+@celery_app.task(name="app.tasks.fan_out.release_liked_posts")
+def release_liked_posts():
+    """Release Mode 1/3 posts once their latest_like_count reaches minimum_likes."""
+    db = SessionLocal()
+    try:
+        links = _eligible_liked_links(db)
+        if not links:
+            return
+        try:
+            r = _redis()
+        except Exception as exc:
+            logger.warning("Redis unavailable for release_liked_posts: %s", exc)
+            return
+        if r is None:
+            logger.warning("Redis unavailable for release_liked_posts")
+            return
+
+        cutoff = datetime.now(timezone.utc).replace(tzinfo=None) - timedelta(hours=_RELEASE_LOOKBACK_HOURS)
+        released = 0
+        slot = 0
+        for link in links:
+            link_released, slot, redis_ok = _release_link_posts(db, r, link, cutoff, slot)
+            released += link_released
+            if not redis_ok:
+                return
+
+        if released:
+            logger.info("Released %d liked posts across %d thresholded links", released, len(links))
     finally:
         db.close()

@@ -322,6 +322,13 @@ def _try_radar_ingest(db, source, medias):
         logger.error("Error cross-ingesting to Radar for @%s: %s", source.ig_username, exc, exc_info=True)
 
 
+def _extract_like_count(media) -> int | None:
+    raw = getattr(media, "like_count", None)
+    if isinstance(raw, bool) or not isinstance(raw, int):
+        return None
+    return raw if raw >= 0 else None
+
+
 def _ingest_mode1_medias(db, source, medias) -> None:
     from app.models.posts import Post, MediaType, PostStatus
 
@@ -329,12 +336,19 @@ def _ingest_mode1_medias(db, source, medias) -> None:
     from app.models.settings import Settings as DBSettings
     db_settings = db.query(DBSettings).filter_by(id=1).first()
     max_age_days = db_settings.max_post_age_days if db_settings and db_settings.max_post_age_days else settings.max_post_age_days
-    cutoff = datetime.now(timezone.utc) - timedelta(days=max_age_days)
+    now_utc = datetime.now(timezone.utc)
+    now_naive = now_utc.replace(tzinfo=None)
+    cutoff = now_utc - timedelta(days=max_age_days)
     for media in medias:
         ig_media_id = str(media.pk)
+        like_count = _extract_like_count(media)
 
-        # Skip already-seen posts
-        if db.query(Post).filter_by(ig_media_id=ig_media_id).first():
+        # Refresh like counts on already-seen posts; None never overwrites a known count.
+        existing = db.query(Post).filter_by(ig_media_id=ig_media_id).first()
+        if existing:
+            if like_count is not None:
+                existing.latest_like_count = like_count
+                existing.likes_checked_at = now_naive
             continue
 
         # Skip posts older than max_post_age_days
@@ -372,6 +386,8 @@ def _ingest_mode1_medias(db, source, medias) -> None:
             media_type=media_type_enum,
             original_caption=str(caption_raw),
             taken_at=media.taken_at,
+            latest_like_count=like_count,
+            likes_checked_at=now_naive if like_count is not None else None,
             status=PostStatus.crawled,
         )
         db.add(post)

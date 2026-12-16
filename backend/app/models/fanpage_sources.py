@@ -19,6 +19,7 @@ class FanpageSource(Base):
     # Per-source override of recreate engine: 'template' | 'chatgpt' | NULL
     visual_engine_override = Column(String(16), nullable=True)
     chatgpt_edit_prompt = Column(Text, nullable=True)  # owner prompt: ChatGPT edits the original IG photo (format chatgpt)
+    minimum_likes = Column(Integer, nullable=True)
     trigger = Column(String(16), default="every_post", nullable=False, server_default="every_post")
     created_at = Column(DateTime, server_default=func.now(), nullable=False)
 

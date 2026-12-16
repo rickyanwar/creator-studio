@@ -245,6 +245,12 @@ celery_app.conf.beat_schedule = {
         "task": "app.tasks.fan_out.recover_stuck_posts",
         "schedule": 900,  # every 15 minutes
     },
+    # Release Mode 1/3 posts waiting on per-source minimum_likes
+    "release-liked-posts": {
+        "task": "app.tasks.fan_out.release_liked_posts",
+        "schedule": 600,
+        "options": {"expires": 590},
+    },
     # Recovery: re-publish pending_publish jobs whose fanpage was switched to
     # auto AFTER the card had already rendered — a publish-mode change never
     # applies retroactively otherwise (see publisher.recover_stuck_auto_publishes)

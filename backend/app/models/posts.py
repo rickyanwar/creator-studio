@@ -40,6 +40,8 @@ class Post(Base):
 
     taken_at = Column(DateTime, nullable=True)    # when IG post was published
     crawled_at = Column(DateTime, server_default=func.now(), nullable=False)
+    latest_like_count = Column(Integer, nullable=True)
+    likes_checked_at = Column(DateTime, nullable=True)
     cleanup_at = Column(DateTime, nullable=True)  # set after all jobs published
     updated_at = Column(DateTime, server_default=func.now(), onupdate=func.now(), nullable=False)
 

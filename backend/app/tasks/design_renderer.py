@@ -25,6 +25,7 @@ from sqlalchemy.orm import Session
 
 import httpx
 
+from celery.exceptions import SoftTimeLimitExceeded
 from app.tasks.celery_app import celery_app
 from app.database import SessionLocal, release_read_tx
 from app.config import get_settings
@@ -175,7 +176,7 @@ def _is_likely_speaker_person(db, name: str) -> bool:
     return False
 
 
-def _maybe_compose_speaker_design(db, fanpage, job, article, *, mode: str, force: bool = False) -> bytes | None:
+def _maybe_compose_speaker_design(db, fanpage, job, article, *, mode: str, force: bool = False, idea: Any = None) -> bytes | None:
     """Return a speaker-led image when requested by a source or the News toggle."""
     if not force and (mode != "news" or getattr(fanpage, "news_visual_engine", "off") != "chatgpt"):
         return None
@@ -187,6 +188,8 @@ def _maybe_compose_speaker_design(db, fanpage, job, article, *, mode: str, force
     )
 
     niche = (fanpage.mode2_gallery_niches or [None])[0] or fanpage.name
+    niche_lower = niche.lower()
+    sport = "MotoGP" if any(term in niche_lower for term in ("motogp", "motorsport", "motorcycle", "bike")) else niche
     article_title = getattr(article, "scraped_title", "") or ""
     title = job.design_title or article_title
     speaker = _name_badge(job.design_subtitle)
@@ -199,6 +202,9 @@ def _maybe_compose_speaker_design(db, fanpage, job, article, *, mode: str, force
     extraction_title = " — ".join(
         part for part in (job.design_subtitle, getattr(article, "scraped_title", None), title) if part
     ) or title
+    from app.services.local_layout import service as local_layout_service
+    if local_layout_service.local_layout_format(db, fanpage, sport) is not None:
+        local_layout_service.commit_pending(db)
     release_read_tx(db)
     primary, secondary = extract_two_subjects(extraction_title, niche)
     if not speaker:
@@ -226,13 +232,14 @@ def _maybe_compose_speaker_design(db, fanpage, job, article, *, mode: str, force
         or getattr(job, "created_at", None)
         or datetime.now(timezone.utc).replace(tzinfo=None)
     )
-    niche_lower = niche.lower()
-    sport = "MotoGP" if any(term in niche_lower for term in ("motogp", "motorsport", "motorcycle", "bike")) else niche
 
     # Edit once: a sibling fanpage (brand / group lane / same profile) already made this design.
     # The key never holds the fanpage-name fallback: a brand and its lane have different names.
     key_sport = sport if (fanpage.mode2_gallery_niches or [None])[0] else ""
-    reuse_key = speaker_reuse_key(db, job, article, mode=mode, speaker=speaker, subjects=subjects, sport=key_sport)
+    reuse_key = speaker_reuse_key(
+        db, job, article, mode=mode, speaker=speaker, subjects=subjects, sport=key_sport,
+        fanpage=fanpage, format_sport=sport,
+    )
     if reuse_key:
         reused = reuse_sibling_speaker_design(db, fanpage, job, reuse_key, mode=mode)
         if reused is not None:
@@ -259,10 +266,41 @@ def _maybe_compose_speaker_design(db, fanpage, job, article, *, mode: str, force
                 p.write_bytes(photo_bytes)
                 story_photo_path = str(p)
                 story_photo_desc = describe_story_photo(photo_bytes, article_title)
+        except SoftTimeLimitExceeded:
+            raise
         except Exception as exc:
             logger.info("Story photo inset preparation failed: %s", exc)
             story_photo_path = None
             story_photo_desc = None
+
+    if mode == "facebook" and idea is None and getattr(job, "source_gallery_image_id", None) is not None:
+        try:
+            from app.models.facebook_photo_ideas import FacebookPhotoIdea
+
+            idea = (
+                db.query(FacebookPhotoIdea)
+                .filter_by(gallery_image_id=job.source_gallery_image_id, fanpage_id=job.fanpage_id)
+                .order_by(FacebookPhotoIdea.created_at.desc(), FacebookPhotoIdea.id.desc())
+                .first()
+            )
+        except SoftTimeLimitExceeded:
+            raise
+        except Exception:
+            idea = None
+    source_image_path = (
+        getattr(idea, "image_local_path", None)
+        if (mode == "facebook" and idea is not None)
+        else None
+    )
+    source_text = "\n".join(
+        p.strip()
+        for p in (
+            getattr(job, "design_title", None),
+            getattr(job, "design_caption", None),
+            getattr(job, "ai_generated_caption", None),
+        )
+        if isinstance(p, str) and p.strip()
+    )
 
     try:
         release_read_tx(db)
@@ -277,6 +315,9 @@ def _maybe_compose_speaker_design(db, fanpage, job, article, *, mode: str, force
             story_photo_path=story_photo_path,
             story_photo_desc=story_photo_desc,
             content_kind=mode,
+            source_image_path=source_image_path,
+            source_text=source_text,
+            job=job,
         )
         if res and reuse_key:
             remember_speaker_design(db, fanpage, job, res, reuse_key, mode=mode)
@@ -671,6 +712,10 @@ def render_design(self, job_id: int):
                     if reused_from:
                         from app.services.ai_image_reuse import reused_note
                         note_text = reused_note("pro poster", reused_from)
+                    ll_meta = (job.design_analysis_json or {}).get("local_layout")
+                    if isinstance(ll_meta, dict) and isinstance(ll_meta.get("format"), str):
+                        from app.services.local_layout.service import append_note, note_from_meta
+                        note_text = append_note(note_text, note_from_meta(ll_meta)) or ""
                     pro_poster_engine_note = note_text[:200]
                     pro_poster_label = pp_res.brief.badge_label
                     db.commit()
@@ -699,6 +744,8 @@ def render_design(self, job_id: int):
             except VisualEngineDeferred as exc:
                 _defer_job(db, job, exc)
                 return
+            except SoftTimeLimitExceeded:
+                raise
             except Exception as exc:
                 db.rollback()
                 logger.exception("Pro poster compose failed for job %d, continuing: %s", job_id, exc)
@@ -807,6 +854,18 @@ def render_design(self, job_id: int):
             from app.tasks.publisher import publish_job
             publish_job.delay(job.id)
 
+    except SoftTimeLimitExceeded:
+        db.rollback()
+        try:
+            from app.models.publish_jobs import PublishJob, PublishJobStatus
+            job = db.query(PublishJob).filter_by(id=job_id).first()
+            if job and job.status == PublishJobStatus.rendering:
+                job.status = PublishJobStatus.pending_design
+                job.last_error = "time limit"
+                db.commit()
+        except Exception:
+            db.rollback()
+        raise
     except Exception as exc:
         from celery.exceptions import Retry, MaxRetriesExceededError
         if isinstance(exc, (Retry, MaxRetriesExceededError)):
@@ -1712,6 +1771,18 @@ def render_facebook_photo(self, job_id: int):
             from app.tasks.publisher import publish_job
             publish_job.delay(job.id)
 
+    except SoftTimeLimitExceeded:
+        db.rollback()
+        try:
+            from app.models.publish_jobs import PublishJob, PublishJobStatus
+            job = db.query(PublishJob).filter_by(id=job_id).first()
+            if job and job.status == PublishJobStatus.rendering:
+                job.status = PublishJobStatus.pending_design
+                job.last_error = "time limit"
+                db.commit()
+        except Exception:
+            db.rollback()
+        raise
     except Exception as exc:
         from celery.exceptions import Retry, MaxRetriesExceededError
         if isinstance(exc, (Retry, MaxRetriesExceededError)):

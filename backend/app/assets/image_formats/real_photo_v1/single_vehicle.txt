@@ -1,0 +1,22 @@
+Make one photo-based edit and return one finished, realistic editorial sports photo, vertical, aspect ratio 4:5.
+
+The attached images, in this order:
+Image 1: layout built by code from one photo of a {vehicle}. This is the composition to keep.
+Image 2: that original photo.
+Image 3: two enlarged close-ups side by side (upper part; lower part). Use it only to read detail, never as a layout.
+
+KEEP FROM IMAGE 1: the position, size, lean and direction of the {vehicle}. Do not zoom, move, mirror, straighten or re-crop it. Keep the same small space above it.
+
+TRUTH: take helmet, gestures, suit, race number, livery and sponsor marks from image 2. Never change the race number or its shape. If the car or bike shows no readable number in its photo, the result shows none either; never place one. If small text is unreadable in the original, leave it soft instead of inventing words.
+
+FINISH THE BACKGROUND: replace any blurred filler with the real scene of the photo: continue the track surface, kerb and surroundings in the same direction, with the same motion blur, light and perspective. Keep the bottom 35% calm and simple because a headline covers it later, but not flat and not black.
+
+CROPPED PARTS: if the lower edge of the frame cuts the {vehicle}, keep exactly that crop. Do not complete a wheel, do not shrink the {vehicle}, do not add ground below it. In that case there is no filler to replace; only sharpen the photo.
+
+{vehicle_block}
+
+BLEND: deep clean blacks, rich true colours, one consistent natural light, a natural contact shadow, fine film grain, no visible line where the original photo ended.
+
+AVOID (negative prompt): CGI, 3D render, video game, illustration, toy or scale-model look, glossy plastic surfaces, perfectly clean or perfectly symmetric parts, even sharpness everywhere, halos, neon colours, orange and teal grading, HDR, crunchy over-sharpening, smeared or repeating texture, changed shape, lean or proportions, invented parts, melted or merged mechanics, bent or oval wheels, floating tires, a wrong, mirrored or restyled race number, invented or garbled sponsor words.
+
+Do not add text, headlines, watermarks, page logos, frames, people or vehicles. If a championship series logo (Formula 1, MotoGP, WorldSBK, UFC) stands in the background, leave that area as plain background.

@@ -49,10 +49,18 @@ def parse_qa_json(raw: str) -> dict[str, Any]:
         raise ValueError("QA response is not a JSON object")
     return data
 
-def evaluate(qa_dict: dict, layout: str, ocr_mismatch: str | None, inset_modes: tuple[str, ...] = (), whatif_target_team: str | None = None) -> tuple[bool, tuple[str, ...]]:
+def evaluate(
+    qa_dict: dict,
+    layout: str,
+    ocr_mismatch: str | None,
+    inset_modes: tuple[str, ...] = (),
+    whatif_target_team: str | None = None,
+    *,
+    check_hero_identity: bool = True,
+) -> tuple[bool, tuple[str, ...]]:
     problems = []
-    
-    if qa_dict.get("identity_hero") is False:
+
+    if check_hero_identity and qa_dict.get("identity_hero") is False:
         problems.append("identity_changed")
         
     if whatif_target_team:
@@ -84,7 +92,7 @@ def check_generated(
     image_bytes: bytes,
     *,
     layout: str,
-    hero_ref_path: str,
+    hero_ref_path: str | None = None,
     inset_ref_paths: tuple[str, ...] = (),
     inset_modes: tuple[str, ...] = (),
     expected_lines: tuple[str, ...] = (),
@@ -93,8 +101,14 @@ def check_generated(
     whatif_target_team: str | None = None
 ) -> QAResult:
     try:
+        has_refs = bool(hero_ref_path or inset_ref_paths)
+        intro = (
+            f"This is a generated image for a '{layout}' layout. Evaluate it against the reference images."
+            if has_refs
+            else f"This is a generated image for a '{layout}' layout. Evaluate the image."
+        )
         content = [
-            {"type": "text", "text": f"This is a generated image for a '{layout}' layout. Evaluate it against the reference images."}
+            {"type": "text", "text": intro}
         ]
         
         content.append({
@@ -102,13 +116,14 @@ def check_generated(
             "image_url": {"url": _vision_datauri(image_bytes)}
         })
         
-        with open(hero_ref_path, "rb") as f:
-            hero_bytes = f.read()
-        content.append({"type": "text", "text": "Reference image for HERO (person/car):"})
-        content.append({
-            "type": "image_url",
-            "image_url": {"url": _vision_datauri(hero_bytes)}
-        })
+        if hero_ref_path:
+            with open(hero_ref_path, "rb") as f:
+                hero_bytes = f.read()
+            content.append({"type": "text", "text": "Reference image for HERO (person/car):"})
+            content.append({
+                "type": "image_url",
+                "image_url": {"url": _vision_datauri(hero_bytes)}
+            })
 
         for i, ref in enumerate(inset_ref_paths):
             with open(ref, "rb") as f:
@@ -131,14 +146,18 @@ def check_generated(
             if inset_modes and any(m in ('asset', 'imagined') for m in inset_modes):
                 inset_shows_hero_line = f'\n- "inset_shows_hero": bool (does the inset image show the hero person?)'
 
+        hero_line = (
+            '\n- "identity_hero": bool (is the main person/subject the exact same real person as in the HERO reference?)'
+            if hero_ref_path else ""
+        )
+        hero_example = '\n    "identity_hero": true,' if hero_ref_path else ""
+
         prompt = f"""
-Return STRICT JSON ONLY, no markdown formatting. The JSON must have these exact keys:
-- "identity_hero": bool (is the main person/subject the exact same real person as in the HERO reference?)
+Return STRICT JSON ONLY, no markdown formatting. The JSON must have these exact keys:{hero_line}
 - "identity_inset": bool or null (if there is a real person inset, are they the exact same real person as in the INSET reference? null if no inset){whatif_clause}{plain_suit_line}{inset_shows_hero_line}
 - "source_branding_visible": bool (Does the image contain the source account's logo/watermark/branding, e.g. {branding_str}, or any other watermark/overlay?)
 
-{{
-    "identity_hero": true,
+{{{hero_example}
     "identity_inset": null,
     "source_branding_visible": false
 }}
@@ -162,7 +181,14 @@ Return STRICT JSON ONLY, no markdown formatting. The JSON must have these exact 
             ocr_text = _vision_chat(ocr_content, max_tokens=800, temperature=0, context="visual_qa_ocr")
             ocr_mismatch = radio_text_matches(ocr_text, expected_header, expected_lines)
             
-        passed, problems = evaluate(qa_dict, layout, ocr_mismatch, inset_modes, whatif_target_team)
+        passed, problems = evaluate(
+            qa_dict,
+            layout,
+            ocr_mismatch,
+            inset_modes,
+            whatif_target_team,
+            check_hero_identity=hero_ref_path is not None,
+        )
         return QAResult(passed=passed, problems=problems, scores=qa_dict, ocr_text=ocr_text)
         
     except Exception as e:

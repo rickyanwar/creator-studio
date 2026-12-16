@@ -18,6 +18,7 @@ import { GalleryLabelsSettingsCard } from "@/components/settings/GalleryLabelsSe
 import { AiImageEngineSettingsCard } from "@/components/settings/AiImageEngineSettingsCard";
 import { PromptPolishSettingsCard } from "@/components/settings/PromptPolishSettingsCard";
 import { ProPosterSettingsCard } from "@/components/settings/ProPosterSettingsCard";
+import { LocalLayoutSettingsCard } from "@/components/settings/LocalLayoutSettingsCard";
 import { F1DriversSettings } from "@/components/settings/F1DriversSettings";
 import { DevicesSettingsCard } from "@/components/settings/DevicesSettingsCard";
 import type { AppSettings } from "@/lib/types";
@@ -600,6 +601,7 @@ export default function SettingsPage() {
               <AiImageEngineSettingsCard settings={settings} onChanged={() => mutate()} />
               <PromptPolishSettingsCard />
               <ProPosterSettingsCard settings={settings} onChanged={() => mutate()} />
+              <LocalLayoutSettingsCard settings={settings} onChanged={() => mutate()} />
               <div className="flex flex-wrap items-center justify-between gap-3 pt-2">
                 <span className="text-xs text-text2">
                   Changes to AI image engine settings are saved automatically.

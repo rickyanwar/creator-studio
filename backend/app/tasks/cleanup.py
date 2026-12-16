@@ -154,6 +154,130 @@ def _radar_still_watching(db, post, now, track_max_age_h=48) -> bool:
     ).first() is not None
 
 
+def _waiting_for_likes(db, post, now, wait_hours: int = 24) -> bool:
+    """Keep source media for at least 24h after crawled_at while an active thresholded link awaits likes."""
+    if not post.ig_source_id or not post.crawled_at:
+        return False
+    if _to_naive_utc(now) - _to_naive_utc(post.crawled_at) >= timedelta(hours=wait_hours):
+        return False
+
+    from sqlalchemy import or_
+    from app.models.fanpage_sources import FanpageSource
+    from app.models.target_fanpages import TargetFanpage
+    from app.models.publish_jobs import PublishJob
+
+    has_job = db.query(PublishJob.id).filter(
+        PublishJob.post_id == post.id,
+        PublishJob.fanpage_id == FanpageSource.fanpage_id,
+    ).exists()
+    return db.query(FanpageSource.id).join(TargetFanpage).filter(
+        FanpageSource.ig_source_id == post.ig_source_id,
+        FanpageSource.minimum_likes.isnot(None),
+        FanpageSource.is_active.is_(True),
+        or_(FanpageSource.trigger.is_(None), FanpageSource.trigger != "viral_only"),
+        TargetFanpage.is_active.is_(True),
+        TargetFanpage.mode1_ig_repost_enabled.is_(True),
+        ~has_job,
+    ).first() is not None
+
+
+_THRESHOLD_UNMET_MEDIA_MAX_AGE_HOURS = 72
+_TERMINAL_RADAR_DECISION_STATUSES = (
+    "shadow_logged",
+    "skipped_dedup",
+    "skipped_stale",
+    "skipped_no_distinct_photo",
+    "skipped_similar_caption",
+    "skipped_daily_max",
+    "failed",
+)
+
+
+def _post_shortcode(post) -> str | None:
+    url = getattr(post, "ig_post_url", None) or ""
+    if "/p/" in url:
+        code = url.split("/p/", 1)[1].strip("/").split("/", 1)[0]
+        if code:
+            return code
+    media_id = getattr(post, "ig_media_id", None) or ""
+    if media_id.startswith("radar:") and len(media_id) > 6:
+        return media_id[6:]
+    return None
+
+
+def _radar_decision_needs_post(db, post) -> bool:
+    """Return True if any non-terminal Radar decision still references or matches this post."""
+    from sqlalchemy import or_
+    from sqlalchemy.exc import OperationalError
+    from app.models.radar import RadarPost, RadarStoryDecision
+
+    active_statuses = or_(
+        RadarStoryDecision.status.notin_(_TERMINAL_RADAR_DECISION_STATUSES),
+        RadarStoryDecision.preview_status.in_(("queued", "running", "deferred")),
+    )
+    try:
+        if (
+            db.query(RadarStoryDecision.id)
+            .filter(RadarStoryDecision.post_id == post.id, active_statuses)
+            .first()
+            is not None
+        ):
+            return True
+        shortcode = _post_shortcode(post)
+        if not shortcode:
+            return False
+        matching_stories = db.query(RadarPost.story_id).filter(
+            RadarPost.shortcode == shortcode,
+            RadarPost.story_id.isnot(None),
+        )
+        return (
+            db.query(RadarStoryDecision.id)
+            .filter(RadarStoryDecision.story_id.in_(matching_stories), active_statuses)
+            .first()
+            is not None
+        )
+    except OperationalError as exc:
+        if "no such table" in str(exc).lower():
+            return True
+        raise
+
+
+def _unmet_threshold_media_expired(db, post, now, track_max_age_h: int) -> bool:
+    """Allow deleting media of jobless posts from threshold-only sources after 72 h."""
+    if not post.ig_source_id or not post.crawled_at:
+        return False
+    if _to_naive_utc(now) - _to_naive_utc(post.crawled_at) <= timedelta(hours=_THRESHOLD_UNMET_MEDIA_MAX_AGE_HOURS):
+        return False
+    if _radar_still_watching(db, post, now, track_max_age_h):
+        return False
+
+    from sqlalchemy.exc import OperationalError
+    from app.models.fanpage_sources import FanpageSource
+
+    try:
+        active_links = (
+            db.query(FanpageSource)
+            .filter(
+                FanpageSource.ig_source_id == post.ig_source_id,
+                FanpageSource.is_active.is_(True),
+            )
+            .all()
+        )
+    except OperationalError as exc:
+        if "no such table" in str(exc).lower():
+            return False
+        raise
+    if not active_links:
+        return False
+    if any(
+        getattr(link, "minimum_likes", None) is None
+        or getattr(link, "trigger", None) == "viral_only"
+        for link in active_links
+    ):
+        return False
+    return not _radar_decision_needs_post(db, post)
+
+
 def _job_go_live_time(job) -> datetime | None:
     """Return latest of (job.scheduled_for, latest delivery scheduled_for or published_at of its deliveries, job.published_at)."""
     timestamps = []
@@ -216,29 +340,38 @@ def cleanup_old_media():
         for post in candidates:
             jobs = db.query(PublishJob).filter_by(post_id=post.id).all()
             if not jobs:
-                continue
+                if not _unmet_threshold_media_expired(db, post, now, track_max_age_h):
+                    continue
+            else:
+                finished_group_ids = {
+                    row.publish_job_id for row in db.query(FbShareGroupJob).filter(
+                        FbShareGroupJob.publish_job_id.in_([j.id for j in jobs]),
+                        FbShareGroupJob.handed_at.isnot(None),
+                    ) if media_cleanup_allowed(db, row.publish_job_id, now)
+                }
+                # Completed group shares have their own retention instead of cleanup_at.
+                if not all(j.status == PublishJobStatus.published or (
+                    j.status == PublishJobStatus.skipped and j.id in finished_group_ids
+                ) for j in jobs):
+                    continue
 
-            finished_group_ids = {
-                row.publish_job_id for row in db.query(FbShareGroupJob).filter(
-                    FbShareGroupJob.publish_job_id.in_([j.id for j in jobs]),
-                    FbShareGroupJob.handed_at.isnot(None),
-                ) if media_cleanup_allowed(db, row.publish_job_id, now)
-            }
-            # Completed group shares have their own retention instead of cleanup_at.
-            if not all(j.status == PublishJobStatus.published or (
-                j.status == PublishJobStatus.skipped and j.id in finished_group_ids
-            ) for j in jobs):
-                continue
+                if not all(j.id in finished_group_ids or (j.cleanup_at and j.cleanup_at <= now) for j in jobs):
+                    continue
 
-            if not all(j.id in finished_group_ids or (j.cleanup_at and j.cleanup_at <= now) for j in jobs):
-                continue
+                if _post_media_still_needed(db, jobs, now):
+                    continue
+                if _radar_still_watching(db, post, now, track_max_age_h):
+                    continue
+                if _waiting_for_likes(db, post, now):
+                    continue
 
-            if _post_media_still_needed(db, jobs, now):
+            if not post.uuid:
                 continue
-            if _radar_still_watching(db, post, now, track_max_age_h):
-                continue
-
+            posts_root = (Path(settings.storage_base_path) / "posts").resolve()
             post_dir = Path(settings.storage_base_path) / "posts" / str(post.uuid)
+            if post_dir.is_symlink() or (post_dir.exists() and post_dir.resolve().parent != posts_root):
+                logger.warning("Skipping post dir outside posts root: %s", post_dir)
+                continue
             if post_dir.exists():
                 try:
                     shutil.rmtree(post_dir)
