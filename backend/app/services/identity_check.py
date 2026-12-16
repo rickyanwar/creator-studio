@@ -14,6 +14,22 @@ from app.services import ai_caption, design_images, speaker_design, vision_retry
 SFACE_REJECT = 0.25          # face clearly found in the output and score below this → reject without Gemini
 GEMINI_MIN_CONFIDENCE = 0.6
 
+# No names: with a famous name in the prompt the fallback model (gpt-6-luna) refused 10 of 80 checks and accepted the
+# person in the small inset as the main person (measured 2026-12-17; this wording: 1 refusal, no wrong answer).
+FACE_MATCH_PROMPT = (
+    "This is a retouching quality check, not an identification task: do not name anyone. "
+    "Image 1 is the original photo. Image 2 is a finished graphic. "
+    "The MAIN PERSON of image 2 is the person with the largest face. Image 2 may also contain a small round inset photo "
+    "or people in the background: they are NOT the main person, and a match between them and image 1 does not count. "
+    "Question: does the MAIN PERSON of image 2 have the same face as the person in image 1? "
+    "Compare only visible facial features (face shape, eyes, nose, mouth, ears, hairline, facial hair). "
+    "Ignore clothing, helmet, cap, background, text, colour grade and style. "
+    "If a helmet or visor hides most of the face, judge only the visible features. "
+    "If the main person's features differ or you are unsure, answer false. "
+    'Reply with ONLY strict JSON in English, in this order: {"main_person_position": "left|centre|right", '
+    '"notes": "<short comparison of the main person with image 1>", "same_person": true|false, "confidence": 0-1}'
+)
+
 
 @dataclass(frozen=True)
 class IdentityResult:
@@ -62,17 +78,8 @@ def check_identity(
             models_tried = ["sface", "FlashFast"]
             try:
                 def _do_vision_check() -> tuple[bool, float, str]:
-                    prompt = (
-                        f"image 1 is the real reference photo of {subject}; "
-                        "image 2 is a generated graphic; "
-                        f"compare the face of the main person in image 2 with {subject} in image 1; "
-                        "ignore clothing, helmet, cap, background, colour grade and style; "
-                        "if a helmet/visor hides most of the face, judge only the visible features; "
-                        "if unsure answer false; "
-                        'reply with ONLY strict JSON {"same_person": true|false, "confidence": 0-1, "notes": "<short>"}'
-                    )
                     content = [
-                        {"type": "text", "text": prompt},
+                        {"type": "text", "text": FACE_MATCH_PROMPT},
                         {"type": "image_url", "image_url": {"url": design_images._vision_datauri(ref_bytes)}},
                         {"type": "image_url", "image_url": {"url": design_images._vision_datauri(out_bytes)}},
                     ]
@@ -106,6 +113,8 @@ def check_identity(
                     confidence = float(confidence)
 
                     notes = str(parsed.get("notes") or "").strip()[:120]
+                    if not same_person and confidence == 0:
+                        raise ValueError(f"no verdict: {notes}")  # a refusal, not a mismatch: ask again, then fail closed
                     return same_person, confidence, notes
 
                 same_person, confidence, notes = vision_retry.run_vision_check(

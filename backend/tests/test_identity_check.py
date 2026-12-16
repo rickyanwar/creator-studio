@@ -219,3 +219,37 @@ def test_10_check_identity_never_raises_on_unexpected_exception():
     assert isinstance(res, IdentityResult)
     assert res.passed is False
     assert res.gemini == "error"
+
+
+def _check_with_replies(*replies):
+    with patch("app.services.identity_check.speaker_design._get_sface_model", return_value=MagicMock()), \
+         patch("app.services.identity_check.speaker_design.face_info", return_value={"box": [0, 0, 50, 50]}), \
+         patch("app.services.identity_check.speaker_design.identity_score", return_value=0.8), \
+         patch("app.services.identity_check.design_images._vision_chat", side_effect=list(replies)) as vision, \
+         patch("app.services.identity_check.ai_caption.log_ai_copy_event"):
+        return check_identity(REF_BYTES, OUT_BYTES, subject="Max Verstappen", context="news"), vision
+
+
+REFUSAL = '{"same_person": false, "confidence": 0, "notes": "cannot verify identity from a face"}'
+MATCH = '{"main_person_position": "left", "notes": "same features", "same_person": true, "confidence": 0.98}'
+
+
+def test_refusal_without_a_verdict_is_asked_again():
+    res, vision = _check_with_replies(REFUSAL, MATCH)
+    assert res.passed is True and vision.call_count == 2
+
+
+def test_refusal_every_time_still_rejects():
+    res, vision = _check_with_replies(REFUSAL, REFUSAL, REFUSAL)
+    assert res.passed is False and res.gemini == "error" and vision.call_count == 3
+
+
+def test_a_real_mismatch_is_not_asked_again():
+    res, vision = _check_with_replies('{"same_person": false, "confidence": 0.9, "notes": "nose differs"}')
+    assert res.passed is False and vision.call_count == 1
+
+
+def test_prompt_names_nobody_and_excludes_the_inset_person():
+    _, vision = _check_with_replies(MATCH)
+    prompt = vision.call_args.args[0][0]["text"]
+    assert "Verstappen" not in prompt and "NOT the main person" in prompt
