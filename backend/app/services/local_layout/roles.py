@@ -339,6 +339,11 @@ def _pick_recreate_second(seen: SeenImage, text: TextRoles, chosen_main: str) ->
     return None
 
 
+def _is_topic_with_person(subject: str, seen_name: str, people: tuple[str, ...]) -> bool:
+    """True when the text's subject is a team or topic ("Williams") and the seen person is one the story names."""
+    return any(_same_person(seen_name, p) for p in people) and not any(_same_person(subject, p) for p in people)
+
+
 def _decide_recreate(text: TextRoles, seen: SeenImage | None, vehicle_kind: str) -> RoleDecision:
     if seen is None or seen.confidence < CONF_MIN:
         return _rejected(vehicle_kind, "low or missing image confidence")
@@ -361,6 +366,7 @@ def _decide_recreate(text: TextRoles, seen: SeenImage | None, vehicle_kind: str)
             not text_main or _same_person(text_main, seen_main.name)
             or any(p.role in ("inset", "second") and p.name.strip() and _same_person(p.name, text_main) for p in seen.people)
             or bool(text.second and text.second.strip() and _same_person(seen_main.name, text.second))
+            or _is_topic_with_person(text_main, seen_main.name, text.people)
         )
         if not agrees:
             return _rejected(vehicle_kind, "image and text disagree")

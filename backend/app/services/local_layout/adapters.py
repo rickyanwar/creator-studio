@@ -272,8 +272,9 @@ def prepare_ig_redesign_edit(
             logger.info("local_layout skipped for ig job=%s (%s)", job_id, decision.reason)
             return None
         has_plan_photo = _pick_path(getattr(plan, "hero", None)) is not None
-        if has_plan_photo and decision.main and not _same_person(decision.main, plan_hero) and _names_several(plan_hero, decision.main):
-            # "Lance Stroll and Yael": the plan photo was checked for the pair, so only portraits of the main person count.
+        is_topic_hero = bool(people) and not any(_same_person(plan_hero, p) for p in people)
+        if has_plan_photo and decision.main and not _same_person(decision.main, plan_hero) and (is_topic_hero or _names_several(plan_hero, decision.main)):
+            # "Lance Stroll and Yael" or "McLaren": the plan photo was not checked for the main person alone, so only portraits count.
             plan, has_plan_photo = replace(plan, hero=None), False
         decision = _settle_ig_main(db, analysis, decision, plan_hero, has_plan_photo=has_plan_photo)
         if has_plan_photo and not decision.vehicle_only and decision.main and plan_hero and not _same_person(decision.main, plan_hero):

@@ -1852,6 +1852,19 @@ def test_ig_without_plan_hero_follows_the_person_in_the_image(db, storage):
     assert out.run.call_count == 0 and out.requests[0].refs == (toto,)
 
 
+def test_ig_team_as_subject_uses_portraits_of_the_person_not_the_team_photo(db, storage):
+    """The plan photo was searched for "Mercedes", so it proves nothing about the person in the post."""
+    paths = _kimi_rows(db, storage)
+    team_photo = _write_img(storage / "team.jpg", (5, 5, 5))
+    plan = PhotoPlan(hero=PhotoPick(path=team_photo, source="gallery", gallery_id=1, url=None, label="face", reason="ok"),
+                     inset=None, insets=(), extra=(), notes=(), inset_is_distinct=False)
+    analysis = _kimi_analysis(type="news", speaker="", main_subject="Mercedes", people=(KIMI,))
+    out = _redesign(db, storage, plan=plan, analysis=analysis, roles_decision=KIMI_DECISION)
+    assert out.res.ok is True and out.requests[0].refs[1] == paths[0]
+    assert team_photo not in [p.path for p in out.run.call_args.args[0].main]
+    assert out.identity.call_args.kwargs["subject"] == KIMI
+
+
 def test_used_photo_keys_record_what_the_edit_really_shows(db, storage):
     from app.services.local_layout.types import LocalEdit
 

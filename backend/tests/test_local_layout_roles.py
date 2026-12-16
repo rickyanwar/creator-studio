@@ -109,6 +109,10 @@ DECIDE_CASES = [
     _case("R4_ig_recreate_no_person_bg_vehicle_fails", "ig_recreate", TextRoles("Max Verstappen", text="Empty track"), _s(vehicle_present=True, vehicle_kind="car", vehicle_role="background"), False, None, veh_kind="car"),
     # R5: image vs text agreement and swapped main/inset
     _case("R5_ig_recreate_disagree_fails", "ig_recreate", TextRoles("Charles Leclerc", text="Leclerc wins"), _s(_p("Max Verstappen", source="printed_text")), False, None, reason="image and text disagree"),
+    _case("R5_ig_recreate_team_subject_seen_speaker", "ig_recreate", TextRoles("Williams", people=("Carlos Sainz",), text="Huge gap"), _s(_p("Carlos Sainz", source="printed_text")), True, "Carlos Sainz"),
+    _case("R5_fb_recreate_team_subject_seen_one_of_several", "facebook_recreate", TextRoles("Red Bull Racing", people=("Max Verstappen", "Sergio Pérez"), text="Domination"), _s(_p("Max Verstappen")), True, "Max Verstappen"),
+    _case("R5_ig_recreate_team_subject_seen_stranger_fails", "ig_recreate", TextRoles("Williams", people=("Carlos Sainz",), text="Huge gap"), _s(_p("James Vowles", source="printed_text")), False, None, reason="image and text disagree"),
+    _case("R5_ig_recreate_named_subject_is_not_replaced", "ig_recreate", TextRoles("Marc Marquez", people=("Marc Marquez", "Alex Marquez"), text="Marc leads"), _s(_p("Alex Marquez", source="printed_text")), False, None, reason="image and text disagree"),
     _case("R5_ig_recreate_disagree_brothers", "ig_recreate", TextRoles("Marc Marquez", text="Marc leads"), _s(_p("Alex Marquez", source="printed_text")), False, None, reason="image and text disagree"),
     _case("R5_ig_recreate_disagree_same_initial", "ig_recreate", TextRoles("Marc Marquez", text="Marc Marquez"), _s(_p("Marco Marquez", source="printed_text")), False, None, reason="image and text disagree"),
     _case("R5_ig_recreate_disagree_text_main_bg", "ig_recreate", TextRoles("Marc Marquez", text="Marc"), _s(_p("Alex Marquez", source="printed_text"), _p("Marc Marquez", role="background", area=0.05)), False, None, reason="image and text disagree"),
