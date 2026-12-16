@@ -68,6 +68,8 @@ def test_verify_vehicle_photo_prompt_sanitization_and_params(isolated_cache):
             "race_number": "44",
             "name_seen": "Lewis Hamilton",
             "team": "Ferrari",
+            "main_subject": "vehicle",
+            "visible_percent": 95,
             "belongs_to_owner": "yes",
             "proof": "Car #44 Ferrari",
             "usable": True,
@@ -108,13 +110,17 @@ def test_verify_vehicle_photo_prompt_sanitization_and_params(isolated_cache):
 @pytest.mark.parametrize(
     "raw_resp",
     [
-        json.dumps({"belongs_to_owner": "no", "usable": True}),
-        json.dumps({"belongs_to_owner": "unsure", "usable": True}),
-        json.dumps({"belongs_to_owner": "yes", "usable": False}),
-        json.dumps({"belongs_to_owner": "yes", "usable": "true"}),
-        json.dumps({"belongs_to_owner": "yes", "usable": 1}),
-        json.dumps({"belongs_to_owner": "maybe", "usable": True}),
-        json.dumps({"belongs_to_owner": True, "usable": True}),
+        json.dumps({"main_subject": "vehicle", "visible_percent": 95, "belongs_to_owner": "no", "usable": True}),
+        json.dumps({"main_subject": "vehicle", "visible_percent": 95, "belongs_to_owner": "unsure", "usable": True}),
+        json.dumps({"main_subject": "vehicle", "visible_percent": 95, "belongs_to_owner": "yes", "usable": False}),
+        json.dumps({"main_subject": "vehicle", "visible_percent": 95, "belongs_to_owner": "yes", "usable": "true"}),
+        json.dumps({"main_subject": "vehicle", "visible_percent": 95, "belongs_to_owner": "yes", "usable": 1}),
+        json.dumps({"main_subject": "vehicle", "visible_percent": 95, "belongs_to_owner": "maybe", "usable": True}),
+        json.dumps({"main_subject": "vehicle", "visible_percent": 95, "belongs_to_owner": True, "usable": True}),
+        json.dumps({"main_subject": "people", "visible_percent": 95, "belongs_to_owner": "yes", "usable": True}),
+        json.dumps({"main_subject": "vehicle", "visible_percent": 40, "belongs_to_owner": "yes", "usable": True}),
+        json.dumps({"main_subject": "vehicle", "visible_percent": "most", "belongs_to_owner": "yes", "usable": True}),
+        json.dumps({"belongs_to_owner": "yes", "usable": True}),
         "not json at all",
         "",
         "[]",
@@ -147,7 +153,7 @@ def test_verify_vehicle_photo_caches_by_owner_kind_sport(isolated_cache):
     def fake_chat(*args, **kwargs):
         nonlocal calls
         calls += 1
-        return json.dumps({"belongs_to_owner": "yes", "usable": True})
+        return json.dumps({"main_subject": "vehicle", "visible_percent": 95, "belongs_to_owner": "yes", "usable": True})
 
     with patch("app.services.design_images._vision_datauri", return_value="data:image/jpeg;base64,AA"), \
          patch("app.services.design_images._vision_chat", side_effect=fake_chat):

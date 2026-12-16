@@ -103,10 +103,9 @@ def _ring_mask(circle_d: int, radius: float, ss: int = 4) -> np.ndarray:
     return cv2.resize(big, (circle_d, circle_d), interpolation=cv2.INTER_AREA).astype(np.float32) / 255.0
 
 
-def _circle_layer(canvas: np.ndarray, second: np.ndarray, second_face: Face, x0: int, fmt: ImageFormat) -> np.ndarray:
+def _circle_layer(canvas: np.ndarray, second: np.ndarray, second_face: Face, x0: int, y0: int, fmt: ImageFormat) -> np.ndarray:
     g = fmt.geometry
     circle_d = int(g["circle_diameter"])
-    second_top = int(g["second_top"])
     rim = float(g["circle_rim"])
     face_in_circle = float(g["face_in_circle"])
 
@@ -118,9 +117,9 @@ def _circle_layer(canvas: np.ndarray, second: np.ndarray, second_face: Face, x0:
     disc = cv2.resize(second[top:top + side, left:left + side], (circle_d, circle_d), interpolation=cv2.INTER_CUBIC)
 
     out = canvas.copy()
-    roi = out[second_top:second_top + circle_d, x0:x0 + circle_d]
+    roi = out[y0:y0 + circle_d, x0:x0 + circle_d]
     roi = blend(roi, np.full_like(roi, 255), _ring_mask(circle_d, circle_d / 2.0))
-    out[second_top:second_top + circle_d, x0:x0 + circle_d] = blend(roi, disc, _ring_mask(circle_d, circle_d / 2.0 - rim))
+    out[y0:y0 + circle_d, x0:x0 + circle_d] = blend(roi, disc, _ring_mask(circle_d, circle_d / 2.0 - rim))
     return out
 
 
@@ -153,7 +152,8 @@ def layout_inset(
     w, h = fmt.canvas
     g = fmt.geometry
     head_top = float(g["head_top"])
-    second_top = int(g["second_top"])
+    # Main person on the right = circle on the left, where brand templates put the logo in the top corner.
+    circle_top = int(g.get("second_top_left", g["second_top"]) if side == "right" else g["second_top"])
     circle_d = int(g["circle_diameter"])
     circle_margin = int(g["circle_margin"])
 
@@ -165,12 +165,12 @@ def layout_inset(
     oy = head_top - by0 * s
 
     base = _scene(main, s, ox, oy, w, h)
-    out = _circle_layer(base, second, second_face, cx, fmt)
+    out = _circle_layer(base, second, second_face, cx, circle_top, fmt)
     photo_bottom = main.shape[0] * s + oy
     layer, pa = _body_to_bottom(_warp(main, s, ox, oy, w, h, cv2.BORDER_REPLICATE), _warp(alpha, s, ox, oy, w, h), photo_bottom, h)
 
     disc = np.zeros((h, w), np.float32)
-    cv2.circle(disc, (cx + circle_d // 2, second_top + circle_d // 2), circle_d // 2, 1, -1)
+    cv2.circle(disc, (cx + circle_d // 2, circle_top + circle_d // 2), circle_d // 2, 1, -1)
     info: dict[str, Any] = {
         "scale": float(s),
         "head_x": [float(head_x0 * s + ox), float(head_x1 * s + ox)],

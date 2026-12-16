@@ -15,6 +15,12 @@ from app.services.vision_retry import run_vision_check
 
 logger = logging.getLogger(__name__)
 
+_REAL_PHOTOS_NOTE = (
+    "All people and vehicles in this image come from real press photos that were already checked. "
+    "Clothing of a person's current or former team is correct, and a must-avoid item about how a person, "
+    "their role, their team or their clothing is portrayed does not apply here. "
+)
+
 
 def check_safety(
     image_bytes: bytes,
@@ -22,23 +28,28 @@ def check_safety(
     *,
     hero_ref_bytes: bytes | None = None,
     headline: str | None = None,
+    real_photos: bool = False,
+    hero_name: str | None = None,
 ) -> QAResult:
     """Free safety checks (identity via SFace/Gemini + event accuracy via Gemini Flash).
 
     Fails closed on wrong person, wrong series/vehicle, or unreadable response.
     Never retries; fails to typographic card fallback.
+    `hero_name` is the person in `hero_ref_bytes` when that is not the brief hero. `real_photos` tells
+    the event check that the image is a composite of press photos that were already verified.
     """
     hero = next((s for s in brief.subjects if s.role == "hero"), None)
+    person = hero_name or (hero.name if hero is not None else None)
     identity_passed: bool | None = None
 
-    if hero_ref_bytes is not None and hero is not None:
+    if hero_ref_bytes is not None and person:
         identity_sface: float | None = None
         identity_reason = ""
         try:
             identity = identity_check.check_identity(
                 hero_ref_bytes,
                 image_bytes,
-                subject=hero.name,
+                subject=person,
                 context="pro_poster",
             )
             identity_passed = identity.passed
@@ -51,7 +62,7 @@ def check_safety(
             identity_sface = None
 
         if not identity_passed and identity_sface is None:
-            gear_ok, gear_reason = gear_identity(hero_ref_bytes, image_bytes, hero.name)
+            gear_ok, gear_reason = gear_identity(hero_ref_bytes, image_bytes, person)
             if gear_ok:
                 identity_passed = True
             else:
@@ -88,6 +99,7 @@ def check_safety(
         "or anything from the must-avoid list? "
         "A small series logo that is part of an athlete's real gear (gloves, fight shorts, race suit, helmet) is fine. "
         "Team, manufacturer and sponsor logos (e.g. Ferrari, Red Bull, Ducati, Mercedes, Monster) are fine and never make it wrong. "
+        f"{_REAL_PHOTOS_NOTE if real_photos else ''}"
         'Reply with ONLY strict JSON {"wrong_event": true|false, "reason": "<short>"}'
     )
     content = [

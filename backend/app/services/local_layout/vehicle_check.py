@@ -23,6 +23,8 @@ from app.services.local_layout.types import SourcePhoto
 logger = logging.getLogger(__name__)
 
 _PROMPT_PATH = Path(__file__).resolve().parents[2] / "assets" / "prompts" / "vehicle_check.txt"
+_RULES_VERSION = 2  # raise when the prompt or the accept rule changes, so old cached answers are not reused
+MIN_VISIBLE_PERCENT = 80  # mechanics crouching around a hidden bike once passed as "the car of the driver"
 _CACHE_KIND = "local_layout_vehicle"
 _MAX_CAPTION_CHARS = 300
 _MAX_VEHICLE_CANDIDATES = 5
@@ -93,6 +95,7 @@ def _build_prompt(owner: str, vehicle_kind: str, sport: str, caption: str, facts
 
 def _cache_key(owner: str, vehicle_kind: str, sport: str) -> str:
     payload = {
+        "rules": _RULES_VERSION,
         "owner": (owner or "").strip().lower(),
         "vehicle_kind": (vehicle_kind or "").strip().lower(),
         "sport": (sport or "").strip().lower(),
@@ -111,7 +114,11 @@ def _parse_verdict(raw: str) -> tuple[str, bool]:
     usable = data.get("usable")
     if not isinstance(usable, bool):
         raise ValueError(f"invalid usable flag: {usable!r}")
-    return belongs, usable
+    main_subject, visible = data.get("main_subject"), data.get("visible_percent")
+    if not isinstance(main_subject, str) or not isinstance(visible, (int, float)) or isinstance(visible, bool):
+        raise ValueError(f"invalid main subject or visible percent: {main_subject!r}, {visible!r}")
+    shows_vehicle = main_subject.strip().lower() == "vehicle" and visible >= MIN_VISIBLE_PERCENT
+    return belongs, usable and shows_vehicle
 
 
 def verify_vehicle_photo(

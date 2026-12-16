@@ -244,3 +244,56 @@ def test_largest_component_drops_second_vehicle_and_keeps_single() -> None:
     single = alpha.copy()
     single[20:50, 120:160] = 0.0
     assert mattes.largest_component(single) is single
+
+
+def test_body_room_is_measured_in_face_heights() -> None:
+    face = _face(100, 50, 80, 100)
+    assert checks.body_room(face, 300) == pytest.approx(1.5)
+    assert checks.body_room(face, 162) == pytest.approx(0.12)
+    assert checks.body_room(face, 140) == pytest.approx(-0.1)
+
+    limit = int(150 + 100 * checks.MIN_BODY_ROOM)
+    assert checks.has_body_room((face,), limit) is True
+    assert checks.has_body_room((face,), limit - 1) is False
+    assert checks.has_body_room((), 1000) is False
+    assert checks.has_body_room((_face(100, 50, 80, 100, score=0.55),), 1000) is False
+
+
+def _lit_photo(face_value: int, highlight: int | None = None) -> np.ndarray:
+    """Bright surroundings, a flat face and an optional highlight on 15% of the inner face."""
+    photo = np.full((300, 300, 3), 240, np.uint8)
+    photo[100:200, 100:200] = face_value
+    if highlight is not None:
+        photo[115:185, 115:126] = highlight
+    return photo
+
+
+def test_face_dark_needs_one_lit_part_and_ignores_the_surroundings() -> None:
+    face = (_face(100, 100, 100, 100),)
+    assert checks.face_light(_lit_photo(31), face[0]) == pytest.approx(31, abs=0.5)
+    # Dark skin with a normal highlight passes: the average of the face is not what counts.
+    assert checks.face_light(_lit_photo(45, 150), face[0]) == pytest.approx(150, abs=0.5)
+
+    for check in (checks.check_main_faces, checks.check_inset_second):
+        assert check(face, photo_bgr=_lit_photo(31)) == "face_dark"
+        assert check(face, photo_bgr=_lit_photo(59)) == "face_dark"
+        assert check(face, photo_bgr=_lit_photo(61)) is None
+        assert check(face, photo_bgr=_lit_photo(45, 150)) is None
+        assert check(face) is None  # without pixels the check is off
+    assert checks.check_main_faces((_face(100, 100, 50, 50),), photo_bgr=_lit_photo(31)) == "face_too_small"
+
+
+def test_face_light_weighs_channels_and_handles_a_box_outside_the_photo() -> None:
+    green = np.zeros((300, 300, 3), np.uint8)
+    green[..., 1] = 200
+    assert checks.face_light(green, _face(100, 100, 100, 100)) == pytest.approx(0.587 * 200, abs=0.5)
+    assert checks.face_light(green, _face(-50, -50, 100, 100)) == pytest.approx(0.587 * 200, abs=0.5)
+    assert checks.face_light(green, _face(400, 400, 50, 50)) == 0.0
+
+
+def test_small_face_in_layout_only_matters_for_person_led_layouts():
+    face = _face(100, 100, 100, 130)
+    assert checks.is_face_small_in_layout(face, 1.3, 1080, "inset") is True
+    assert checks.is_face_small_in_layout(face, 1.3, 1080, "single_person") is True
+    assert checks.is_face_small_in_layout(face, 1.7, 1080, "inset") is False
+    assert checks.is_face_small_in_layout(face, 1.3, 1080, "vehicle") is False

@@ -20,7 +20,7 @@ from app.services import speaker_design
 from app.services.gptcli_client import GptcliError
 from app.services.local_layout import adapters as local_layout_adapters, service as local_layout_service
 from app.services.local_layout.echo import is_upload_echo
-from app.services.local_layout.types import LocalLayoutError
+from app.services.local_layout.types import LocalEdit, LocalLayoutError
 from app.services.pro_poster import art_direction, concept as concept_mod, photos, qa
 from app.services.pro_poster.brief import brief_from_dict, brief_to_dict, build_brief
 from app.services.pro_poster.types import (
@@ -151,6 +151,15 @@ def _read_hero_ref_bytes(selection: Any) -> bytes | None:
         except Exception:
             pass
     return None
+
+
+def _read_main_photo(local_edit: LocalEdit) -> bytes | None:
+    """The photo the main person was composed from, as the identity reference for QA."""
+    try:
+        return Path(local_edit.main.path).read_bytes() or None
+    except OSError as exc:
+        logger.warning("ProPoster local layout dropped, main photo unreadable: %s", exc)
+        return None
 
 
 def _headline(job: Any, article: Any) -> str | None:
@@ -442,17 +451,18 @@ def compose_pro_poster(
         prompt=direction.prompt,
         size=direction.size,
     )
-    local_bundle = (
-        local_layout_adapters.prepare_pro_poster_edit(
-            db, fanpage, job, brief, selection,
-            headline=headline, story_text=story_text,
-            story_photo_path=story_photo_path, story=story,
-            promote_fn=promote_secondary,
-        )
-        if promoted_from is None
-        else None
+    local_bundle = local_layout_adapters.prepare_pro_poster_edit(
+        db, fanpage, job, brief, selection,
+        headline=headline, story_text=story_text,
+        story_photo_path=story_photo_path, story=story,
+        promote_fn=promote_secondary, promoted_from=promoted_from,
     )
     local_edit, local_decision, local_fmt = local_bundle if local_bundle is not None else (None, None, None)
+    main_photo_bytes = _read_main_photo(local_edit) if local_edit is not None else None
+    if local_edit is not None and main_photo_bytes is None:
+        # Without the reference the identity check could not run: make the image the usual way.
+        local_layout_service.cleanup(local_edit)
+        local_edit, local_decision, local_fmt = None, None, None
     if local_edit is not None:
         req = replace(req, refs=local_edit.refs, prompt=local_edit.prompt, size=local_edit.size)
 
@@ -541,16 +551,20 @@ def compose_pro_poster(
         local_layout_service.cleanup(local_edit)
 
     if qa_enabled(fanpage, "news"):
-        hero_bytes = (
-            None
-            if (local_edit is not None and local_edit.kind == "single_vehicle")
-            else _read_hero_ref_bytes(selection)
-        )
+        hero_name: str | None = None
+        if local_edit is None:
+            hero_bytes = _read_hero_ref_bytes(selection)
+        elif local_edit.kind == "single_vehicle":
+            hero_bytes = None
+        else:
+            hero_bytes, hero_name = main_photo_bytes, local_edit.main.subject or None
         qa_res = qa.check_safety(
             image,
             brief,
             hero_ref_bytes=hero_bytes,
             headline=headline,
+            real_photos=local_edit is not None,
+            hero_name=hero_name,
         )
     else:
         qa_res = None

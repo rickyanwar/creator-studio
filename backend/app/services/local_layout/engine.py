@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Iterator
 
 import cv2
 import numpy as np
@@ -17,6 +17,7 @@ from app.services.local_layout.types import (
     LayoutResult,
     LocalLayoutError,
     Side,
+    SourcePhoto,
     VehicleKind,
 )
 
@@ -61,19 +62,31 @@ class _PhotoCache:
             self._faces[path] = mattes.faces_of(loaded.bgr)
         return self._faces[path]
 
+    def release(self, path: str) -> None:
+        """Free the pixels and matte of a photo; the detected faces stay."""
+        self._photos.pop(path, None)
+        self._person.pop(path, None)
+
+    def has_body_room(self, path: str) -> bool:
+        """Body below the main face, from face detection only; unreadable photos are rejected later, on use."""
+        try:
+            return checks.has_body_room(self.faces(path), self.photo(path).bgr.shape[0])
+        except LayoutRejected:
+            return False
+
     def person(self, path: str) -> _PersonPrep:
         if path not in self._person:
             try:
                 self._person[path] = self._prepare_person(path)
             except LayoutRejected:
-                self._photos.pop(path, None)  # a rejected photo is never used again: free its pixels
+                self.release(path)  # a rejected photo is never used again
                 raise
         return self._person[path]
 
     def _prepare_person(self, path: str) -> _PersonPrep:
         loaded = self.photo(path)
         faces = self.faces(path)
-        pre_reason = checks.check_main_faces(faces, photo_scale=loaded.scale)
+        pre_reason = checks.check_main_faces(faces, photo_scale=loaded.scale, photo_bgr=loaded.bgr)
         if pre_reason is not None:
             raise LayoutRejected(pre_reason)
         raw_alpha = mattes.person_alpha(loaded.bgr)
@@ -87,13 +100,20 @@ class _PhotoCache:
 
     def _enlargement_reason(self, alpha: np.ndarray, face: Face, loaded: LoadedPhoto) -> str | None:
         scale = geometry.person_scale(self._kind, alpha, face, loaded.bgr.shape[0], self._fmt, self._vehicle_kind)
-        return None if scale is None else checks.check_enlargement(scale, loaded.scale, self._kind)
+        if scale is None:
+            return None
+        if checks.is_face_small_in_layout(face, scale, self._fmt.canvas[0], self._kind):
+            return "face_small"
+        return checks.check_enlargement(scale, loaded.scale, self._kind)
 
     def inset_second(self, path: str) -> tuple[LoadedPhoto, Face]:
         loaded = self.photo(path)
         faces = self.faces(path)
         reason = checks.check_inset_second(
-            faces, photo_scale=loaded.scale, min_face_px=checks.circle_min_face_px(self._fmt.geometry)
+            faces,
+            photo_scale=loaded.scale,
+            min_face_px=checks.circle_min_face_px(self._fmt.geometry),
+            photo_bgr=loaded.bgr,
         )
         if reason is not None:
             raise LayoutRejected(reason)
@@ -122,8 +142,23 @@ def _write_outputs(out_dir: str, layout_bgr: np.ndarray, closeups_bgr: np.ndarra
     return str(layout_path), str(closeups_path)
 
 
-def _build_single_person(req: LayoutRequest, fmt: ImageFormat, cache: _PhotoCache, skipped: list[str]) -> LayoutResult:
+def _mains_by_body_room(req: LayoutRequest, cache: _PhotoCache) -> Iterator[SourcePhoto]:
+    """Main candidates with a body below the face first, then the rest; both in the caller's quality order.
+
+    Lazy: later photos are not even decoded when an earlier one is used, and deferred photos hold no pixels.
+    """
+    deferred: list[SourcePhoto] = []
     for cand in req.main[:MAX_MAIN_CANDIDATES]:
+        if cache.has_body_room(cand.path):
+            yield cand
+        else:
+            cache.release(cand.path)
+            deferred.append(cand)
+    yield from deferred
+
+
+def _build_single_person(req: LayoutRequest, fmt: ImageFormat, cache: _PhotoCache, skipped: list[str]) -> LayoutResult:
+    for cand in _mains_by_body_room(req, cache):
         try:
             prep = cache.person(cand.path)
             out_bgr, info = geometry.layout_single_person(prep.photo.bgr, prep.alpha, prep.face, fmt)
@@ -151,7 +186,7 @@ def _build_single_vehicle(req: LayoutRequest, fmt: ImageFormat, cache: _PhotoCac
 
 
 def _build_inset(req: LayoutRequest, fmt: ImageFormat, cache: _PhotoCache, skipped: list[str]) -> LayoutResult:
-    for main_c in req.main[:MAX_MAIN_CANDIDATES]:
+    for main_c in _mains_by_body_room(req, cache):
         try:
             prep = cache.person(main_c.path)
         except LayoutRejected as exc:
@@ -168,6 +203,8 @@ def _build_inset(req: LayoutRequest, fmt: ImageFormat, cache: _PhotoCache, skipp
                 continue
             lp, cp = _write_outputs(req.out_dir, out_bgr, sheet)
             return LayoutResult("inset", lp, cp, main_c, sec_c, side, info, tuple(skipped))
+        del prep  # no second photo fits: this main is never used again
+        cache.release(main_c.path)
     raise LayoutRejected(skipped[0] if skipped else "no_candidates")
 
 
@@ -188,7 +225,7 @@ def _vehicle_layout(
 
 
 def _build_vehicle(req: LayoutRequest, fmt: ImageFormat, cache: _PhotoCache, skipped: list[str]) -> LayoutResult:
-    for main_c in req.main[:MAX_MAIN_CANDIDATES]:
+    for main_c in _mains_by_body_room(req, cache):
         try:
             prep = cache.person(main_c.path)
         except LayoutRejected as exc:
@@ -205,6 +242,8 @@ def _build_vehicle(req: LayoutRequest, fmt: ImageFormat, cache: _PhotoCache, ski
                 continue
             lp, cp = _write_outputs(req.out_dir, out_bgr, sheet)
             return LayoutResult("vehicle", lp, cp, main_c, sec_c, side, info, tuple(skipped))
+        del prep  # no second photo fits: this main is never used again
+        cache.release(main_c.path)
     raise LayoutRejected(skipped[0] if skipped else "no_candidates")
 
 

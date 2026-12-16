@@ -386,3 +386,47 @@ def test_qa_event_check_allows_gear_logos_and_forbids_octagon_mat(sample_brief: 
         assert "octagon mat or fence" in captured_prompt
         question_clause = captured_prompt.split("Does the image show")[1].split("?")[0]
         assert "gloves" not in question_clause
+
+
+def _run_safety(brief: PosterBrief, **kwargs):
+    """Run check_safety with a passing identity check; return (result, event prompt, identity mock)."""
+    prompts: list[str] = []
+
+    def fake_vision_chat(content, **_):
+        prompts.append(content[0]["text"])
+        return json.dumps({"wrong_event": False, "reason": "ok"})
+
+    with patch("app.services.identity_check.check_identity", return_value=IdentityResult(passed=True, sface=0.9, gemini="yes", reason="ok")) as identity, \
+         patch("app.services.design_images._vision_chat", side_effect=fake_vision_chat), \
+         patch("app.services.design_images._vision_datauri", return_value="data:image/jpeg;base64,abc"):
+        res = check_safety(b"fake_image", brief, **kwargs)
+    return res, prompts[-1], identity
+
+
+def test_real_photos_note_only_for_real_photo_composites(sample_brief: PosterBrief):
+    note = (
+        "All people and vehicles in this image come from real press photos that were already checked. "
+        "Clothing of a person's current or former team is correct, and a must-avoid item about how a person, "
+        "their role, their team or their clothing is portrayed does not apply here. "
+    )
+    _, plain, _ = _run_safety(sample_brief)
+    _, real, _ = _run_safety(sample_brief, real_photos=True)
+    assert note not in plain
+    assert real == plain.replace("Reply with ONLY strict JSON", note + "Reply with ONLY strict JSON")
+
+
+def test_hero_name_overrides_the_brief_hero_in_the_identity_check(sample_brief: PosterBrief):
+    res, _, identity = _run_safety(sample_brief, hero_ref_bytes=b"ref", hero_name="Fred Vasseur")
+    assert res.passed is True
+    assert identity.call_args.args[0] == b"ref"
+    assert identity.call_args.kwargs["subject"] == "Fred Vasseur"
+    _, _, identity = _run_safety(sample_brief, hero_ref_bytes=b"ref")
+    assert identity.call_args.kwargs["subject"] == "Max Verstappen"
+
+
+def test_hero_name_is_used_for_the_gear_check_too(sample_brief: PosterBrief):
+    with patch("app.services.identity_check.check_identity", return_value=IdentityResult(passed=False, sface=None, gemini="no", reason="no face")), \
+         patch("app.services.pro_poster.qa.gear_identity", return_value=(False, "other")) as gear:
+        res = check_safety(b"fake_image", sample_brief, hero_ref_bytes=b"ref", hero_name="Fred Vasseur")
+    assert res.passed is False
+    assert gear.call_args.args[2] == "Fred Vasseur"

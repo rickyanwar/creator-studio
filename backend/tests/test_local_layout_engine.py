@@ -8,12 +8,13 @@ import json
 import os
 from pathlib import Path
 import threading
+import weakref
 
 import cv2
 import numpy as np
 import pytest
 
-from app.services.local_layout import checks, closeups, geometry, mattes, model_files
+from app.services.local_layout import checks, closeups, formats, geometry, mattes, model_files
 from app.services.local_layout.engine import build_layout
 from app.services.local_layout.mattes import Face
 from app.services.local_layout.types import LayoutRejected, LayoutRequest, LocalLayoutError, SourcePhoto
@@ -207,7 +208,7 @@ def test_build_layout_retries_candidates_caches_mattes_and_tracks_skipped(tmp_pa
     res = build_layout(LayoutRequest("vehicle", tuple(mains), tuple(secs), "motorcycle", fmt.key, str(tmp_path / "out")), fmt)
     assert res.main == mains[2]
     assert res.second == secs[1]
-    assert res.skipped == ("no_face", "face_too_small", "vehicle_not_found")
+    assert res.skipped == ("face_too_small", "vehicle_not_found")  # m0 (no face) is ordered last: never reached
     assert all(v == 1 for v in calls.values())
 
     # Up to 6 main candidates are tried; the 7th never is.
@@ -219,7 +220,7 @@ def test_build_layout_retries_candidates_caches_mattes_and_tracks_skipped(tmp_pa
     monkeypatch.setattr(mattes, "faces_of", lambda bgr, **kw: (_stub_face(),) if int(bgr[0, 0, 0]) == 23 else ())
     res_sixth = build_layout(LayoutRequest("single_person", tuple(bad_mains), (), None, fmt.key, str(tmp_path / "fail")), fmt)
     assert res_sixth.main == bad_mains[3]
-    assert res_sixth.skipped == ("no_face",) * 3
+    assert res_sixth.skipped == ()
 
 
 def test_build_layout_rejects_vehicle_hidden(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -423,3 +424,183 @@ def test_vehicle_matte_keeps_only_the_largest_vehicle(tmp_path: Path, monkeypatc
         req = LayoutRequest("single_vehicle", (SourcePhoto(p_sec),), (), "car", fmt.key, str(tmp_path / name))
         results[name] = build_layout(req, fmt)
     assert results["both"].info["subject_wh_pct"] == pytest.approx(results["big"].info["subject_wh_pct"])
+
+
+def _face_with_room(room: float, photo_h: int = 450) -> Face:
+    return _stub_face(y=photo_h - 170 * (1.0 + room), h=170)
+
+
+def _stub_rooms(monkeypatch: pytest.MonkeyPatch, rooms: dict[int, float | None]) -> None:
+    """Face detector keyed by the photo tag: body room of the main face, None = no face."""
+
+    def _faces(bgr: np.ndarray, **kw: object) -> tuple[Face, ...]:
+        room = rooms.get(int(bgr[0, 0, 0]), 1.3)
+        return () if room is None else (_face_with_room(room),)
+
+    monkeypatch.setattr(mattes, "faces_of", _faces)
+    monkeypatch.setattr(mattes, "person_alpha", _stub_person_alpha)
+    monkeypatch.setattr(mattes, "subject_alpha", _stub_vehicle_alpha)
+
+
+@pytest.mark.parametrize("kind", ["inset", "vehicle", "single_person"])
+def test_main_photo_with_body_is_used_before_head_only_photos(kind: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    fmt = _standin_format()
+    mains = _tagged_photos(tmp_path, "m", 4, 30)
+    second = () if kind == "single_person" else tuple(_tagged_photos(tmp_path, "s", 1, 100))
+    _stub_rooms(monkeypatch, {30: 0.1, 31: None, 32: 0.9, 33: 1.2})
+    res = build_layout(LayoutRequest(kind, tuple(mains), second, "motorcycle", fmt.key, str(tmp_path / "o")), fmt)
+    assert res.main == mains[2]
+    assert res.skipped == ()
+
+
+def test_body_room_order_is_stable_and_never_rejects(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    fmt = _standin_format()
+    mains = _tagged_photos(tmp_path, "m", 6, 30)
+    _stub_rooms(monkeypatch, {30: 0.1, 31: 0.9, 32: None, 33: 1.2, 34: 0.2, 35: 0.6})
+    tried: list[int] = []
+
+    def _no_matte(bgr: np.ndarray) -> np.ndarray:
+        tried.append(int(bgr[0, 0, 0]))
+        return np.zeros(bgr.shape[:2], np.float32)
+
+    monkeypatch.setattr(mattes, "person_alpha", _no_matte)
+    req = LayoutRequest("single_person", tuple(mains), (), None, fmt.key, str(tmp_path / "o"))
+    with pytest.raises(LayoutRejected):
+        build_layout(req, fmt)
+    assert tried == [31, 33, 35, 30, 34]  # roomy ones, then the rest (32 has no face), each in the caller's order
+
+    _stub_rooms(monkeypatch, {tag: 0.2 for tag in range(30, 36)})
+    assert build_layout(req, fmt).main == mains[0]
+
+
+def test_ordering_frees_deferred_photos_and_stops_at_the_first_usable_one(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    fmt = _standin_format()
+    mains = [*_tagged_photos(tmp_path, "m", 4, 30), SourcePhoto(str(tmp_path / "missing.png"))]
+    _stub_rooms(monkeypatch, {30: 0.1, 31: 0.1})
+    alive: list[weakref.ref] = []
+    alive_at_matte: list[int] = []
+    real_load = mattes.load_photo
+
+    def _load(path: str) -> mattes.LoadedPhoto:
+        loaded = real_load(path)
+        alive.append(weakref.ref(loaded))
+        return loaded
+
+    def _matte(bgr: np.ndarray) -> np.ndarray:
+        alive_at_matte.append(sum(ref() is not None for ref in alive))
+        return _stub_person_alpha(bgr)
+
+    monkeypatch.setattr(mattes, "load_photo", _load)
+    monkeypatch.setattr(mattes, "person_alpha", _matte)
+    res = build_layout(LayoutRequest("single_person", tuple(mains), (), None, fmt.key, str(tmp_path / "o")), fmt)
+    assert res.main == mains[2]
+    assert len(alive) == 3  # the 4th and 5th photo are never decoded
+    assert alive_at_matte == [1]  # the two deferred photos hold no pixels
+
+
+@pytest.mark.parametrize("kind", ["inset", "vehicle"])
+def test_main_without_a_usable_second_photo_is_freed(kind: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    fmt = _standin_format()
+    mains = _tagged_photos(tmp_path, "m", 3, 30)
+    missing = SourcePhoto(str(tmp_path / "missing.png"))
+    _stub_rooms(monkeypatch, {})
+    mattes_made: list[weakref.ref] = []
+    alive_before: list[int] = []
+
+    def _matte(bgr: np.ndarray) -> np.ndarray:
+        alive_before.append(sum(ref() is not None for ref in mattes_made))
+        alpha = _stub_person_alpha(bgr)
+        mattes_made.append(weakref.ref(alpha))
+        return alpha
+
+    monkeypatch.setattr(mattes, "person_alpha", _matte)
+    monkeypatch.setattr(mattes, "main_person", lambda bgr, *, alpha, faces: (alpha, faces[0]))
+    req = LayoutRequest(kind, tuple(mains), (missing,), "motorcycle", fmt.key, str(tmp_path / "o"))
+    with pytest.raises(LayoutRejected, match="unreadable_photo"):
+        build_layout(req, fmt)
+    assert alive_before == [0, 0, 0]
+
+
+def test_unreadable_main_is_tried_last_and_reported(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    fmt = _standin_format()
+    _stub_rooms(monkeypatch, {30: 0.2})
+    missing = SourcePhoto(str(tmp_path / "missing.png"))
+    head_only = _tagged_photos(tmp_path, "m", 1, 30)[0]
+    res = build_layout(LayoutRequest("single_person", (missing, head_only), (), None, fmt.key, str(tmp_path / "o")), fmt)
+    assert res.main == head_only
+    assert res.skipped == ("unreadable_photo",)
+
+
+def _darken(photo: SourcePhoto) -> None:
+    img = cv2.imread(photo.path)
+    dark = (img * 0.12).astype(np.uint8)
+    dark[0, 0] = img[0, 0]
+    assert cv2.imwrite(photo.path, dark)
+
+
+def test_dark_faces_are_skipped_for_main_and_circle(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    fmt = _standin_format()
+    mains = _tagged_photos(tmp_path, "m", 2, 30)
+    secs = _tagged_photos(tmp_path, "s", 2, 100)
+    _stub_rooms(monkeypatch, {})
+    _darken(mains[0])
+    _darken(secs[0])
+    res = build_layout(LayoutRequest("inset", tuple(mains), tuple(secs), None, fmt.key, str(tmp_path / "o")), fmt)
+    assert (res.main, res.second) == (mains[1], secs[1])
+    assert res.skipped == ("face_dark", "face_dark")
+
+
+def _inset_on(side: str, fmt: _StandinFormat) -> tuple[np.ndarray, dict]:
+    main = np.full((450, 600, 3), 40, np.uint8)
+    second = np.full((450, 600, 3), (0, 0, 250), np.uint8)
+    return geometry.layout_inset(main, _stub_person_alpha(main), _stub_face(), second, _stub_face(), side, fmt)
+
+
+def _without_left_top(fmt: _StandinFormat) -> _StandinFormat:
+    return replace(fmt, geometry={k: v for k, v in fmt.geometry.items() if k != "second_top_left"})
+
+
+def _circle_rows(layout: np.ndarray, column: int) -> tuple[int, int]:
+    rows = np.where(layout[:, column, 2] > 200)[0]
+    return int(rows.min()), int(rows.max())
+
+
+def test_left_circle_starts_lower_and_right_circle_does_not_move() -> None:
+    fmt = _standin_format()
+    g = fmt.geometry
+    assert (g["second_top"], g["second_top_left"]) == (82, 150)
+    diameter = g["circle_diameter"]
+    centre = {"right": g["circle_margin"] + diameter // 2, "left": 1080 - g["circle_margin"] - diameter // 2}
+    for main_side, top in (("right", 150), ("left", 82)):  # main person right = circle left
+        layout, _ = _inset_on(main_side, fmt)
+        first, last = _circle_rows(layout, centre[main_side])
+        assert first == pytest.approx(top, abs=2)
+        assert last == pytest.approx(top + diameter, abs=2)
+
+    old = _without_left_top(fmt)
+    layout, info = _inset_on("left", fmt)
+    old_layout, old_info = _inset_on("left", old)
+    assert np.array_equal(layout, old_layout) and info == old_info
+    layout, _ = _inset_on("right", old)  # missing key: falls back to second_top
+    assert _circle_rows(layout, centre["right"])[0] == pytest.approx(82, abs=2)
+
+
+def test_left_circle_coverage_uses_the_lowered_disc() -> None:
+    fmt = _standin_format()
+    diameter = fmt.geometry["circle_diameter"]
+    centre_x = fmt.geometry["circle_margin"] + diameter // 2
+    for case, top in ((fmt, 150), (_without_left_top(fmt), 82)):
+        _, info = _inset_on("right", case)
+        disc = np.zeros((1350, 1080), np.uint8)
+        cv2.circle(disc, (centre_x, top + diameter // 2), diameter // 2, 1, -1)
+        x0 = int(round(info["head_x"][0]))  # the stub person is a rectangle from head_top down
+        expected = 100.0 * disc[41:, x0:].sum() / disc.sum()
+        assert info["circle_covered_pct"] == pytest.approx(expected, abs=0.5)
+
+
+@pytest.mark.parametrize("value", [0, -5, 1.5, True, "150"])
+def test_manifest_second_top_left_must_be_a_positive_integer(value: object) -> None:
+    with pytest.raises(ValueError, match="second_top_left"):
+        formats._validate_geometry({"second_top_left": value})
+    formats._validate_geometry({})
+    formats._validate_geometry({"second_top_left": 150})

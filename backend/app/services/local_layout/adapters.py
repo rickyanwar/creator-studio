@@ -3,8 +3,8 @@ from __future__ import annotations
 
 from dataclasses import replace
 import logging
-from pathlib import Path
-from typing import Any, Sequence
+import re
+from typing import Any, Collection, Sequence
 
 from celery.exceptions import SoftTimeLimitExceeded
 
@@ -12,29 +12,18 @@ from app.database import release_read_tx
 from app.services import design_images
 from app.services.local_layout import roles, service, vehicle_check
 from app.services.local_layout.formats import ImageFormat
+from app.services.local_layout.photo_sources import (
+    MAIN_PHOTO_LIMIT, SECOND_PHOTO_LIMIT, _pick_path, _pro_poster_vehicle_photos, _read_bytes_safe,
+    _rows_to_source_photos, _same_person, _speaker_rows, _text_mentions_person, add_verified_portraits, select_poster_people,
+)
 from app.services.local_layout.roles import RoleDecision, TextRoles
 from app.services.local_layout.types import LocalEdit, SourcePhoto
 from app.services.local_layout.vehicle_check import VehicleCandidate
 
 logger = logging.getLogger(__name__)
-_text_mentions_person = vehicle_check.text_mentions_person
-
-
-def _pick_path(obj: Any, attr: str = "path") -> str | None:
-    val = getattr(obj, attr, None)
-    return val if isinstance(val, str) and val.strip() else None
-
-
-def _read_bytes_safe(path: str | None) -> bytes | None:
-    if not isinstance(path, str) or not path.strip():
-        return None
-    try:
-        return Path(path).read_bytes()
-    except OSError:
-        return None
-
-
-_same_person = vehicle_check._same_person
+IG_MAIN_EXTRA_PHOTOS = 4
+IG_SECOND_EXTRA_PHOTOS = 3
+IG_MIN_SECOND_PHOTOS = 2
 
 
 def _fp_niches(fp: Any) -> list[str]:
@@ -90,106 +79,46 @@ def ig_sport_for_fanpage(db: Any, fanpage: Any, sport: str = "") -> str:
     return "MotoGP" if "motogp" in lower else ("UFC" if "ufc" in lower else niches[0])
 
 
-def _is_verified_poster_check(chk: Any) -> bool:
-    cand, q = getattr(chk, "candidate", None), getattr(chk, "quality", 0)
-    return (
-        cand is not None and bool(_pick_path(cand, "path_or_url")) and getattr(chk, "person", None) == "yes"
-        and getattr(chk, "obstructed", True) is False and getattr(chk, "watermark", True) is False
-        and isinstance(q, int) and q >= 3
+def _poster_text_roles(brief: Any, headline: str | None, story_text: str | None) -> TextRoles:
+    def _first(role: str) -> str | None:
+        return next((s.name for s in brief.subjects if s.role == role), None)
+
+    return TextRoles(
+        main=_first("hero"), second=_first("secondary"),
+        people=tuple(s.name for s in brief.subjects if getattr(s, "name", None)),
+        text=" — ".join(p.strip() for p in (headline, story_text) if isinstance(p, str) and p.strip()),
     )
-
-
-def _poster_checks_to_photos(checks: Sequence[Any], subject: str, *, exclude_paths: set[str] | None = None) -> list[SourcePhoto]:
-    seen, out = set(exclude_paths or ()), []
-    for chk in checks:
-        if _is_verified_poster_check(chk) and (path := chk.candidate.path_or_url) not in seen:
-            seen.add(path)
-            out.append(SourcePhoto(path=path, subject=subject, gallery_image_id=getattr(chk.candidate, "gallery_image_id", None)))
-    return out
-
-
-def _rows_to_source_photos(
-    rows: Sequence[Any], subject: str, gallery_by_path: dict[str, Any] | None = None, *, exclude_paths: set[str] | None = None,
-) -> list[SourcePhoto]:
-    seen, out = set(exclude_paths or ()), []
-    for row in rows:
-        if not (path := _pick_path(row, "local_path")) or path in seen:
-            continue
-        seen.add(path)
-        gid = row.id if isinstance(getattr(row, "id", None), int) and not isinstance(row.id, bool) else None
-        if gallery_by_path is not None:
-            gallery_by_path[path] = row
-        out.append(SourcePhoto(path=path, subject=subject, gallery_image_id=gid))
-    return out
-
-
-def _build_secondary_brief(brief: Any, person_name: str, promote_fn: Any) -> Any:
-    from app.services.pro_poster.types import Subject
-
-    sec_subj = next((s for s in brief.subjects if getattr(s, "role", None) == "secondary"), None)
-    if sec_subj is not None and _same_person(sec_subj.name, person_name):
-        return promote_fn(brief)
-    matched = next((s for s in brief.subjects if _same_person(getattr(s, "name", ""), person_name)), None)
-    others = [replace(s, role="mentioned") if getattr(s, "role", None) == "hero" else s for s in brief.subjects if not _same_person(getattr(s, "name", ""), person_name)]
-    return replace(brief, subjects=(Subject(name=person_name, role="hero", team=getattr(matched, "team", None)), *others))
-
-
-def _pro_poster_second_photos(db: Any, brief: Any, decision: RoleDecision, story: str, promote_fn: Any, exclude_paths: set[str]) -> list[SourcePhoto]:
-    if decision.vehicle_only or not decision.second:
-        return []
-    from app.services.pro_poster import photos
-
-    if (sec_brief := _build_secondary_brief(brief, decision.second, promote_fn)) is None:
-        return []
-    release_read_tx(db)
-    sec_sel = photos.select_photos(db, sec_brief, story=story)
-    return _poster_checks_to_photos((getattr(sec_sel, "hero", None), getattr(sec_sel, "portrait", None)), decision.second, exclude_paths=exclude_paths)
-
-
-def _pro_poster_vehicle_photos(
-    db: Any, selection: Any, main_name: str, others: Sequence[str], exclude_paths: set[str], *, vehicle_kind: str = "car", sport: str = "",
-) -> list[SourcePhoto]:
-    # photos.check_photo checks event_match only (not owner); speaker_design.pick_bike_photos has no vision check.
-    cands = [
-        VehicleCandidate(SourcePhoto(path=path, subject=main_name, gallery_image_id=getattr(cand, "gallery_image_id", None)),
-                         caption=cap.strip() if isinstance(cap, str) else "")
-        for chk in getattr(selection, "context", ()) or ()
-        if (cand := getattr(chk, "candidate", None)) is not None and isinstance(path := getattr(cand, "path_or_url", None), str) and path.strip()
-        and (_text_mentions_person(cap := getattr(cand, "caption", None), main_name, others) or _text_mentions_person(getattr(chk, "shows", None), main_name, others))
-    ]
-    return vehicle_check.gather_and_verify_vehicles(db, cands, owner=main_name, vehicle_kind=vehicle_kind, sport=sport, exclude_paths=exclude_paths, others=others)
 
 
 def prepare_pro_poster_edit(
     db: Any, fanpage: Any, job: Any, brief: Any, selection: Any, *,
     headline: str | None, story_text: str | None, story_photo_path: str | None, story: str, promote_fn: Any,
+    promoted_from: str | None = None,
 ) -> tuple[LocalEdit, RoleDecision, ImageFormat] | None:
     """Build a LocalEdit for News Pro poster, returning None on any fallback."""
     try:
         sport = getattr(getattr(brief, "event", None), "series", "") or ""
         if (fmt := service.local_layout_format(db, fanpage, sport)) is None:
             return None
-        hero_subj = next((s for s in brief.subjects if s.role == "hero"), None)
-        sec_subj = next((s for s in brief.subjects if s.role == "secondary"), None)
-        text = " — ".join(p.strip() for p in (headline, story_text) if isinstance(p, str) and p.strip())
-        text_roles = TextRoles(main=hero_subj.name if hero_subj else None, second=sec_subj.name if sec_subj else None,
-                               people=tuple(s.name for s in brief.subjects if getattr(s, "name", None)), text=text)
+        text_roles = _poster_text_roles(brief, headline, story_text)
         job_id, story_bytes = getattr(job, "id", None), _read_bytes_safe(story_photo_path)
         release_read_tx(db)
-        decision = roles.resolve_roles(mode="news", text=text_roles, source_image=story_bytes, sport=sport)
-        if not decision.confident:
-            logger.info("local_layout skipped for pro_poster job=%s (%s)", job_id, decision.reason)
+        seen = roles.resolve_roles(mode="news", text=text_roles, source_image=story_bytes, sport=sport)
+        if not seen.confident:
+            logger.info("local_layout skipped for pro_poster job=%s (%s)", job_id, seen.reason)
             return None
-        main_name = decision.main or (hero_subj.name if hero_subj else "")
-        main_photos = [] if decision.vehicle_only else _poster_checks_to_photos((getattr(selection, "hero", None), getattr(selection, "portrait", None)), main_name)
-        main_paths = {p.path for p in main_photos}
-        second_photos = _pro_poster_second_photos(db, brief, decision, story, promote_fn, main_paths)
-        others = tuple(p for p in (decision.second, *text_roles.people) if p and not _same_person(p, main_name))
+        people = select_poster_people(db, brief, selection, seen, story, promote_fn, promoted_from=promoted_from, job_id=job_id)
+        if people is None:
+            return None
+        # From here on the decision names only people whose photos are really used.
+        decision = replace(seen, main=people.main or None, second=people.second)
+        main_paths = {p.path for p in people.main_photos}
+        others = tuple(p for p in (seen.main, seen.second, *text_roles.people) if p and not _same_person(p, people.main))
         vk = service.resolve_vehicle_kind(decision, sport)
         edit = service.make_local_edit(
-            db, fmt, decision, main_photos=main_photos, second_photos=second_photos, job_id=job_id, sport=sport,
+            db, fmt, decision, main_photos=people.main_photos, second_photos=people.second_photos, job_id=job_id, sport=sport,
             budget_s=service.DEFAULT_BUDGET_S,
-            vehicle_loader=lambda: _pro_poster_vehicle_photos(db, selection, main_name, others, main_paths, vehicle_kind=vk, sport=sport),
+            vehicle_loader=lambda: _pro_poster_vehicle_photos(db, selection, people.main, others, main_paths, vehicle_kind=vk, sport=sport),
         )
         return (edit, decision, fmt) if edit is not None else None
     except SoftTimeLimitExceeded:
@@ -263,10 +192,69 @@ def _ig_main_photos(plan: Any, decision: RoleDecision, main_name: str, *, db: An
     return [SourcePhoto(path=hero_path, subject=main_name, gallery_image_id=getattr(hero_pick, "gallery_id", None))]
 
 
+def _ig_people_photos(
+    db: Any, plan: Any, analysis: Any, decision: RoleDecision, main_name: str, sport: str, used_keys: Collection[str] = (),
+) -> tuple[list[SourcePhoto], list[SourcePhoto]]:
+    """Photos of the main and second person: the plan's own picks first, then verified gallery portraits."""
+    if decision.vehicle_only:
+        return [], []
+    # Plan photos that were not accepted stay out: the portrait search must not bring a refused photo back.
+    plan_paths = {
+        path for pick in (getattr(plan, "hero", None), *(getattr(inst, "pick", None) for inst in getattr(plan, "insets", ()) or ()))
+        if (path := _pick_path(pick))
+    }
+    main = _ig_main_photos(plan, decision, main_name, db=db, sport=sport)
+    if decision.main:
+        main = add_verified_portraits(db, main_name, main, limit=IG_MAIN_EXTRA_PHOTOS, exclude_paths=plan_paths, used_keys=used_keys)
+    if not main:
+        return [], []
+    main_paths = {p.path for p in main}
+    second = _ig_second_photos(plan, analysis, decision, main_paths, db=db, sport=sport)
+    if decision.second and len(second) < IG_MIN_SECOND_PHOTOS:
+        second = add_verified_portraits(
+            db, decision.second, second, limit=IG_SECOND_EXTRA_PHOTOS, exclude_paths=plan_paths | main_paths, used_keys=used_keys,
+        )
+    return main, second
+
+
+def _names_several(subject: str, person: str) -> bool:
+    """True when `subject` joins several names and one of them is `person`."""
+    parts = [part for part in re.split(r"\s+(?:and|und|y|e|et|vs\.?)\s+|\s*[&,/+]\s*", subject) if part.strip()]
+    return len(parts) > 1 and any(_same_person(part, person) for part in parts)
+
+
+def _settle_ig_main(db: Any, analysis: Any, decision: RoleDecision, plan_hero: str, *, has_plan_photo: bool) -> RoleDecision:
+    """Name a real person when the decision names a topic, or somebody the gallery has no photo of.
+
+    - Vehicle-only post with a topic as subject ("2026 crash damage"): the speaker or second person of the post owns
+      the vehicle, else the only person named. The vehicle check still has to confirm it.
+    - The first person has no verified photo and the second one is the plan hero: the plan hero becomes main.
+    """
+    if decision.vehicle_only:
+        named: list[str] = []
+        second = getattr(analysis, "secondary", "") if getattr(analysis, "secondary_kind", "none") == "person" else ""
+        for name in (getattr(analysis, "speaker", ""), second, *(getattr(analysis, "people", ()) or ())):
+            if isinstance(name, str) and name.strip() and not any(_same_person(name, seen) for seen in named):
+                named.append(name.strip())
+        is_topic = not any(_same_person(decision.main, name) for name in named)
+        explicit = next((name.strip() for name in (getattr(analysis, "speaker", ""), second) if isinstance(name, str) and name.strip()), None)
+        owner = explicit or (named[0] if len(named) == 1 else None)
+        return replace(decision, main=owner) if is_topic and owner else decision
+    if not has_plan_photo or not decision.main or _same_person(decision.main, plan_hero) or not _same_person(decision.second, plan_hero):
+        return decision
+    if add_verified_portraits(db, decision.main, (), limit=IG_MAIN_EXTRA_PHOTOS, exclude_paths=set()):
+        return decision
+    return replace(decision, main=plan_hero, second=None)
+
+
 def prepare_ig_redesign_edit(
     db: Any, fanpage: Any, job: Any, post: Any, analysis: Any, plan: Any, layout: str, source_image_bytes: bytes, sport: str,
+    used_photo_keys: Collection[str] = (),
 ) -> tuple[LocalEdit, RoleDecision, ImageFormat] | None:
-    """Build a LocalEdit for IG recreate redesign_card, returning None on any fallback."""
+    """Build a LocalEdit for IG recreate redesign_card, returning None on any fallback.
+
+    A plan without any hero photo is allowed: the main person then only gets verified gallery portraits.
+    """
     try:
         if layout not in ("inset", "inset2", "solo", "action") or getattr(analysis, "scenario", "none") in ("transfer", "rumor", "hypothetical"):
             return None
@@ -283,13 +271,17 @@ def prepare_ig_redesign_edit(
         if not decision.confident:
             logger.info("local_layout skipped for ig job=%s (%s)", job_id, decision.reason)
             return None
-        if not decision.vehicle_only and decision.main and plan_hero and not _same_person(decision.main, plan_hero):
+        has_plan_photo = _pick_path(getattr(plan, "hero", None)) is not None
+        if has_plan_photo and decision.main and not _same_person(decision.main, plan_hero) and _names_several(plan_hero, decision.main):
+            # "Lance Stroll and Yael": the plan photo was checked for the pair, so only portraits of the main person count.
+            plan, has_plan_photo = replace(plan, hero=None), False
+        decision = _settle_ig_main(db, analysis, decision, plan_hero, has_plan_photo=has_plan_photo)
+        if has_plan_photo and not decision.vehicle_only and decision.main and plan_hero and not _same_person(decision.main, plan_hero):
             logger.info("local_layout skipped for ig job=%s: decision main %r != plan hero %r", job_id, decision.main, plan_hero)
             return None
         main_name = decision.main or plan_hero
-        main_photos = _ig_main_photos(plan, decision, main_name, db=db, sport=eff_sport)
+        main_photos, second_photos = _ig_people_photos(db, plan, analysis, decision, main_name, eff_sport, used_photo_keys)
         main_paths = {p.path for p in main_photos}
-        second_photos = _ig_second_photos(plan, analysis, decision, main_paths, db=db, sport=eff_sport)
         others = tuple(p for p in (decision.second, *people) if p and not _same_person(p, main_name))
         vk = service.resolve_vehicle_kind(decision, eff_sport)
         edit = service.make_local_edit(
@@ -305,38 +297,6 @@ def prepare_ig_redesign_edit(
         return None
 
 
-def _verify_speaker_rows(db: Any, name: str, candidates: Sequence[Any]) -> list[Any]:
-    from app.services import speaker_design
-
-    if not (preloaded := [(cand, _read_bytes_safe(path)) for cand in candidates if (path := _pick_path(cand, "local_path"))]):
-        return []
-    release_read_tx(db)
-    return [cand for cand, raw in preloaded if speaker_design.verify_speaker_photo(raw if raw is not None else cand, name) == "yes"]
-
-
-def _pick_and_verify_speaker(db: Any, name: str, *, mood: str) -> list[Any]:
-    from app.services import speaker_design
-
-    try:
-        try:
-            cands = speaker_design.pick_speaker_photos(db, name, mood=mood)
-        except TypeError:
-            cands = speaker_design.pick_speaker_photos(db, name)
-    except SoftTimeLimitExceeded:
-        raise
-    except Exception as exc:
-        logger.warning("local_layout: pick_speaker_photos failed for %r: %s", name, exc)
-        return []
-    return _verify_speaker_rows(db, name, cands or ())
-
-
-def _speaker_main_rows(db: Any, speaker: str, main_name: str, mood: str, verified: Sequence[Any], candidates: Sequence[Any]) -> list[Any]:
-    if not _same_person(main_name, speaker):
-        return _pick_and_verify_speaker(db, main_name, mood=mood)
-    verified_ids = {id(r) for r in verified}
-    return list(verified) + _verify_speaker_rows(db, speaker, [c for c in candidates if id(c) not in verified_ids])
-
-
 def _gather_speaker_photos(
     db: Any, job_id: Any, speaker: str, decision: RoleDecision, mood: str, verified: Sequence[Any], candidates: Sequence[Any],
     *, include_vehicles: bool = True, others: Sequence[str] = (), vehicle_kind: str = "car", sport: str = "",
@@ -345,14 +305,14 @@ def _gather_speaker_photos(
     main_name = decision.main or speaker
     main_photos: list[SourcePhoto] = []
     if not decision.vehicle_only:
-        main_rows = _speaker_main_rows(db, speaker, main_name, mood, verified, candidates)
+        main_rows = _speaker_rows(db, speaker, main_name, mood, verified, candidates, limit=MAIN_PHOTO_LIMIT)
         if not main_rows and not _same_person(main_name, speaker):
             logger.info("local_layout skipped for speaker job=%s: swapped main %r has no verified photo", job_id, main_name)
             return None
         main_photos = _rows_to_source_photos(main_rows, main_name, gallery_by_path)
     main_paths, second_photos = {p.path for p in main_photos}, []
     if not decision.vehicle_only and decision.second:
-        sec_rows = list(verified) if (_same_person(decision.second, speaker) and verified) else _pick_and_verify_speaker(db, decision.second, mood=mood)
+        sec_rows = _speaker_rows(db, speaker, decision.second, mood, verified, candidates, limit=SECOND_PHOTO_LIMIT)
         second_photos = _rows_to_source_photos(sec_rows, decision.second, gallery_by_path, exclude_paths=main_paths)
     # speaker_design.pick_bike_photos trusts the gallery keyword and runs no vision check.
     vehicle_photos = vehicle_check.gather_and_verify_vehicles(

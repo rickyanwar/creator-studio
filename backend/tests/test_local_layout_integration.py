@@ -129,6 +129,15 @@ def _sqlite_array_result_processor(orig_rp):
     return _proc
 
 
+@pytest.fixture(autouse=True)
+def no_live_vision(monkeypatch):
+    """Any vision call a test does not mock fails at once (the checks then fail closed) instead of using the network."""
+    def _refuse(*args, **kwargs):
+        raise RuntimeError("vision is not available in tests")
+
+    monkeypatch.setattr("app.services.design_images._vision_chat", _refuse)
+
+
 @pytest.fixture
 def storage(tmp_path, monkeypatch):
     monkeypatch.setattr(get_settings(), "storage_base_path", str(tmp_path))
@@ -178,8 +187,10 @@ def _set_enabled(db, enabled: bool) -> None:
     db.commit()
 
 
-def _make_brief(job_id: int = 10, *, second: str | None = "Oscar Piastri", series: str = "Formula 1") -> PosterBrief:
-    subjs = [Subject(name="Lando Norris", role="hero", team="McLaren")]
+def _make_brief(
+    job_id: int = 10, *, hero: str = "Lando Norris", second: str | None = "Oscar Piastri", series: str = "Formula 1",
+) -> PosterBrief:
+    subjs = [Subject(name=hero, role="hero", team="McLaren")]
     if second:
         subjs.append(Subject(name=second, role="secondary", team="McLaren"))
     return PosterBrief(
@@ -258,13 +269,15 @@ def test_pro_poster_switch_off_identical_and_on_success_and_fallbacks(db, storag
     _set_enabled(db, True)
     fake_run, created_dirs = _fake_run_layout_factory()
     qa_refs: list[bytes | None] = []
+    qa_kwargs: list[dict] = []
 
     def fake_select(_db, b, **kw):
         hero = next(s for s in b.subjects if s.role == "hero")
         return sel_main if hero.name == "Lando Norris" else sel_sec
 
-    def fake_qa(img, b, *, hero_ref_bytes=None, headline=None):
+    def fake_qa(img, b, *, hero_ref_bytes=None, headline=None, **kwargs):
         qa_refs.append(hero_ref_bytes)
+        qa_kwargs.append(kwargs)
         return QAResult(passed=True, scores={"identity": 5})
 
     decision = RoleDecision(True, "Lando Norris", "Oscar Piastri", False, "car", "text confirmed by image")
@@ -284,6 +297,7 @@ def test_pro_poster_switch_off_identical_and_on_success_and_fallbacks(db, storag
     assert req_on.size == "1024x1280"
     assert req_on.prompt != "LEGACY PROMPT"
     assert qa_refs[-1] == Path(hero_path).read_bytes()
+    assert qa_kwargs[-1] == {"real_photos": True, "hero_name": "Lando Norris"}
     assert created_dirs and not created_dirs[-1].exists()
     assert job.design_analysis_json["local_layout"] == {
         "format": "real_photo_v1", "kind": "inset", "main": "Lando Norris", "second": "Oscar Piastri", "reason": "text confirmed by image"
@@ -334,6 +348,7 @@ def test_pro_poster_switch_off_identical_and_on_success_and_fallbacks(db, storag
              patch("app.services.pro_poster.qa.check_safety", side_effect=fake_qa):
             compose_pro_poster(db, fp, job, article)
         assert seen_reqs[-1] == GenerationRequest(layout="inset", refs=legacy_dir.refs, prompt="LEGACY PROMPT", size=legacy_dir.size)
+        assert qa_kwargs[-1] == {"real_photos": False, "hero_name": None}
         assert "local_layout" not in job.design_analysis_json
 
     # (d) face_ref never used, and context photo of another driver never used as vehicle
@@ -361,18 +376,28 @@ def test_pro_poster_switch_off_identical_and_on_success_and_fallbacks(db, storag
             compose_pro_poster(db, fp, job, article)
     assert created_dirs and not created_dirs[-1].exists()
 
-    # (g) promoted_from skips new method; unexpected exception falls back cleanly; extra image-only person gets synthetic brief
+    # (g) A promoted story uses the local layout too, without the person who has no photo
     job.design_analysis_json = {}
+    promoted_dec = RoleDecision(True, "Oscar Piastri", "Lando Norris", False, "car", "text confirmed by image")
     with patch("app.services.pro_poster.pipeline.build_brief", return_value=brief), \
          patch("app.services.story_photo.fetch_story_photo", return_value=story_path.read_bytes()), \
          patch("app.services.pro_poster.photos.select_photos", side_effect=[PhotoSelection(hero=None), sel_sec]), \
          patch("app.services.pro_poster.art_direction.direct", return_value=legacy_dir), \
-         patch("app.services.local_layout.roles.resolve_roles") as mock_roles_prom, \
+         patch("app.services.local_layout.roles.resolve_roles", return_value=promoted_dec), \
+         patch("app.services.local_layout.service.run_layout", side_effect=fake_run), \
          patch("app.services.pro_poster.pipeline.generate_ex", side_effect=fake_gen), \
          patch("app.services.pro_poster.qa.check_safety", side_effect=fake_qa):
         compose_pro_poster(db, fp, job, article)
-    mock_roles_prom.assert_not_called()
+    assert seen_reqs[-1].refs[1] == sec_path and len(seen_reqs[-1].refs) == 3
+    assert job.design_analysis_json["pro_poster_promoted"] == {"from": "Lando Norris", "to": "Oscar Piastri"}
+    assert job.design_analysis_json["local_layout"]["kind"] == "single_person"
+    assert job.design_analysis_json["local_layout"]["main"] == "Oscar Piastri"
+    assert job.design_analysis_json["local_layout"]["second"] is None
+    assert qa_refs[-1] == Path(sec_path).read_bytes()
+    assert qa_kwargs[-1] == {"real_photos": True, "hero_name": "Oscar Piastri"}
 
+    # (h) Unexpected exception falls back cleanly; an extra image-only person gets a synthetic brief
+    job.design_analysis_json = {}
     seen_sec_briefs: list[PosterBrief] = []
     extra_sec_path = _write_img(storage / "leclerc.jpg", (200, 30, 30))
     sel_leclerc = PhotoSelection(hero=_check(extra_sec_path, gid=33))
@@ -1268,7 +1293,7 @@ def test_session_clean_not_dirty_or_in_tx_during_vision_and_layout(storage, monk
             raw.commit()
             dbl = _SessionDouble(raw)
             fp, job, art = dbl.get(TargetFanpage, 1), dbl.get(PublishJob, 10), dbl.get(ScrapedArticle, 1)
-            brief = _make_brief(10, second=None)
+            brief = _make_brief(10, hero="Max Verstappen", second=None)
             sel = PhotoSelection(hero=_check(hero_path, gid=1), context=(_check(car_path, gid=None, role="context", person="no", caption="max verstappen", shows="Max car"),))
             legacy_dir = ArtDirection(layout="hero_solo", prompt="L", refs=(hero_path,))
             fake_run, _ = _fake_run_layout_factory()
@@ -1427,7 +1452,7 @@ def test_adapters_budgets_and_soft_time_limit_propagation(db, storage):
                             inset_contexts=(), moment_summary="m", radio_lines=(), weather="none", people=("Max Verstappen",))
     plan = PhotoPlan(hero=PhotoPick(path=hero_path, source="gallery", gallery_id=1, url=None, label="face", reason="ok"),
                      inset=None, insets=(), extra=(), notes=(), inset_is_distinct=False)
-    brief = _make_brief(690, second=None)
+    brief = _make_brief(690, hero="Max Verstappen", second=None)
     sel = PhotoSelection(hero=_check(hero_path, gid=1))
 
     with patch("app.services.local_layout.roles.resolve_roles", return_value=dec), \
@@ -1510,3 +1535,391 @@ def test_ig_redesign_codex_single_vehicle_skips_identity_qa_e2e(db, storage):
 
     assert res_brand.ok is False
     assert "source_branding" in res_brand.problems
+
+
+# ── 6. TASK-G1 (who is main, QA reference, IG rescue, more Facebook photos) ───
+
+
+def _news_job(db, article_id: int, job_id: int):
+    article = ScrapedArticle(id=article_id, news_source_id=1, scraped_title="Norris and Piastri", scraped_content="Story", article_url=f"http://x/{article_id}")
+    job = PublishJob(id=job_id, fanpage_id=1, content_type=ContentType.news_content, source_article_id=article_id,
+                     status=PublishJobStatus.rendering, design_title="Norris and Piastri", design_analysis_json={}, is_deleted=False)
+    db.add_all([article, job])
+    db.commit()
+    return article, job
+
+
+def _compose_news(db, article, job, brief, select, decision, *, qa, gen, run):
+    with patch("app.services.pro_poster.pipeline.build_brief", return_value=brief), \
+         patch("app.services.story_photo.fetch_story_photo", return_value=None), \
+         patch("app.services.pro_poster.photos.select_photos", side_effect=select), \
+         patch("app.services.pro_poster.art_direction.direct", return_value=ArtDirection(layout="hero_solo", prompt="LEGACY", refs=("legacy.jpg",))), \
+         patch("app.services.local_layout.roles.resolve_roles", return_value=decision), \
+         patch("app.services.speaker_design.pick_bike_photos", return_value=[]), \
+         patch("app.services.local_layout.service.run_layout", side_effect=run), \
+         patch("app.services.pro_poster.pipeline.generate_ex", side_effect=gen), \
+         patch("app.services.pro_poster.qa.check_safety", side_effect=qa):
+        return compose_pro_poster(db, db.get(TargetFanpage, 1), job, article)
+
+
+def test_pro_poster_main_is_not_the_brief_hero(db, storage):
+    norris = _write_img(storage / "g_norris.jpg", (50, 80, 120))
+    piastri = _write_img(storage / "g_piastri.jpg", (120, 80, 50))
+    article, job = _news_job(db, 161, 261)
+    selections = {"Lando Norris": PhotoSelection(hero=_check(norris, gid=11)), "Oscar Piastri": PhotoSelection(hero=_check(piastri, gid=22))}
+    qa_calls: list[dict] = []
+    seen_reqs: list[GenerationRequest] = []
+    fake_run, _ = _fake_run_layout_factory()
+
+    def select(_db, b, **kw):
+        return selections[b.subjects[0].name]
+
+    def qa(img, b, **kw):
+        qa_calls.append(kw)
+        return QAResult(passed=True)
+
+    def gen(_db, req, **kw):
+        seen_reqs.append(req)
+        return GenerationResult(_png_bytes((240, 240, 10)), "gptcli", {}, None)
+
+    swapped = RoleDecision(True, "Oscar Piastri", "Lando Norris", False, "car", "ok")
+    _compose_news(db, article, job, _make_brief(261), select, swapped, qa=qa, gen=gen, run=fake_run)
+    # Each person is shown with their own photo, and QA compares with the person who is really the main one.
+    assert seen_reqs[-1].refs[1:3] == (piastri, norris)
+    assert (job.design_analysis_json["local_layout"]["main"], job.design_analysis_json["local_layout"]["second"]) == ("Oscar Piastri", "Lando Norris")
+    assert qa_calls[-1]["hero_ref_bytes"] == Path(piastri).read_bytes()
+    assert qa_calls[-1]["hero_name"] == "Oscar Piastri" and qa_calls[-1]["real_photos"] is True
+
+    # No verified photo of that person: never the hero's photo under the other name, the usual request is used.
+    selections["Oscar Piastri"] = PhotoSelection(hero=None)
+    _compose_news(db, article, job, _make_brief(261), select, swapped, qa=qa, gen=gen, run=fake_run)
+    assert seen_reqs[-1].refs == ("legacy.jpg",)
+    assert "local_layout" not in job.design_analysis_json
+    assert qa_calls[-1]["real_photos"] is False and qa_calls[-1]["hero_ref_bytes"] == Path(norris).read_bytes()
+
+
+def test_pro_poster_drops_local_layout_when_main_photo_is_unreadable(db, storage):
+    article, job = _news_job(db, 162, 262)
+    sel = PhotoSelection(hero=_check(str(storage / "missing.jpg"), gid=11))
+    seen_reqs: list[GenerationRequest] = []
+    fake_run, created_dirs = _fake_run_layout_factory()
+
+    def gen(_db, req, **kw):
+        seen_reqs.append(req)
+        return GenerationResult(_png_bytes((240, 240, 10)), "gptcli", {}, None)
+
+    decision = RoleDecision(True, "Lando Norris", None, False, "car", "ok")
+    _compose_news(db, article, job, _make_brief(262, second=None), lambda *a, **k: sel, decision,
+                  qa=lambda *a, **k: QAResult(passed=True), gen=gen, run=fake_run)
+    assert seen_reqs[-1].refs == ("legacy.jpg",)
+    assert created_dirs and not created_dirs[-1].exists()
+    assert "local_layout" not in job.design_analysis_json
+
+
+def _ig_case(storage, *, hero: PhotoPick, insets: tuple = ()):
+    analysis = PostAnalysis(
+        type="quote", text="q", speaker="Max Verstappen", main_subject="Max Verstappen",
+        secondary_kind="person", secondary="Charles Leclerc", inset_context="", inset_query="",
+        inset_contexts=(), moment_summary="m", radio_lines=(), weather="none", people=("Max Verstappen", "Charles Leclerc"),
+    )
+    plan = PhotoPlan(hero=hero, inset=None, insets=insets, extra=(), notes=(), inset_is_distinct=False)
+    return analysis, plan
+
+
+def _run_ig(db, analysis, plan, decision, rows_by_name, verify):
+    """Return (picks, make_local_edit kwargs) of one prepare_ig_redesign_edit call."""
+    picks: list[tuple[str, str, int]] = []
+    edits: list[dict] = []
+
+    def pick(_db, name, mood="any", limit=2):
+        picks.append((name, mood, limit))
+        return rows_by_name.get(name, [])[:limit]
+
+    with patch("app.services.local_layout.roles.resolve_roles", return_value=decision), \
+         patch("app.services.speaker_design.pick_speaker_photos", side_effect=pick), \
+         patch("app.services.speaker_design.verify_speaker_photo", side_effect=verify), \
+         patch("app.services.local_layout.service.make_local_edit", side_effect=lambda *a, **k: edits.append(k)):
+        adapters.prepare_ig_redesign_edit(
+            db, db.get(TargetFanpage, 1), SimpleNamespace(id=1), SimpleNamespace(original_caption=""), analysis, plan, "solo", b"src", "Formula 1",
+        )
+    return picks, (edits[0] if edits else None)
+
+
+def test_ig_adds_verified_portraits_and_rescues_an_unusable_plan_hero(db, storage):
+    crop = _write_img(storage / "g_crop.jpg", (1, 1, 1))
+    max_rows = [SimpleNamespace(id=i, local_path=_write_img(storage / f"g_max{i}.jpg", (i, 10, 10))) for i in range(1, 7)]
+    cl_rows = [SimpleNamespace(id=i, local_path=_write_img(storage / f"g_cl{i}.jpg", (10, i, 10))) for i in range(11, 16)]
+    rows = {"Max Verstappen": max_rows, "Charles Leclerc": cl_rows}
+    decision = RoleDecision(True, "Max Verstappen", "Charles Leclerc", False, "car", "ok")
+    refused = Path(max_rows[1].local_path).read_bytes()
+
+    def verify(raw, name):
+        return "no" if raw == refused else "yes"
+
+    # The plan hero is a crop of the source post (never usable): gallery portraits that pass the check are used.
+    analysis, plan = _ig_case(storage, hero=PhotoPick(path=crop, source="source_post", gallery_id=None, url=None, label="face", reason="crop"))
+    picks, edit = _run_ig(db, analysis, plan, decision, rows, verify)
+    assert picks == [("Max Verstappen", "any", 4), ("Charles Leclerc", "any", 3)]
+    assert [p.path for p in edit["main_photos"]] == [max_rows[i].local_path for i in (0, 2, 3)]
+    assert {p.subject for p in edit["main_photos"]} == {"Max Verstappen"}
+    assert [p.path for p in edit["second_photos"]] == [r.local_path for r in cl_rows[:3]]
+    assert {p.subject for p in edit["second_photos"]} == {"Charles Leclerc"}
+
+    # A usable plan hero stays first and is not checked or listed twice.
+    analysis, plan = _ig_case(storage, hero=PhotoPick(path=max_rows[0].local_path, source="gallery", gallery_id=1, url=None, label="face", reason="ok"))
+    _, edit = _run_ig(db, analysis, plan, decision, rows, lambda raw, name: "yes")
+    assert [p.path for p in edit["main_photos"]] == [r.local_path for r in max_rows[:4]]
+
+    # A plan hero refused by the identity check does not come back through the portrait search.
+    analysis, plan = _ig_case(storage, hero=PhotoPick(path=max_rows[0].local_path, source="gallery", gallery_id=1, url=None, label="action", reason="ok"))
+    with patch("app.services.design_images.vision_verify_subject", return_value={"match": False, "confidence": 0.9}):
+        _, edit = _run_ig(db, analysis, plan, decision, {"Max Verstappen": max_rows[:1]}, lambda raw, name: "yes")
+    assert edit["main_photos"] == []
+
+    # Two usable insets are enough: no search for the second person.
+    insets = tuple(
+        InsetPlan(pick=PhotoPick(path=r.local_path, source="gallery", gallery_id=r.id, url=None, label="face", reason="ok"), mode="real", context_desc="Charles Leclerc")
+        for r in cl_rows[:2]
+    )
+    analysis, plan = _ig_case(storage, hero=PhotoPick(path=crop, source="source_post", gallery_id=None, url=None, label="face", reason="crop"), insets=insets)
+    picks, edit = _run_ig(db, analysis, plan, decision, rows, lambda raw, name: "yes")
+    assert [name for name, _, _ in picks] == ["Max Verstappen"]
+    assert [p.path for p in edit["second_photos"]] == [r.local_path for r in cl_rows[:2]]
+
+    # Vehicle-only posts never search for portraits.
+    picks, _ = _run_ig(db, analysis, plan, RoleDecision(True, "Max Verstappen", None, True, "car", "ok"), rows, verify)
+    assert picks == []
+
+
+def test_speaker_adapter_uses_up_to_five_main_and_three_second_photos(db, storage):
+    rows = {
+        name: [SimpleNamespace(id=base + i, local_path=_write_img(storage / f"g_sp{base + i}.jpg", (base, i, 10))) for i in range(7)]
+        for name, base in (("Marc Marquez", 100), ("Alex Marquez", 200))
+    }
+    refused = Path(rows["Marc Marquez"][2].local_path).read_bytes()
+    picks: list[tuple[str, int]] = []
+    edits: list[dict] = []
+
+    def pick(_db, name, mood="any", limit=2):
+        picks.append((name, limit))
+        return rows[name][:limit]
+
+    with patch("app.services.local_layout.roles.resolve_roles", return_value=RoleDecision(True, "Marc Marquez", "Alex Marquez", False, "motorcycle", "ok")), \
+         patch("app.services.speaker_design.pick_speaker_photos", side_effect=pick), \
+         patch("app.services.speaker_design.verify_speaker_photo", side_effect=lambda raw, name: "no" if raw == refused else "yes"), \
+         patch("app.services.local_layout.service.make_local_edit", side_effect=lambda *a, **k: edits.append(k)):
+        adapters.prepare_speaker_edit(
+            db, db.get(TargetFanpage, 1), SimpleNamespace(id=1), speaker="Marc Marquez", subjects=["Alex Marquez"], article_text="a",
+            sport="MotoGP", mood="serious", content_kind="facebook", source_image_path=None, source_text="q",
+            verified_speakers=rows["Marc Marquez"][:1], candidate_speakers=rows["Marc Marquez"][:2],
+        )
+    assert picks == [("Marc Marquez", 5), ("Alex Marquez", 3)]
+    assert [p.path for p in edits[0]["main_photos"]] == [rows["Marc Marquez"][i].local_path for i in (0, 1, 3, 4)]
+    assert [p.path for p in edits[0]["second_photos"]] == [r.local_path for r in rows["Alex Marquez"][:3]]
+
+
+# ── 7. IG post without a plan hero, and the photos recorded as used ───────────
+
+KIMI = "Kimi Antonelli"
+
+
+def _kimi_rows(db, storage, count: int = 6) -> list[str]:
+    """Add gallery face photos of the main person, newest first; return their paths."""
+    paths = [_write_img(storage / f"kimi{i}.jpg", (i * 20, 30, 60)) for i in range(count)]
+    db.add_all([
+        GalleryImage(id=700 + i, keyword="kimi antonelli", source_image_url=f"https://x/kimi{i}", local_path=path, public_url=f"p{i}",
+                     width=600, height=800, source_engine="getty", label="face", attributes={"shot_type": "half_body"},
+                     captured_at=datetime(2026, 1, 20 - i))
+        for i, path in enumerate(paths)
+    ])
+    db.commit()
+    return paths
+
+
+def _kimi_analysis(**kw) -> PostAnalysis:
+    fields = dict(
+        type="quote", text="q", speaker=KIMI, main_subject=KIMI, secondary_kind="none", secondary="", inset_context="",
+        inset_query="", inset_contexts=(), moment_summary="m", radio_lines=(), weather="none", people=(KIMI,),
+    )
+    return PostAnalysis(**{**fields, **kw})
+
+
+def _redesign(db, storage, *, plan, analysis, roles_decision, layout="solo", decision=None, used=frozenset(), run=None, engine="gptcli"):
+    """Run redesign_card with mocked AI. Returns (result, requests, job, identity mock, run mock)."""
+    src = _write_img(storage / "rescue_src.jpg", (9, 9, 9))
+    post = Post(id=801, ig_source_id=9, ig_media_id="m801", media_type="image", image_local_paths=[src], original_caption="Kimi")
+    job = PublishJob(id=901, fanpage_id=1, post_id=801, content_type=ContentType.ig_recreate, status=PublishJobStatus.rendering,
+                     design_title="Kimi", design_analysis_json={}, is_deleted=False)
+    requests: list[GenerationRequest] = []
+
+    def gen(_db, req, **kw):
+        requests.append(req)
+        return GenerationResult(_png_bytes((220, 210, 50)), engine, {}, None)
+
+    run_mock = MagicMock(side_effect=run or _fake_run_layout_factory()[0])
+    with patch("app.services.redesign_pipeline.plan_photos", return_value=plan), \
+         patch("app.services.redesign_pipeline.choose_layout", return_value=SimpleNamespace(layout=layout)), \
+         patch("app.services.redesign_pipeline.decision_photo_keys", return_value=set(used)), \
+         patch("app.services.redesign_pipeline.qa_enabled", return_value=True), \
+         patch("app.services.redesign_pipeline.check_identity", return_value=SimpleNamespace(passed=True, reason="ok")) as identity, \
+         patch("app.services.redesign_pipeline.check_generated", return_value=SimpleNamespace(passed=True, problems=())) as full_qa, \
+         patch("app.services.local_layout.roles.resolve_roles", return_value=roles_decision) as resolve, \
+         patch("app.services.speaker_design._usable_face", return_value=True), \
+         patch("app.services.speaker_design.verify_speaker_photo", return_value="yes"), \
+         patch("app.services.speaker_design.pick_bike_photos", return_value=[]), \
+         patch("app.services.local_layout.service.run_layout", run_mock), \
+         patch("app.services.redesign_pipeline.generate_ex", side_effect=gen), \
+         patch("app.services.redesign_pipeline._finish_card", return_value=(str(storage / "o.png"), "http://x/o.png")):
+        res = redesign_pipeline.redesign_card(db, post=post, fanpage=db.get(TargetFanpage, 1), job=job, decision=decision, pre_analysis=analysis)
+    return SimpleNamespace(res=res, requests=requests, job=job, identity=identity, full_qa=full_qa, resolve=resolve, run=run_mock)
+
+
+NO_HERO_PLAN = PhotoPlan(hero=None, inset=None, insets=(), extra=(), notes=("Nothing found for hero",), inset_is_distinct=False)
+KIMI_DECISION = RoleDecision(True, KIMI, None, False, "car", "image confirmed")
+
+
+@pytest.mark.parametrize("engine", ["gptcli", "9router"])
+def test_ig_without_plan_hero_is_rescued_by_verified_gallery_portraits(db, storage, engine):
+    paths = _kimi_rows(db, storage)
+    radar = RadarStoryDecision(id=5, story_id=77, used_photo_key="old.jpg")
+    out = _redesign(db, storage, plan=NO_HERO_PLAN, analysis=_kimi_analysis(), roles_decision=KIMI_DECISION, decision=radar, engine=engine)
+
+    assert out.res.ok is True and out.res.problems == []
+    assert len(out.requests) == 1 and out.requests[0].refs[1] == paths[0]
+    assert [p.path for p in out.run.call_args.args[0].main] == paths[:4]
+    assert "real photo format real_photo_v1" in out.res.engine_note
+    assert out.job.design_analysis_json["local_layout"]["main"] == KIMI
+    # Identity QA compares with the photo that was really used.
+    if engine == "gptcli":
+        assert out.identity.call_args.args[0] == Path(paths[0]).read_bytes()
+        assert out.identity.call_args.kwargs["subject"] == KIMI
+    else:
+        assert out.full_qa.call_args.kwargs["hero_ref_path"] == paths[0]
+    assert radar.used_photo_key == f"old.jpg|{paths[0]}|https://x/kimi0"
+
+
+def test_ig_rescue_skips_photos_another_fanpage_used_for_the_story(db, storage):
+    paths = _kimi_rows(db, storage)
+    radar = RadarStoryDecision(id=5, story_id=77)
+    used = {paths[0], "https://x/kimi1", "702"}
+    out = _redesign(db, storage, plan=NO_HERO_PLAN, analysis=_kimi_analysis(), roles_decision=KIMI_DECISION, decision=radar, used=used)
+    assert [p.path for p in out.run.call_args.args[0].main] == paths[3:]
+    assert radar.used_photo_key == f"{paths[3]}|https://x/kimi3"
+
+
+def test_ig_without_plan_hero_keeps_the_old_failure_when_rescue_is_not_possible(db, storage):
+    _kimi_rows(db, storage)
+    base = dict(plan=NO_HERO_PLAN, analysis=_kimi_analysis(), roles_decision=KIMI_DECISION)
+
+    def failure(**kw):
+        out = _redesign(db, storage, **{**base, **kw})
+        assert out.requests == []
+        return out
+
+    _set_enabled(db, False)
+    off = failure()
+    assert off.resolve.call_count == 0
+    assert off.res.ok is False and off.res.problems == ["No hero photo found"] and off.res.layout == "solo"
+    _set_enabled(db, True)
+
+    # Never asked: team radio layout, or no person named by the analysis.
+    assert failure(layout="team_radio").resolve.call_count == 0
+    team = _kimi_analysis(speaker="", main_subject="Mercedes", people=())
+    assert failure(analysis=team).resolve.call_count == 0
+    # Asked, but no edit: exactly the result of today.
+    for kw in (
+        {"roles_decision": RoleDecision(False, None, None, False, "none", "unsure")},
+        {"run": LayoutRejected("no_face")},
+        {"roles_decision": RoleDecision(True, "Nobody Known", None, False, "car", "ok")},
+    ):
+        out = failure(**kw)
+        assert out.resolve.call_count == 1
+        assert out.res == off.res
+
+
+def test_ig_without_plan_hero_follows_the_person_in_the_image(db, storage):
+    """The guard 'decision main differs from the plan hero' only protects a plan that has a hero photo."""
+    paths = _kimi_rows(db, storage)
+    analysis = _kimi_analysis(speaker="Toto Wolff", main_subject="Toto Wolff", people=("Toto Wolff", KIMI))
+    out = _redesign(db, storage, plan=NO_HERO_PLAN, analysis=analysis, roles_decision=KIMI_DECISION)
+    assert out.res.ok is True and out.requests[0].refs[1] == paths[0]
+    assert out.identity.call_args.kwargs["subject"] == KIMI
+
+    toto = _write_img(storage / "toto.jpg", (5, 5, 5))
+    with_hero = PhotoPlan(hero=PhotoPick(path=toto, source="gallery", gallery_id=1, url=None, label="face", reason="ok"),
+                          inset=None, insets=(), extra=(), notes=(), inset_is_distinct=False)
+    out = _redesign(db, storage, plan=with_hero, analysis=analysis, roles_decision=KIMI_DECISION)
+    assert out.run.call_count == 0 and out.requests[0].refs == (toto,)
+
+
+def test_used_photo_keys_record_what_the_edit_really_shows(db, storage):
+    from app.services.local_layout.types import LocalEdit
+
+    paths = _kimi_rows(db, storage, 2)
+    plan = PhotoPlan(
+        hero=PhotoPick(path="plan.jpg", source="jina", gallery_id=None, url="https://x/plan", label="face", reason=""),
+        inset=PhotoPick(path="crop.jpg", source="source_post", gallery_id=None, url=None, label="face", reason=""),
+        insets=(), extra=(), notes=(),
+    )
+    assert redesign_pipeline._used_photo_keys(db, plan, None) == ["plan.jpg", "https://x/plan"]
+
+    def edit(main, second):
+        return LocalEdit(format_key="f", kind="inset", refs=(), prompt="", size="", main=main, second=second)
+
+    rescued = edit(SourcePhoto(paths[0], KIMI, 700), SourcePhoto(paths[1], "B", 701))
+    assert redesign_pipeline._used_photo_keys(db, plan, rescued) == [paths[0], "https://x/kimi0", paths[1], "https://x/kimi1"]
+    assert redesign_pipeline._used_photo_keys(db, plan, edit(SourcePhoto("plan.jpg", "A"), None)) == ["plan.jpg", "https://x/plan"]
+
+
+# ── 8. A topic or an unknown person named as the main subject ─────────────────
+
+
+from app.services.local_layout import adapters as ig_adapters  # noqa: E402
+
+
+def _decision(main, second=None, *, vehicle_only=False):
+    from app.services.local_layout.roles import RoleDecision
+
+    return RoleDecision(confident=True, main=main, second=second, vehicle_only=vehicle_only, vehicle_kind="car", reason="t")
+
+
+@pytest.mark.parametrize(
+    "main, people, expected",
+    [
+        ("2026 F1 crash damage", ("Ollie Bearman",), "Ollie Bearman"),
+        ("2026 F1 crash damage", ("Ollie Bearman", "Max Verstappen"), "2026 F1 crash damage"),
+        ("2026 F1 crash damage", (), "2026 F1 crash damage"),
+        ("Max Verstappen", ("Max Verstappen",), "Max Verstappen"),
+        ("2026 F1 crash damage", ("second:Ollie Bearman",), "Ollie Bearman"),
+    ],
+)
+def test_vehicle_only_topic_gets_the_only_named_person(main, people, expected):
+    second = next((name.removeprefix("second:") for name in people if name.startswith("second:")), "")
+    analysis = SimpleNamespace(speaker="", people=() if second else people, secondary=second, secondary_kind="person" if second else "none")
+    settled = ig_adapters._settle_ig_main(None, analysis, _decision(main, vehicle_only=True), main, has_plan_photo=True)
+    assert settled.main == expected and settled.vehicle_only is True
+
+
+def test_unknown_main_person_gives_way_to_the_plan_hero_only_without_photos(monkeypatch):
+    analysis = SimpleNamespace(speaker="", people=("Yael", "Lance Stroll"))
+    first, found = _decision("Yael", "Lance Stroll"), []
+    monkeypatch.setattr(ig_adapters, "add_verified_portraits", lambda *a, **k: list(found))
+    settled = ig_adapters._settle_ig_main(None, analysis, first, "Lance Stroll", has_plan_photo=True)
+    assert (settled.main, settled.second) == ("Lance Stroll", None)
+    other = _decision("Yael", "Max Verstappen")
+    assert ig_adapters._settle_ig_main(None, analysis, other, "Lance Stroll", has_plan_photo=True) is other
+    found.append(SourcePhoto("yael.jpg", "Yael"))
+    assert ig_adapters._settle_ig_main(None, analysis, first, "Lance Stroll", has_plan_photo=True) is first
+
+
+@pytest.mark.parametrize(
+    "subject, person, expected",
+    [
+        ("Lance Stroll and Yael", "Lance Stroll", True),
+        ("Hamilton & Leclerc", "Charles Leclerc", True),
+        ("Lance Stroll", "Lance Stroll", False),
+        ("Lando Norris and Yael", "Lance Stroll", False),
+    ],
+)
+def test_joined_names_are_recognised(subject, person, expected):
+    assert ig_adapters._names_several(subject, person) is expected

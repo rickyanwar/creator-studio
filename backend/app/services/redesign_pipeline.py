@@ -10,6 +10,7 @@ import time
 from celery.exceptions import SoftTimeLimitExceeded
 from sqlalchemy.orm import Session
 from app.database import release_read_tx
+from app.models.gallery import GalleryImage
 from app.models.publish_jobs import PublishJob
 from app.models.target_fanpages import TargetFanpage
 from app.models.posts import Post
@@ -17,7 +18,7 @@ from app.models.radar import RadarStoryDecision
 
 from app.services.ig_content_classifier import analyze_ig_post, is_f1_niche, PostAnalysis
 from app.services.f1_drivers import get_driver
-from app.services.visual_sourcing import plan_photos, decision_photo_keys
+from app.services.visual_sourcing import PhotoPlan, _is_person_subject, plan_photos, decision_photo_keys
 from app.services.layout_chooser import choose_layout
 from app.services.visual_engine import (
     GenerationRequest, generate_ex, GenerationResult, NoAllowedEngine, VisualEngineError,
@@ -31,7 +32,7 @@ from app.services.brand_look import brand_look
 from app.services.qa_toggles import qa_enabled
 from app.services.local_layout import adapters as local_layout_adapters, service as local_layout_service
 from app.services.local_layout.echo import is_upload_echo
-from app.services.local_layout.types import LocalLayoutError
+from app.services.local_layout.types import LocalEdit, LocalLayoutError
 
 
 def _radio_ocr_ok(image_bytes: bytes, expected_header: tuple, expected_lines: tuple) -> tuple[bool, str]:
@@ -300,6 +301,41 @@ def _finish_card(db, *, fanpage: TargetFanpage, job: PublishJob | None, decision
     return save_path, url
 
 
+_LOCAL_LAYOUTS = frozenset({"inset", "inset2", "solo", "action"})
+
+
+def _may_rescue_hero(db: Session, analysis: PostAnalysis, layout: str, ll_active: bool) -> bool:
+    """No hero photo in the plan: can the local layout still look for verified photos of the main person?"""
+    if not ll_active or layout not in _LOCAL_LAYOUTS:
+        return False
+    return any(_is_person_subject(db, analysis, name) for name in (analysis.main_subject, analysis.speaker))
+
+
+def _no_hero_result(analysis: PostAnalysis, layout: str, notes: list, problems: list) -> RedesignResult:
+    problems.append("No hero photo found")
+    return RedesignResult(ok=False, layout=layout, image_path=None, image_url=None, final_text_rendered_by='template', notes=notes, problems=problems, content_type=analysis.type, mood=analysis.mood)
+
+
+def _used_photo_keys(db: Session, plan: PhotoPlan, local_edit: LocalEdit | None) -> list[str]:
+    """Canonical D15 keys: local path + source URL of every gallery/jina photo (the exclusion readers match on these).
+
+    A local edit records only the photos it was really composed from. Source-post crops are temp files and are
+    never reused, so they are not recorded.
+    """
+    picks = [p for p in [plan.hero, plan.inset] + list(plan.extra) if p and p.source != 'source_post']
+    if local_edit is None:
+        pairs = [(p.path, p.url) for p in picks]
+    else:
+        pairs = []
+        for photo in (local_edit.main, local_edit.second):
+            if photo is None:
+                continue
+            row = db.get(GalleryImage, photo.gallery_image_id) if photo.gallery_image_id else None
+            url = row.source_image_url if row is not None else next((p.url for p in picks if p.path == photo.path), None)
+            pairs.append((photo.path, url))
+    return list(dict.fromkeys(k for pair in pairs for k in pair if isinstance(k, str) and k))
+
+
 def redesign_card(
     db: Session,
     *,
@@ -395,9 +431,9 @@ def redesign_card(
         ).layout
         notes.append(f"Final layout: {layout}")
 
-        if not plan.hero:
-            problems.append("No hero photo found")
-            return RedesignResult(ok=False, layout=layout, image_path=None, image_url=None, final_text_rendered_by='template', notes=notes, problems=problems, content_type=analysis.type, mood=analysis.mood)
+        rescue_hero = not plan.hero
+        if rescue_hero and not _may_rescue_hero(db, analysis, layout, ll_active):
+            return _no_hero_result(analysis, layout, notes, problems)
 
         # 3. Team radio
         driver = None
@@ -409,17 +445,20 @@ def redesign_card(
                 layout = 'inset' if plan.inset else 'solo'
 
         sport = _sport_for(is_f1, niche)
-        from app.services.visual_style import choose_accent, choose_treatment
-        raw_accent, text_safe_accent, accent_formatted = choose_accent(analysis.main_subject, is_f1, db, fanpage)
-        treatment = choose_treatment(analysis.type, analysis.mood, analysis.weather)
-        
-        notes.append(f"Style: {treatment} with {accent_formatted}")
+        if not rescue_hero:
+            from app.services.visual_style import choose_accent, choose_treatment
+            raw_accent, text_safe_accent, accent_formatted = choose_accent(analysis.main_subject, is_f1, db, fanpage)
+            treatment = choose_treatment(analysis.type, analysis.mood, analysis.weather)
+
+            notes.append(f"Style: {treatment} with {accent_formatted}")
 
         # 4. Build GenerationRequest
         prompt = ""
         refs = []
         
-        if layout == 'team_radio' and driver:
+        if rescue_hero:
+            pass  # no hero photo to describe: only the local edit below can supply prompt and refs
+        elif layout == 'team_radio' and driver:
             if not plan.extra or len(plan.extra) < 1:
                 problems.append("No car photo found for team radio")
                 return RedesignResult(ok=False, layout=layout, image_path=None, image_url=None, final_text_rendered_by='template', notes=notes, problems=problems, content_type=analysis.type, mood=analysis.mood)
@@ -552,7 +591,10 @@ def redesign_card(
             release_read_tx(db)
         local_bundle = local_layout_adapters.prepare_ig_redesign_edit(
             db, fanpage, job, post, analysis, plan, layout, source_image_bytes, sport,
+            used_photo_keys=exclude_keys,
         )
+        if rescue_hero and local_bundle is None:
+            return _no_hero_result(analysis, layout, notes, problems)
         local_edit, local_decision, local_fmt = local_bundle if local_bundle is not None else (None, None, None)
         if local_edit is not None:
             req = replace(req, refs=local_edit.refs, prompt=local_edit.prompt, size=local_edit.size)
@@ -724,16 +766,7 @@ def redesign_card(
 
         # 8. Record used_photo_key
         if decision:
-            keys = []
-            # Canonical D15 keys: local path + source URL of every gallery/jina
-            # photo (both exclusion readers match on these); source-post crops
-            # are temp files and are never reused, so they are not recorded.
-            for p in [plan.hero, plan.inset] + list(plan.extra):
-                if not p or p.source == 'source_post':
-                    continue
-                for k in (p.path, p.url):
-                    if isinstance(k, str) and k and k not in keys:
-                        keys.append(k)
+            keys = _used_photo_keys(db, plan, local_edit)
             if keys:
                 existing = [k for k in (decision.used_photo_key or '').split('|') if k]
                 decision.used_photo_key = '|'.join(dict.fromkeys(existing + keys))

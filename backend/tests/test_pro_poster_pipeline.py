@@ -970,7 +970,7 @@ def test_compose_portrait_bytes_used_when_given(mock_finish, mock_gen, mock_dire
 
     captured_hero_ref_bytes = None
 
-    def fake_check_safety(image_bytes, b, *, hero_ref_bytes=None, headline=None):
+    def fake_check_safety(image_bytes, b, *, hero_ref_bytes=None, headline=None, **kwargs):
         nonlocal captured_hero_ref_bytes
         captured_hero_ref_bytes = hero_ref_bytes
         return QAResult(passed=True)
@@ -1028,7 +1028,7 @@ def test_compose_headline_reaches_direct_and_safety(mock_finish, mock_gen, mock_
 
     safety_kwargs = {}
 
-    def mock_safety(image_bytes, b, *, hero_ref_bytes=None, headline=None):
+    def mock_safety(image_bytes, b, *, hero_ref_bytes=None, headline=None, **kwargs):
         safety_kwargs["headline"] = headline
         return QAResult(passed=True, issues=())
 
@@ -1072,7 +1072,7 @@ def test_compose_uses_face_ref_when_hero_is_none(mock_finish, mock_gen, mock_sel
 
     captured_hero_ref_bytes = None
 
-    def mock_safety(image_bytes, b, *, hero_ref_bytes=None, headline=None):
+    def mock_safety(image_bytes, b, *, hero_ref_bytes=None, headline=None, **kwargs):
         nonlocal captured_hero_ref_bytes
         captured_hero_ref_bytes = hero_ref_bytes
         return QAResult(passed=True, issues=())

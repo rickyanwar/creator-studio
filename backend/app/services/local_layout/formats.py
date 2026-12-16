@@ -74,6 +74,12 @@ def _validate_manifest(folder: Path, raw: object) -> tuple[str, tuple[int, int],
     return key, (raw_canvas[0], raw_canvas[1]), raw_prompts, raw_blocks
 
 
+def _validate_geometry(geometry: dict) -> None:
+    top_left = geometry.get("second_top_left")  # optional: falls back to second_top
+    if top_left is not None and not _is_pos_int(top_left):
+        raise ValueError("geometry.second_top_left must be a positive integer")
+
+
 def load_format(folder: Path) -> ImageFormat:
     """Read and validate one format folder. Raises ValueError/OSError/KeyError when it is not usable."""
     raw = json.loads((folder / "manifest.json").read_text(encoding="utf-8"))
@@ -95,6 +101,7 @@ def load_format(folder: Path) -> ImageFormat:
         raise ValueError("sports must be a list of strings")
     if not isinstance(geometry, dict) or not isinstance(finish, dict):
         raise ValueError("geometry and finish must be objects")
+    _validate_geometry(geometry)
     return ImageFormat(
         key=key,
         name=name,

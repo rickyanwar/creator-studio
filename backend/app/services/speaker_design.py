@@ -352,7 +352,7 @@ def _usable_face(row: GalleryImage, names: list[str]) -> bool:
     return bool(info and info["box"][2] >= 120)
 
 
-def pick_speaker_photos(db, name: str, mood: str = "any") -> list[GalleryImage]:
+def pick_speaker_photos(db, name: str, mood: str = "any", limit: int = 2) -> list[GalleryImage]:
     names = get_name_variants(name)
     candidates = []
     for row in _rows(db, names)[:15]:
@@ -367,7 +367,7 @@ def pick_speaker_photos(db, name: str, mood: str = "any") -> list[GalleryImage]:
         when = _as_naive_utc(getattr(r, "downloaded_at", None) or getattr(r, "captured_at", None))
         return (expr_rank, half_body, when)
 
-    return sorted(candidates, key=_sort_key, reverse=True)[:2]
+    return sorted(candidates, key=_sort_key, reverse=True)[:limit]
 
 
 def pick_moment_photos(db, names: list[str], around: datetime, *, article_text: str = "", speaker: str | None = None) -> list[GalleryImage]:
