@@ -556,8 +556,8 @@ def _inset_on(side: str, fmt: _StandinFormat) -> tuple[np.ndarray, dict]:
     return geometry.layout_inset(main, _stub_person_alpha(main), _stub_face(), second, _stub_face(), side, fmt)
 
 
-def _without_left_top(fmt: _StandinFormat) -> _StandinFormat:
-    return replace(fmt, geometry={k: v for k, v in fmt.geometry.items() if k != "second_top_left"})
+def _without_inset_top(fmt: _StandinFormat) -> _StandinFormat:
+    return replace(fmt, geometry={k: v for k, v in fmt.geometry.items() if k != "inset_top"})
 
 
 def _circle_rows(layout: np.ndarray, column: int) -> tuple[int, int]:
@@ -565,31 +565,42 @@ def _circle_rows(layout: np.ndarray, column: int) -> tuple[int, int]:
     return int(rows.min()), int(rows.max())
 
 
-def test_left_circle_starts_lower_and_right_circle_does_not_move() -> None:
+def test_circle_starts_below_the_logo_on_both_sides() -> None:
     fmt = _standin_format()
     g = fmt.geometry
-    assert (g["second_top"], g["second_top_left"]) == (82, 150)
+    assert (g["second_top"], g["inset_top"]) == (82, 150)
     diameter = g["circle_diameter"]
     centre = {"right": g["circle_margin"] + diameter // 2, "left": 1080 - g["circle_margin"] - diameter // 2}
-    for main_side, top in (("right", 150), ("left", 82)):  # main person right = circle left
-        layout, _ = _inset_on(main_side, fmt)
-        first, last = _circle_rows(layout, centre[main_side])
-        assert first == pytest.approx(top, abs=2)
-        assert last == pytest.approx(top + diameter, abs=2)
+    for main_side in ("right", "left"):  # main person right = circle left
+        first, last = _circle_rows(_inset_on(main_side, fmt)[0], centre[main_side])
+        assert first == pytest.approx(150, abs=2)
+        assert last == pytest.approx(150 + diameter, abs=2)
+        old_layout, _ = _inset_on(main_side, _without_inset_top(fmt))  # missing key: falls back to second_top
+        assert _circle_rows(old_layout, centre[main_side])[0] == pytest.approx(82, abs=2)
 
-    old = _without_left_top(fmt)
-    layout, info = _inset_on("left", fmt)
-    old_layout, old_info = _inset_on("left", old)
-    assert np.array_equal(layout, old_layout) and info == old_info
-    layout, _ = _inset_on("right", old)  # missing key: falls back to second_top
-    assert _circle_rows(layout, centre["right"])[0] == pytest.approx(82, abs=2)
+
+@pytest.mark.parametrize("photo_h, expected", [
+    (2000, 0.30),   # enough body: the smallest face already reaches the lower edge
+    (500, 0.31),    # close-up that can never fill the card: small person, the AI continues the body
+])
+def test_single_person_is_small_when_the_photo_has_no_body(photo_h: int, expected: float) -> None:
+    fmt = _standin_format()
+    alpha = np.zeros((photo_h, 600), np.float32)
+    alpha[50:, 100:500] = 1.0
+    face = _stub_face()
+    scale = geometry._single_person_scale(alpha, face, photo_h, fmt)
+    fw = face.box[2]
+    if photo_h == 2000:
+        assert scale * fw / 1080 == pytest.approx(max(expected, (1350 + 32 - 41) / 1950 * fw / 1080), abs=0.001)
+    else:
+        assert scale * fw / 1080 == pytest.approx(expected, abs=0.001)
 
 
 def test_left_circle_coverage_uses_the_lowered_disc() -> None:
     fmt = _standin_format()
     diameter = fmt.geometry["circle_diameter"]
     centre_x = fmt.geometry["circle_margin"] + diameter // 2
-    for case, top in ((fmt, 150), (_without_left_top(fmt), 82)):
+    for case, top in ((fmt, 150), (_without_inset_top(fmt), 82)):
         _, info = _inset_on("right", case)
         disc = np.zeros((1350, 1080), np.uint8)
         cv2.circle(disc, (centre_x, top + diameter // 2), diameter // 2, 1, -1)
@@ -599,8 +610,8 @@ def test_left_circle_coverage_uses_the_lowered_disc() -> None:
 
 
 @pytest.mark.parametrize("value", [0, -5, 1.5, True, "150"])
-def test_manifest_second_top_left_must_be_a_positive_integer(value: object) -> None:
-    with pytest.raises(ValueError, match="second_top_left"):
-        formats._validate_geometry({"second_top_left": value})
+def test_manifest_inset_top_must_be_a_positive_integer(value: object) -> None:
+    with pytest.raises(ValueError, match="inset_top"):
+        formats._validate_geometry({"inset_top": value})
     formats._validate_geometry({})
-    formats._validate_geometry({"second_top_left": 150})
+    formats._validate_geometry({"inset_top": 150})

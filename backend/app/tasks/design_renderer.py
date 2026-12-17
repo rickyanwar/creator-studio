@@ -30,6 +30,7 @@ from app.tasks.celery_app import celery_app
 from app.database import SessionLocal, release_read_tx
 from app.config import get_settings
 from app.services.brand_look import brand_look
+from app.services.card_layout import fit_long_quote, logo_side
 
 logger = logging.getLogger(__name__)
 settings = get_settings()
@@ -176,6 +177,40 @@ def _is_likely_speaker_person(db, name: str) -> bool:
     return False
 
 
+def _facebook_source_image(db, job, idea: Any = None) -> str | None:
+    """Path of the original Facebook picture a job was made from."""
+    if idea is None and getattr(job, "source_gallery_image_id", None) is not None:
+        try:
+            from app.models.facebook_photo_ideas import FacebookPhotoIdea
+
+            idea = (
+                db.query(FacebookPhotoIdea)
+                .filter_by(gallery_image_id=job.source_gallery_image_id, fanpage_id=job.fanpage_id)
+                .order_by(FacebookPhotoIdea.created_at.desc(), FacebookPhotoIdea.id.desc())
+                .first()
+            )
+        except SoftTimeLimitExceeded:
+            raise
+        except Exception:
+            idea = None
+    return getattr(idea, "image_local_path", None) if idea is not None else None
+
+
+def _compose_facebook_vehicle(db, fanpage, job, sport: str, idea: Any = None) -> bytes | None:
+    """Car picture for a Facebook news post that has no person as its subject."""
+    if _name_badge(job.design_subtitle):
+        return None
+    from app.services.vehicle_story import compose_vehicle_design
+
+    text = "\n".join(
+        part.strip() for part in (job.design_title, getattr(job, "design_caption", None), getattr(job, "ai_generated_caption", None))
+        if isinstance(part, str) and part.strip()
+    )
+    return compose_vehicle_design(
+        db, fanpage, job, source_image_path=_facebook_source_image(db, job, idea), source_text=text, sport=sport,
+    )
+
+
 def _maybe_compose_speaker_design(db, fanpage, job, article, *, mode: str, force: bool = False, idea: Any = None) -> bytes | None:
     """Return a speaker-led image when requested by a source or the News toggle."""
     if not force and (mode != "news" or getattr(fanpage, "news_visual_engine", "off") != "chatgpt"):
@@ -215,10 +250,8 @@ def _maybe_compose_speaker_design(db, fanpage, job, article, *, mode: str, force
         secondary_name = extract_secondary_subject(extraction_title, niche)
         if secondary_name and secondary_name.strip().lower() != speaker.lower():
             subjects = [secondary_name.strip()]
-    if not speaker:
-        return None
-    if not pick_speaker_photos(db, speaker):
-        return None
+    if not speaker or not pick_speaker_photos(db, speaker):
+        return _compose_facebook_vehicle(db, fanpage, job, sport, idea) if mode == "facebook" else None
 
     article_text = "\n".join(
         part for part in (
@@ -273,25 +306,7 @@ def _maybe_compose_speaker_design(db, fanpage, job, article, *, mode: str, force
             story_photo_path = None
             story_photo_desc = None
 
-    if mode == "facebook" and idea is None and getattr(job, "source_gallery_image_id", None) is not None:
-        try:
-            from app.models.facebook_photo_ideas import FacebookPhotoIdea
-
-            idea = (
-                db.query(FacebookPhotoIdea)
-                .filter_by(gallery_image_id=job.source_gallery_image_id, fanpage_id=job.fanpage_id)
-                .order_by(FacebookPhotoIdea.created_at.desc(), FacebookPhotoIdea.id.desc())
-                .first()
-            )
-        except SoftTimeLimitExceeded:
-            raise
-        except Exception:
-            idea = None
-    source_image_path = (
-        getattr(idea, "image_local_path", None)
-        if (mode == "facebook" and idea is not None)
-        else None
-    )
+    source_image_path = _facebook_source_image(db, job, idea) if mode == "facebook" else None
     source_text = "\n".join(
         p.strip()
         for p in (
@@ -321,6 +336,8 @@ def _maybe_compose_speaker_design(db, fanpage, job, article, *, mode: str, force
         )
         if res and reuse_key:
             remember_speaker_design(db, fanpage, job, res, reuse_key, mode=mode)
+        if res is None and mode == "facebook":
+            return _compose_facebook_vehicle(db, fanpage, job, sport, idea)
         return res
     finally:
         if story_photo_path:
@@ -561,11 +578,12 @@ def render_card_png(
         news_badge_text = _news_badge_text(fanpage, breaking=breaking, job_id=job_id) if category == "news" else ""
 
     title = clean_title_for_render(title)
-    template_json = clear_template_text_objects(template_json)
+    template_json = fit_long_quote(clear_template_text_objects(template_json), title)
     sub_text, cap_text = _speaker_line_fields(template_json, subtitle, caption)
 
     cfg = get_settings()
     renderer_url = cfg.renderer_url.rstrip("/")
+    logo = watermark_datauri(fanpage) if fanpage else None
     payload = {
         "template_json": template_json,
         "width": canvas_w,
@@ -575,7 +593,8 @@ def render_card_png(
         "caption": cap_text,
         "label": news_badge_text,
         "watermark": (getattr(fanpage, "watermark_text", None) or "") if fanpage else "",
-        "watermark_image": watermark_datauri(fanpage) if fanpage else None,
+        "watermark_image": logo,
+        "watermark_side": logo_side(image_srcs, canvas_w, canvas_h, logo) if ai_image else "left",
         "image_srcs": image_srcs,
         "focus_points": focus_points,
         "image_zooms": image_zooms,
@@ -1701,8 +1720,9 @@ def render_facebook_photo(self, job_id: int):
                 job_id=getattr(job, "id", None),
             )
 
-        template_json = clear_template_text_objects(template_json)
         d_title = clean_title_for_render(job.design_title or "")
+        template_json = fit_long_quote(clear_template_text_objects(template_json), d_title)
+        logo = watermark_datauri(fanpage)
         sub_text, cap_text = _speaker_line_fields(template_json, subtitle, "")
         payload = {
             "template_json": template_json,
@@ -1713,7 +1733,8 @@ def render_facebook_photo(self, job_id: int):
             "caption": cap_text,
             "label": label,
             "watermark": fanpage.watermark_text or "",
-            "watermark_image": watermark_datauri(fanpage),
+            "watermark_image": logo,
+            "watermark_side": logo_side(image_srcs, canvas_w, canvas_h, logo) if ai_image else "left",
             "image_srcs": image_srcs,
             "focus_points": focus_points,
             "image_zooms": image_zooms,

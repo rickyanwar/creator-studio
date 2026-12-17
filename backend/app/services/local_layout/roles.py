@@ -59,6 +59,7 @@ class SeenImage:
     vehicle_role: str
     style: str
     confidence: float
+    team: str = ""                   # team read from the livery of the vehicle
 
 
 @dataclass(frozen=True)
@@ -234,25 +235,26 @@ def _parse_seen_image(data: dict[str, Any]) -> SeenImage:
     people = _enforce_single_main([_parse_person(item) for item in raw_people])
     raw_vehicle = data.get("vehicle")
     if raw_vehicle is None:
-        v_present, v_kind, v_number, v_role = False, "none", "", "background"
+        v_present, v_kind, v_number, v_role, v_team = False, "none", "", "background", ""
     elif isinstance(raw_vehicle, dict):
         raw_num = raw_vehicle.get("race_number")
         v_present = _parse_bool(raw_vehicle.get("present", False), "vehicle.present")
         v_kind = _norm_choice(raw_vehicle.get("kind"), _VALID_VEHICLE_KINDS, "none")
         v_number = "" if raw_num is None else str(raw_num).strip()
         v_role = _norm_choice(raw_vehicle.get("role"), _VALID_VEHICLE_ROLES, "background")
+        v_team = team.strip() if isinstance(team := raw_vehicle.get("team"), str) else ""
     else:
         raise ValueError("vehicle must be a JSON object")
     return SeenImage(
         people=people, vehicle_present=v_present, vehicle_kind=v_kind, race_number=v_number,
-        vehicle_role=v_role, style=_norm_choice(data.get("style"), _VALID_STYLES, "photo"), confidence=confidence,
+        vehicle_role=v_role, style=_norm_choice(data.get("style"), _VALID_STYLES, "photo"), confidence=confidence, team=v_team,
     )
 
 
 def _seen_to_dict(seen: SeenImage) -> dict[str, Any]:
     return {
         "people": [asdict(p) for p in seen.people],
-        "vehicle": {"present": seen.vehicle_present, "kind": seen.vehicle_kind, "race_number": seen.race_number, "role": seen.vehicle_role},
+        "vehicle": {"present": seen.vehicle_present, "kind": seen.vehicle_kind, "race_number": seen.race_number, "role": seen.vehicle_role, "team": seen.team},
         "style": seen.style, "confidence": seen.confidence,
     }
 

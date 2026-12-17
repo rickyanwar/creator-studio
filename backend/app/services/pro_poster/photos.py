@@ -19,7 +19,7 @@ from sqlalchemy import String, cast, func, or_
 
 from app.models.gallery import GalleryImage
 from app.services.gallery_filters import not_keyword_mismatch, not_label_pending
-from app.services import design_images, speaker_design
+from app.services import design_images, photo_usage, speaker_design
 from app.services.pro_poster.brief import _SERIES_ALIASES, _normalize_series
 from app.services.pro_poster.types import (
     PhotoCandidate,
@@ -351,6 +351,7 @@ def gather_candidates(
             key=lambda r: _as_naive_utc(getattr(r, "captured_at", None) or getattr(r, "downloaded_at", None)),
             reverse=True,
         )
+        more_hero_rows = photo_usage.fresh_first(more_hero_rows)
 
         for row in more_hero_rows:
             if len([c for c in candidates if c.role == "hero" and c.source == "gallery"]) >= 12:

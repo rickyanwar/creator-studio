@@ -344,17 +344,24 @@ def _localize_discussion(text: str, fanpage) -> str:
     return line
 
 
-# Same cap Mode 2 puts on quote titles (news_copywriter.generate_news_copy) —
-# a quote card is one punchy line, not a paragraph.
-_QUOTE_MAX_CHARS = 140
+# The card fits long quotes by layout (card_layout.fit_long_quote). A text this long would end up too
+# small to read; shortening a quote is not allowed, so such a photo is skipped.
+_QUOTE_MAX_CHARS = 420
+_QUOTE_MIN_SHARE = 0.6
+_SENTENCE_END_RE = re.compile(r"[.!?…]+(?=\s|$)")
+
+
+def _is_whole_quote(quote: str, original: str) -> bool:
+    """False when the rewritten quote lost a sentence or a large part of the original."""
+    sentences = len(_SENTENCE_END_RE.findall(quote.strip().rstrip(".!?…") + "."))
+    wanted = len(_SENTENCE_END_RE.findall(original.strip().rstrip(".!?…") + "."))
+    return sentences >= wanted and len(quote) >= _QUOTE_MIN_SHARE * len(original)
 
 
 def _localize_quote(text: str, fanpage) -> str:
-    """ig_recreate._translate_quote, plus two things Facebook quote graphics
-    need that IG screenshots didn't (found 2026-09-25 on real gpfansglobal
-    posts): their text is usually set in ALL CAPS as styling, and a quote
-    can run ~300 characters. Excerpts word-for-word to fit — a quote must
-    stay accurate, so it's never summarized."""
+    """The whole quote in the fanpage's language, in normal sentence case: Facebook quote graphics are
+    usually set in ALL CAPS as styling. A quote is never shortened (owner rule): when the model drops a
+    sentence twice, the original wording is used."""
     from app.services.ai_caption import generate_caption
 
     lang = fanpage_language(fanpage)
@@ -363,30 +370,17 @@ def _localize_quote(text: str, fanpage) -> str:
         f"QUOTE: {text}\n"
         f"- Preserve the exact meaning — do not paraphrase or embellish. If it's already in "
         f"{language_name(lang)}, keep the wording.\n"
+        f"- Keep every sentence, in the same order. Never shorten, summarize or leave out a part.\n"
         f"- Write it in normal sentence case, NOT all caps — the source graphic's capitals are only styling.\n"
-        f"- If it's longer than {_QUOTE_MAX_CHARS} characters, keep only its most striking complete "
-        f"sentence(s), word-for-word, so it fits. Never summarize.\n"
-        f"- No speaker name, no quotation marks.\n"
+        f"- Do not add the speaker's name or quotation marks.\n"
         f"Output ONLY the quote — no explanation."
     )
-    quote, _ = generate_caption(prompt)
-    return _fit_quote(_clean_line(quote))
-
-
-def _fit_quote(quote: str, limit: int = _QUOTE_MAX_CHARS) -> str:
-    """Hard cap for when the model ignores the excerpt instruction (seen
-    2026-09-25: a ~250-char Briatore quote came back whole). Ends on the
-    last full sentence if that keeps most of it, else on a word boundary +
-    "…" — never mid-word ("media sos…" on the rendered card)."""
-    if len(quote) <= limit:
-        return quote
-    head = quote[:limit]
-    sentence_end = max(head.rfind(". "), head.rfind("! "), head.rfind("? "))
-    if sentence_end >= limit * 0.6:
-        return head[: sentence_end + 1]
-    word_end = head[: limit - 1].rfind(" ")
-    cut = head[:word_end] if word_end > 0 else head[: limit - 1]
-    return cut.rstrip(",;:—- ") + "…"
+    for _ in range(2):
+        quote = _clean_line(generate_caption(prompt)[0])
+        if _is_whole_quote(quote, text):
+            return quote
+    logger.warning("Facebook photo: the rewritten quote was not complete — using the original wording")
+    return text
 
 
 def _localize_title(category: str, text: str, fanpage) -> str:
@@ -532,10 +526,10 @@ def _build_downloaded_idea(
     # S8: Quote truncation detector (H2 fix: teaser graphics end abruptly)
     if fields and ctype == "quote":
         raw_quote = cls["quote"]
-        if is_incomplete_quote(raw_quote):
+        if is_incomplete_quote(raw_quote) or len(raw_quote) > _QUOTE_MAX_CHARS:
             gi = _record_seen(db, fanpage.id, candidate, item)
             if gi is not None:
-                logger.info("Facebook photo: quote incomplete, skipped (raw)")
+                logger.info("Facebook photo: quote incomplete or longer than %d characters, skipped (raw)", _QUOTE_MAX_CHARS)
             return None
 
     if fields:

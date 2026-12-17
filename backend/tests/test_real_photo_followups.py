@@ -1,0 +1,288 @@
+"""Full Facebook quotes, photo rotation, logo corner, long quotes and car stories."""
+import base64
+import io
+import json
+from datetime import datetime, timedelta
+from types import SimpleNamespace
+
+import pytest
+from PIL import Image
+from sqlalchemy import create_engine, text
+from sqlalchemy.orm import sessionmaker
+
+from app.models.f1_drivers import F1Driver
+from app.services import card_layout, photo_usage, vehicle_story
+from app.services import facebook_photo_source as fb
+from app.services.local_layout import formats, roles, service
+from app.services.local_layout.types import LayoutResult, LocalEdit, SourcePhoto
+
+STEINER = (
+    "IT'S GUENTHER STEINER. HE SPEAKS ITALIAN. IF YOU SAY THAT FERRARI IS COMPLETELY INFUSED IN POLITICS, "
+    "A MAN WHO DOESN'T DO POLITICS WOULD SEEM TO BE THE RIGHT MAN."
+)
+
+
+# ── Full quotes ──────────────────────────────────────────────────────────────
+
+
+@pytest.fixture
+def page():
+    return SimpleNamespace(name="Sector One", caption_language="en", mode2_caption_language="en")
+
+
+def _answers(monkeypatch, *answers):
+    calls = []
+
+    def fake(prompt):
+        calls.append(prompt)
+        return answers[min(len(calls), len(answers)) - 1], "test"
+
+    monkeypatch.setattr("app.services.ai_caption.generate_caption", fake)
+    return calls
+
+
+def test_complete_quote_is_kept_whole(monkeypatch, page):
+    whole = STEINER.capitalize()
+    calls = _answers(monkeypatch, whole)
+    assert fb._localize_quote(STEINER, page) == whole
+    assert len(calls) == 1
+    assert "Never shorten" in calls[0] and "keep only" not in calls[0]
+
+
+def test_quote_that_lost_sentences_is_asked_again(monkeypatch, page):
+    whole, cut = STEINER.capitalize(), STEINER.split("ITALIAN. ")[1]
+    calls = _answers(monkeypatch, cut, whole)
+    assert fb._localize_quote(STEINER, page) == whole
+    assert len(calls) == 2
+
+
+def test_original_wording_wins_when_the_model_keeps_cutting(monkeypatch, page):
+    _answers(monkeypatch, STEINER.split("ITALIAN. ")[1])
+    assert fb._localize_quote(STEINER, page) == STEINER
+
+
+# ── Photo rotation ───────────────────────────────────────────────────────────
+
+
+def _row(gid, days=None):
+    used = None if days is None else datetime.utcnow() - timedelta(days=days)
+    return SimpleNamespace(id=gid, last_used_at=used)
+
+
+def test_recently_used_photos_go_last_and_oldest_use_first():
+    rows = [_row(1, 0), _row(2), _row(3, 3), _row(4, 30)]
+    assert [r.id for r in photo_usage.fresh_first(rows)] == [2, 4, 3, 1]
+
+
+@pytest.fixture
+def db():
+    engine = create_engine("sqlite://")
+    with engine.begin() as conn:  # the real table has an ARRAY column that SQLite cannot create
+        conn.execute(text("CREATE TABLE gallery_images (id INTEGER PRIMARY KEY, is_used BOOLEAN, last_used_at DATETIME)"))
+    F1Driver.__table__.create(engine)
+    session = sessionmaker(bind=engine)()
+    yield session
+    session.close()
+
+
+def test_a_used_photo_moves_behind_the_others(db):
+    db.execute(text("INSERT INTO gallery_images (id, is_used) VALUES (1, 0), (2, 0)"))
+    db.commit()
+    photos = (SourcePhoto("/p1.jpg", "Christian Horner", 1), SourcePhoto("/p2.jpg", "Christian Horner", 2))
+    assert photo_usage.fresh_photos_first(db, photos) == photos
+    photo_usage.mark_used(db, (photos[0], None))
+    assert [p.gallery_image_id for p in photo_usage.fresh_photos_first(db, photos)] == [2, 1]
+
+
+# ── Short body: small person plus an instruction to continue the body ────────
+
+
+@pytest.mark.parametrize("photo_bottom, expected", [(900.0, True), (1400.0, False)])
+def test_prompt_asks_for_the_body_only_when_the_photo_ends_early(photo_bottom, expected):
+    fmt = formats.get_format("real_photo_v1")
+    result = LayoutResult("single_person", "l.png", "c.png", SourcePhoto("m.jpg"), None, None, {"photo_bottom": photo_bottom})
+    assert ("SIZE CHECK" in service._build_local_edit(fmt, result, None).prompt) is expected
+
+
+# ── Logo corner ──────────────────────────────────────────────────────────────
+
+
+def _uri(size):
+    out = io.BytesIO()
+    Image.new("RGB", size).save(out, format="PNG")
+    return "data:image/png;base64," + base64.b64encode(out.getvalue()).decode()
+
+
+@pytest.mark.parametrize("boxes, size, expected", [
+    ([(150, 200, 350, 450)], (1080, 1350), "right"),                       # head on the left
+    ([(600, 200, 350, 450)], (1080, 1350), "left"),                        # head on the right
+    ([(400, 260, 280, 360)], (1080, 1350), "left"),                        # head between the corners
+    ([(80, 150, 400, 500), (640, 150, 400, 500)], (1080, 1350), "left"),   # both corners taken: stays left
+    ([(150, 200, 350, 450)], (1600, 900), "left"),                         # picture gets cropped: place unknown
+    ([], (1080, 1350), "left"),
+])
+def test_logo_moves_only_away_from_a_head(monkeypatch, boxes, size, expected):
+    monkeypatch.setattr("app.services.speaker_design._detect_faces", lambda raw: [{"box": b} for b in boxes])
+    assert card_layout.logo_side([_uri(size)], 1080, 1350, _uri((300, 110))) == expected
+
+
+# ── Long quotes ──────────────────────────────────────────────────────────────
+
+
+def _quote_template():
+    return {"objects": [
+        {"placeholderRole": "scrim", "scrimPad": 200},
+        {"placeholderRole": "quoteIcon"},
+        {"placeholderRole": "title", "titleGrowMaxHeight": 335, "lineHeight": 0.82},
+    ]}
+
+
+def test_only_a_long_quote_gets_the_compact_text_block():
+    template = _quote_template()
+    assert card_layout.fit_long_quote(template, "a" * 180) is template
+    compact = card_layout.fit_long_quote(template, "a" * 181)
+    assert compact["objects"][2]["titleGrowMaxHeight"] == 235 and compact["objects"][0]["scrimPad"] == 150
+    assert template == _quote_template()
+
+
+def test_a_news_template_is_never_changed():
+    news = {"objects": [o for o in _quote_template()["objects"] if o["placeholderRole"] != "quoteIcon"]}
+    assert card_layout.fit_long_quote(news, "a" * 300) is news
+
+
+# ── Car stories ──────────────────────────────────────────────────────────────
+
+
+def _seen(**over):
+    base = dict(people=(), vehicle_present=True, vehicle_kind="car", race_number="44", vehicle_role="main", style="inset",
+                confidence=0.95, team="Scuderia Ferrari HP")
+    return roles.SeenImage(**{**base, **over})
+
+
+@pytest.fixture
+def drivers(db):
+    rows = [("Leclerc", 16, "Ferrari", 2026), ("Hamilton", 44, "Ferrari", 2026), ("Verstappen", 3, "Red Bull Racing", 2026),
+            ("Lindblad", 41, "Racing Bulls", 2026), ("Vettel", 44, "Aston Martin", 2022)]
+    for surname, number, team, season in rows:
+        db.add(F1Driver(surname=surname, full_name=surname, number=number, team_name=team, season=season, team_colour="#000000"))
+    db.commit()
+    return db
+
+
+def _names(found):
+    return [d.surname for d in found]
+
+
+def test_driver_of_the_pictured_car_comes_first(drivers):
+    assert _names(vehicle_story.story_drivers(drivers, _seen(), "SF-27 set for 17.02.27")) == ["Hamilton", "Leclerc"]
+
+
+def test_team_is_read_from_the_text_or_the_livery_alone(drivers):
+    assert _names(vehicle_story.story_drivers(drivers, _seen(race_number="", team=""), "Red Bull Racing shows its car")) == ["Verstappen"]
+    assert _names(vehicle_story.story_drivers(drivers, _seen(race_number="", team="Visa Cash App Racing Bulls"), "")) == ["Lindblad"]
+
+
+@pytest.mark.parametrize("seen, text", [
+    (_seen(race_number="", team=""), "SF-27 set for 17.02.27"),            # nothing names a team
+    (_seen(race_number="3", team="Ferrari"), ""),                          # number and livery disagree
+    (_seen(race_number="", team=""), "Ferrari and Red Bull Racing clash"),  # two teams
+])
+def test_unclear_team_gives_no_drivers(drivers, seen, text):
+    assert vehicle_story.story_drivers(drivers, seen, text) == []
+
+
+def test_a_visible_face_is_not_a_car_story():
+    def person(face):
+        return (roles.SeenPerson("Lewis Hamilton", "number_or_livery", "main", face, 0.1),)
+
+    assert vehicle_story.is_vehicle_story(_seen(people=person(False)))
+    assert not vehicle_story.is_vehicle_story(_seen(people=person(True)))
+    assert not vehicle_story.is_vehicle_story(_seen(confidence=0.3))
+
+
+def test_team_survives_the_vision_cache():
+    seen = _seen()
+    assert roles._parse_seen_image(json.loads(json.dumps(roles._seen_to_dict(seen)))) == seen
+
+
+@pytest.fixture
+def car_story(monkeypatch, drivers, tmp_path):
+    source = tmp_path / "source.jpg"
+    source.write_bytes(b"source")
+    fmt = formats.get_format("real_photo_v1")
+    car = SourcePhoto("/car44.jpg", "Hamilton", 7)
+    calls = SimpleNamespace(requests=[], cleaned=[])
+    edit = LocalEdit(fmt.key, "single_vehicle", ("layout.png", "/car44.jpg", "close.png"), "PROMPT", fmt.request_size, car, None)
+    monkeypatch.setattr(service, "local_layout_format", lambda *a: fmt)
+    monkeypatch.setattr(roles, "read_source_image", lambda *a: _seen())
+    monkeypatch.setattr(service, "make_local_edit", lambda *a, **k: edit)
+    monkeypatch.setattr(service, "finalize", lambda image, *a: b"finished")
+    monkeypatch.setattr(service, "cleanup", calls.cleaned.append)
+    monkeypatch.setattr(vehicle_story, "is_upload_echo", lambda *a: False)
+    monkeypatch.setattr(vehicle_story.vehicle_check, "gather_and_verify_vehicles", lambda *a, **k: [car] if k["owner"] == "Hamilton" else [])
+
+    def generate(db, request, **kwargs):
+        calls.requests.append(request)
+        return SimpleNamespace(image=b"raw", engine="gptcli", meta={})
+
+    monkeypatch.setattr(vehicle_story.visual_engine, "generate_ex", generate)
+    job = SimpleNamespace(id=28145, design_analysis_json=None)
+    calls.run = lambda: vehicle_story.compose_vehicle_design(
+        drivers, SimpleNamespace(id=10), job, source_image_path=str(source), source_text="SF-27 set for 17.02.27", sport="F1")
+    return calls
+
+
+def test_car_story_gets_one_image_of_a_verified_team_car(car_story):
+    result = car_story.run()
+    assert bytes(result) == b"finished" and result.engine == "chatgpt"
+    assert "single_vehicle" in result.engine_note
+    assert len(car_story.requests) == 1 and len(car_story.cleaned) == 1
+
+
+def test_car_story_without_a_verified_photo_makes_no_image(car_story, monkeypatch):
+    monkeypatch.setattr(vehicle_story.vehicle_check, "gather_and_verify_vehicles", lambda *a, **k: [])
+    assert car_story.run() is None
+    assert car_story.requests == []
+
+
+@pytest.mark.parametrize("subtitle, expected", [(None, b"car"), ("DAVID COULTHARD", None)])
+def test_facebook_post_without_a_person_falls_back_to_the_car_story(monkeypatch, tmp_path, subtitle, expected):
+    from app.tasks import design_renderer
+
+    monkeypatch.setattr(design_renderer, "_is_likely_speaker_person", lambda *a: False)
+    monkeypatch.setattr(design_renderer, "release_read_tx", lambda db: None)
+    monkeypatch.setattr("app.services.design_images.extract_two_subjects", lambda *a: (None, None))
+    monkeypatch.setattr("app.services.design_images.extract_secondary_subject", lambda *a: None)
+    monkeypatch.setattr("app.services.speaker_design.pick_speaker_photos", lambda *a, **k: [])
+    monkeypatch.setattr(service, "local_layout_format", lambda *a: None)
+    seen = {}
+    monkeypatch.setattr(vehicle_story, "compose_vehicle_design", lambda *a, **k: seen.update(k) or b"car")
+    job = SimpleNamespace(id=1, design_title="**SF-27** set for **17.02.27**", design_subtitle=subtitle, design_caption=None,
+                          ai_generated_caption=None, source_gallery_image_id=None, fanpage_id=10)
+    page = SimpleNamespace(id=10, name="Sector One", mode2_gallery_niches=["F1"])
+    idea = SimpleNamespace(image_local_path=str(tmp_path / "x.jpg"))
+
+    assert design_renderer._maybe_compose_speaker_design(None, page, job, None, mode="facebook", force=True, idea=idea) == expected
+    if expected:
+        assert seen["source_image_path"] == idea.image_local_path and seen["sport"] == "F1"
+
+
+# ── Face in the circle stays visible ─────────────────────────────────────────
+
+
+def test_hidden_face_share_measures_only_the_face_in_the_circle():
+    import numpy as np
+
+    from app.services.local_layout import geometry
+    from app.services.local_layout.mattes import Face
+
+    fmt = formats.get_format("real_photo_v1")
+    face = Face(box=(400.0, 300.0, 200.0, 250.0), landmarks=(), score=0.9)
+    shape, x0, y0 = (1000, 1000, 3), 448, 150
+    left, top, side = geometry._circle_crop(shape, face, fmt.geometry["face_in_circle"])
+    zoom = fmt.geometry["circle_diameter"] / side
+    person = np.zeros((1350, 1080), np.float32)
+    assert geometry._hidden_face_share(person, shape, face, x0, y0, fmt) == 0.0
+    middle = int(x0 + (500 - left) * zoom)  # centre column of the face on the card
+    person[:, :middle] = 1.0
+    assert geometry._hidden_face_share(person, shape, face, x0, y0, fmt) == pytest.approx(0.5, abs=0.02)

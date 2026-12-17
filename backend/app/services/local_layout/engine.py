@@ -197,6 +197,8 @@ def _build_inset(req: LayoutRequest, fmt: ImageFormat, cache: _PhotoCache, skipp
             try:
                 sec_loaded, sec_face = cache.inset_second(sec_c.path)
                 out_bgr, info = geometry.layout_inset(prep.photo.bgr, prep.alpha, prep.face, sec_loaded.bgr, sec_face, side, fmt)
+                if info["second_face_hidden"] > checks.MAX_HIDDEN_SECOND_FACE:
+                    raise LayoutRejected("second_face_hidden")
                 sheet = closeups.build_closeups("inset", prep.photo.bgr, main_face=prep.face, second_bgr=sec_loaded.bgr, second_face=sec_face)
             except LayoutRejected as exc:
                 skipped.append(exc.reason)

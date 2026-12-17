@@ -9,7 +9,7 @@
   "geometry": {
     "head_top": 41,
     "second_top": 82,
-    "second_top_left": 150,
+    "inset_top": 150,
     "text_top": 966,
     "circle_diameter": 540,
     "circle_rim": 4,
@@ -24,6 +24,7 @@
     "head_over_vehicle": 0.08,
     "head_side_margin": 0.03,
     "single_face_width": [0.30, 0.40],
+    "single_short_face_width": 0.31,
     "single_side_clear": 54,
     "car": {"vehicle_width": 0.85, "second_top": 260, "vehicle_edge": 0.0, "face_width_vehicle": [0.26, 0.30], "person_width": [0.55, 0.72]}
   },
@@ -34,5 +35,6 @@
     "single_person": "single_person.txt",
     "single_vehicle": "single_vehicle.txt"
   },
+  "short_body_block": "block_short_body.txt",
   "vehicle_blocks": {"motorcycle": "block_motorcycle.txt", "car": "block_car.txt"}
 }

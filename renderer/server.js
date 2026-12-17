@@ -41,7 +41,7 @@ function enqueue(fn) {
 }
 
 async function renderOnce(body) {
-  const { template_json, width, height, title, subtitle, caption, label, watermark, watermark_image, image_src, image_srcs, focus_points, image_zooms, scale } = body || {};
+  const { template_json, width, height, title, subtitle, caption, label, watermark, watermark_image, watermark_side, image_src, image_srcs, focus_points, image_zooms, scale } = body || {};
   const browser = await chromium.launch({
     headless: true,
     args: ["--no-sandbox", "--disable-gpu", "--disable-dev-shm-usage"],
@@ -64,6 +64,7 @@ async function renderOnce(body) {
         label: label || "",
         watermark: watermark || "",
         watermarkImage: watermark_image || null,
+        watermarkSide: watermark_side === "right" ? "right" : "left",
         imageSrc: image_src || null,
         imageSrcs: Array.isArray(image_srcs) ? image_srcs : null,
         focusPoints: Array.isArray(focus_points) ? focus_points : null,

@@ -29,6 +29,7 @@ from app.services.identity_check import check_identity, IdentityResult
 from app.services.design_images import _vision_chat, _vision_datauri
 from app.services.upscaler import upscale_image_bytes
 from app.services.brand_look import brand_look
+from app.services.card_layout import fit_long_quote, logo_side
 from app.services.qa_toggles import qa_enabled
 from app.services.local_layout import adapters as local_layout_adapters, service as local_layout_service
 from app.services.local_layout.echo import is_upload_echo
@@ -247,10 +248,11 @@ def _finish_card(db, *, fanpage: TargetFanpage, job: PublishJob | None, decision
 
         # Zero baked sample text so the renderer fills from title/subtitle/caption.
         # No colour/icon override — fanpage templates render exactly as configured.
-        template_json = clear_template_text_objects(template_json)
+        template_json = fit_long_quote(clear_template_text_objects(template_json), d_title)
 
         from app.services.design_images import watermark_datauri, focus_points_for, _safe_face_cy_ceiling
         settings = get_settings()
+        logo = watermark_datauri(fanpage)
         try:
             resp = httpx.post(
                 f"{settings.renderer_url.rstrip('/')}/render",
@@ -262,7 +264,8 @@ def _finish_card(db, *, fanpage: TargetFanpage, job: PublishJob | None, decision
                     "subtitle": d_subtitle,
                     "caption": d_caption,
                     "watermark": fanpage.watermark_text or "",
-                    "watermark_image": watermark_datauri(fanpage),
+                    "watermark_image": logo,
+                    "watermark_side": logo_side(image_srcs, tpl.canvas_width, tpl.canvas_height, logo),
                     "image_srcs": image_srcs,
                     "focus_points": focus_points_for(
                         image_srcs,

@@ -11,6 +11,7 @@ from app.services.local_layout.types import LayoutKind
 
 MIN_MAIN_FACE_PX = 60.0
 # Measured neighbours: Alex photo (set5, must stay rejected) 0.593, approved set7 sample 0.541.
+MAX_HIDDEN_SECOND_FACE = 0.15  # a microphone, hand or shoulder of the main person over the face in the circle
 SEVERAL_PEOPLE_RATIO = 0.57
 # The circle photo of an approved sample (set8) holds a second person at 0.81 of the main face; a group
 # portrait (face_nor3) has others at 0.74-0.87, so the circle limit sits between the two.

@@ -41,6 +41,7 @@ class ImageFormat:
     layouts: tuple[LayoutKind, ...]
     prompts: dict
     vehicle_blocks: dict
+    short_body_block: str = ""           # added when the person's photo ends far above the lower edge
 
 
 def _read_prompt(folder: Path, name: object) -> str:
@@ -75,9 +76,9 @@ def _validate_manifest(folder: Path, raw: object) -> tuple[str, tuple[int, int],
 
 
 def _validate_geometry(geometry: dict) -> None:
-    top_left = geometry.get("second_top_left")  # optional: falls back to second_top
-    if top_left is not None and not _is_pos_int(top_left):
-        raise ValueError("geometry.second_top_left must be a positive integer")
+    inset_top = geometry.get("inset_top")  # optional: falls back to second_top
+    if inset_top is not None and not _is_pos_int(inset_top):
+        raise ValueError("geometry.inset_top must be a positive integer")
 
 
 def load_format(folder: Path) -> ImageFormat:
@@ -115,6 +116,7 @@ def load_format(folder: Path) -> ImageFormat:
         layouts=tuple(raw_prompts),
         prompts={kind: _read_prompt(folder, fname) for kind, fname in raw_prompts.items()},
         vehicle_blocks={kind: _read_prompt(folder, fname) for kind, fname in raw_blocks.items()},
+        short_body_block=_read_prompt(folder, raw["short_body_block"]) if "short_body_block" in raw else "",
     )
 
 
@@ -149,8 +151,10 @@ def is_known_format(key: str | None) -> bool:
     return bool(key) and key in _formats()
 
 
-def build_prompt(fmt: ImageFormat, kind: LayoutKind, vehicle_kind: VehicleKind | None) -> str:
+def build_prompt(fmt: ImageFormat, kind: LayoutKind, vehicle_kind: VehicleKind | None, *, is_body_short: bool = False) -> str:
     text = fmt.prompts[kind]
+    if is_body_short and fmt.short_body_block:
+        text = f"{text}\n\n{fmt.short_body_block}"
     if kind in _VEHICLE_KINDS:
         if vehicle_kind not in get_args(VehicleKind) or vehicle_kind not in fmt.vehicle_blocks:
             raise ValueError(f"format {fmt.key} has no text for vehicle kind {vehicle_kind!r}")

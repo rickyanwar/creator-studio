@@ -103,17 +103,36 @@ def _ring_mask(circle_d: int, radius: float, ss: int = 4) -> np.ndarray:
     return cv2.resize(big, (circle_d, circle_d), interpolation=cv2.INTER_AREA).astype(np.float32) / 255.0
 
 
+def _circle_crop(second_shape: tuple[int, ...], face: Face, face_in_circle: float) -> tuple[int, int, int]:
+    """(left, top, side) of the square of the second photo that is shown inside the circle."""
+    fx, fy, fw, fh = face.box
+    sh, sw = second_shape[:2]
+    side = max(1, min(int(fw / face_in_circle), sw, sh))
+    left = int(np.clip(fx + fw / 2.0 - side / 2.0, 0, sw - side))
+    top = int(np.clip(fy - 0.45 * fh - 0.08 * side, 0, sh - side))
+    return left, top, side
+
+
+def _hidden_face_share(person: np.ndarray, second_shape: tuple[int, ...], face: Face, x0: int, y0: int, fmt: ImageFormat) -> float:
+    """Share (0..1) of the face in the circle that the main person, or what they hold, covers."""
+    circle_d = float(fmt.geometry["circle_diameter"])
+    left, top, side = _circle_crop(second_shape, face, float(fmt.geometry["face_in_circle"]))
+    fx, fy, fw, fh = face.box
+    zoom = circle_d / side
+    h, w = person.shape[:2]
+    ax, bx = (int(np.clip(x0 + (v - left) * zoom, 0, w)) for v in (fx, fx + fw))
+    ay, by = (int(np.clip(y0 + (v - top) * zoom, 0, h)) for v in (fy, fy + fh))
+    patch = person[ay:by, ax:bx]
+    return float(patch.mean()) if patch.size else 1.0
+
+
 def _circle_layer(canvas: np.ndarray, second: np.ndarray, second_face: Face, x0: int, y0: int, fmt: ImageFormat) -> np.ndarray:
     g = fmt.geometry
     circle_d = int(g["circle_diameter"])
     rim = float(g["circle_rim"])
     face_in_circle = float(g["face_in_circle"])
 
-    fx, fy, fw, fh = second_face.box
-    sh, sw = second.shape[:2]
-    side = max(1, min(int(fw / face_in_circle), sw, sh))
-    left = int(np.clip(fx + fw / 2.0 - side / 2.0, 0, sw - side))
-    top = int(np.clip(fy - 0.45 * fh - 0.08 * side, 0, sh - side))
+    left, top, side = _circle_crop(second.shape, second_face, face_in_circle)
     disc = cv2.resize(second[top:top + side, left:left + side], (circle_d, circle_d), interpolation=cv2.INTER_CUBIC)
 
     out = canvas.copy()
@@ -152,8 +171,8 @@ def layout_inset(
     w, h = fmt.canvas
     g = fmt.geometry
     head_top = float(g["head_top"])
-    # Main person on the right = circle on the left, where brand templates put the logo in the top corner.
-    circle_top = int(g.get("second_top_left", g["second_top"]) if side == "right" else g["second_top"])
+    # The logo stands in the top corner away from the main head, so above the circle on either side.
+    circle_top = int(g.get("inset_top", g["second_top"]))
     circle_d = int(g["circle_diameter"])
     circle_margin = int(g["circle_margin"])
 
@@ -176,6 +195,7 @@ def layout_inset(
         "head_x": [float(head_x0 * s + ox), float(head_x1 * s + ox)],
         "photo_bottom": float(photo_bottom),
         "circle_covered_pct": 100.0 * float((disc * pa).sum() / max(1.0, float(disc.sum()))),
+        "second_face_hidden": _hidden_face_share(pa, second.shape, second_face, cx, circle_top, fmt),
     }
     return blend(out, layer, pa), info
 
@@ -349,7 +369,11 @@ def _single_person_scale(alpha: np.ndarray, main_face: Face, photo_h: int, fmt: 
     fw = main_face.box[2]
     y0 = alpha_box(alpha)[1]
     fill = (h + edge_fade - float(g["head_top"])) / max(1.0, float(photo_h - y0))
-    return float(np.clip(fill, face_w[0] / max(1.0, fw), face_w[1] / max(1.0, fw)))
+    if fill * fw > face_w[1]:
+        # Even the largest face cannot make this close-up reach the lower edge. The AI has to continue
+        # the body anyway, so the person is placed small: room for the text, no giant head.
+        return float(g.get("single_short_face_width", g["single_face_width"][0]) * w / max(1.0, fw))
+    return float(max(fill, face_w[0] / max(1.0, fw)))
 
 
 def person_scale(

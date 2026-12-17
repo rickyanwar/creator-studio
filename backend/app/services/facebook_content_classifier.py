@@ -46,7 +46,8 @@ _PROMPT = (
     "`headline`.\n"
     '- "quote": the main text is something a specific person SAID (usually shown in quotation '
     "marks next to their name or photo). Extract:\n"
-    "  - `quote`: only the spoken words — no speaker name, no surrounding quotation marks.\n"
+    "  - `quote`: the COMPLETE spoken text, every sentence from the first to the last word, never shortened — "
+    "no speaker name, no surrounding quotation marks.\n"
     "  - `speaker`: the full name of the person who said it.\n"
     "  A nickname in quotes inside a name (e.g. Jon \"Bones\" Jones) is NOT a quote.\n"
     '- "discussion": a debate/hot-take/ranking graphic meant to spark disagreement or opinions — '

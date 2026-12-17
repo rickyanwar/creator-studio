@@ -14,7 +14,7 @@ Respond with ONLY a JSON object:
       "area": 0.0
     }
   ],
-  "vehicle": {"present": true | false, "kind": "motorcycle" | "car" | "none", "race_number": "digits or \"\"", "role": "main" | "second" | "background"},
+  "vehicle": {"present": true | false, "kind": "motorcycle" | "car" | "none", "race_number": "digits or \"\"", "team": "team name read from its logos or livery, or \"\" when not sure", "role": "main" | "second" | "background"},
   "style": "single" | "inset" | "split" | "photo",
   "confidence": 0.0
 }

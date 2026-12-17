@@ -241,7 +241,7 @@ window.adaptTemplateForAccent = adaptTemplateForAccent;
 window.recolorStreakDataUri = recolorStreakDataUri;
 
 window.renderTemplate = function renderTemplate(args) {
-  const { templateJson, width, height, title, subtitle, caption, label, watermark, watermarkImage, imageSrc, imageSrcs, focusPoints, imageZooms, accent } = args;
+  const { templateJson, width, height, title, subtitle, caption, label, watermark, watermarkImage, watermarkSide, imageSrc, imageSrcs, focusPoints, imageZooms, accent } = args;
 
   // Watermark drawn on EVERY design (branding), top-left, on top of everything.
   // An IMAGE (logo) takes priority when provided; otherwise a semi-transparent
@@ -255,7 +255,8 @@ window.renderTemplate = function renderTemplate(args) {
         const targetW = Math.round(width * 0.20);           // ~20% of the canvas width
         const sc = targetW / img.width;
         img.set({
-          left: Math.round(width * 0.05),
+          // Right corner only when the picture has a head in the left one.
+          left: watermarkSide === "right" ? Math.round(width * 0.95) - targetW : Math.round(width * 0.05),
           top: Math.round(width * 0.045),
           scaleX: sc, scaleY: sc,
           opacity: 0.92,

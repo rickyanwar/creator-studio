@@ -14,6 +14,7 @@ from celery.exceptions import SoftTimeLimitExceeded
 from app.config import get_settings
 from app.database import release_read_tx
 from app.models.settings import Settings
+from app.services import photo_usage
 from app.services.local_layout import formats
 from app.services.local_layout.echo import is_upload_echo
 from app.services.local_layout.finish import finish_image
@@ -41,6 +42,7 @@ IG_REDESIGN_BUDGET_S = 240.0
 MIN_ATTEMPT_REMAINING_S = 60.0
 MAX_WAIT_S = 300.0
 MAX_TIMEOUT_S = 180.0
+SHORT_BODY_SHARE = 0.85  # a photo that ends above this share of the card needs an invented body
 
 _MOTORSPORT_RE = re.compile(
     r"\b("
@@ -156,7 +158,12 @@ def _build_local_edit(fmt: ImageFormat, result: LayoutResult, vehicle_kind: Vehi
         else (result.layout_path, result.main.path, result.closeups_path)
     )
     prompt_vk = vehicle_kind if result.kind in ("vehicle", "single_vehicle") else None
-    prompt = formats.build_prompt(fmt, result.kind, prompt_vk)
+    photo_bottom = result.info.get("photo_bottom")
+    is_body_short = (
+        result.kind == "single_person" and isinstance(photo_bottom, (int, float))
+        and photo_bottom < SHORT_BODY_SHARE * fmt.canvas[1]
+    )
+    prompt = formats.build_prompt(fmt, result.kind, prompt_vk, is_body_short=is_body_short)
     return LocalEdit(
         format_key=fmt.key,
         kind=result.kind,
@@ -197,7 +204,8 @@ def _try_attempt(
     wait_s = min(remaining - MIN_ATTEMPT_REMAINING_S, MAX_WAIT_S)
     timeout_s = min(remaining, MAX_TIMEOUT_S)
     req = LayoutRequest(
-        kind=kind, main=req_main, second=req_second, vehicle_kind=req_vk,
+        kind=kind, main=photo_usage.fresh_photos_first(db, req_main), second=photo_usage.fresh_photos_first(db, req_second),
+        vehicle_kind=req_vk,
         format_key=fmt.key, out_dir=str(out_dir),
     )
     release_read_tx(db)
@@ -279,6 +287,8 @@ def make_local_edit(
             vehicle_photos=vehicle_photos, vehicle_loader=vehicle_loader,
             vehicle_kind=resolve_vehicle_kind(decision, sport), out_dir=out_dir, deadline=deadline, job_id=job_id,
         )
+        if edit is not None:
+            photo_usage.mark_used(db, (edit.main, edit.second))
         return edit
     finally:
         if edit is None:

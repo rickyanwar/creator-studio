@@ -24,6 +24,7 @@ from app.services.gallery_filters import not_keyword_mismatch, not_label_pending
 from app.services import design_images, visual_engine
 from app.services.local_layout import adapters as local_layout_adapters, service as local_layout_service
 from app.services.local_layout.echo import is_upload_echo
+from app.services import photo_usage
 from app.services.prompt_rules import avoid_block
 from app.services.qa_toggles import qa_enabled, qa_mode_for_content_kind
 from app.services.visual_engine import GenerationRequest, VisualEngineError
@@ -355,19 +356,19 @@ def _usable_face(row: GalleryImage, names: list[str]) -> bool:
 def pick_speaker_photos(db, name: str, mood: str = "any", limit: int = 2) -> list[GalleryImage]:
     names = get_name_variants(name)
     candidates = []
-    for row in _rows(db, names)[:15]:
+    for row in photo_usage.fresh_first(_rows(db, names))[:15]:
         attrs = row.attributes or {}
         shot = attrs.get("shot_type") if isinstance(attrs, dict) else None
         if (row.label == "face" or shot in ("face_closeup", "portrait", "half_body")) and _usable_face(row, names):
             candidates.append(row)
-    # Sort: (expression rank, half-body first, newest)
+    # Sort: (expression rank, half-body first, newest); photos of the last days' cards go last
     def _sort_key(r):
         expr_rank = _expression_rank(r, mood)
         half_body = 1 if _is_half_body_source(r) else 0
         when = _as_naive_utc(getattr(r, "downloaded_at", None) or getattr(r, "captured_at", None))
         return (expr_rank, half_body, when)
 
-    return sorted(candidates, key=_sort_key, reverse=True)[:limit]
+    return photo_usage.fresh_first(sorted(candidates, key=_sort_key, reverse=True))[:limit]
 
 
 def pick_moment_photos(db, names: list[str], around: datetime, *, article_text: str = "", speaker: str | None = None) -> list[GalleryImage]:
