@@ -401,7 +401,7 @@ def _localize_title(category: str, text: str, fanpage) -> str:
     elif category == "discussion":
         out = _localize_discussion(text, fanpage)
     else:
-        out = _rewrite_news_title(text, fanpage)
+        out = _rewrite_news_title(text, "", fanpage)  # Facebook captions are login-walled, so there is none
     return _clean_line(out) or text
 
 

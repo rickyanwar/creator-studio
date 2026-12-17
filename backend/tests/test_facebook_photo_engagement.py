@@ -498,7 +498,7 @@ def test_supported_source_routes_construct_expected_post_url(monkeypatch, source
         "context": "facebook_photo_engagement",
         "response_format": "html",
         "provider": "jina-reader",
-        "timeout": 20.0,
+        "timeout": svc._FETCH_TIMEOUT_SECONDS,
     }
 
 
@@ -678,3 +678,28 @@ def test_transient_fetch_errors_redis_errors_and_programming_errors(monkeypatch)
     assert fetch_photo_engagement("GPfanscom", PHOTO_ID_1) == (
         FacebookPhotoEngagement(post_url=CANONICAL_1, likes=77, comments=3, reactions=102)
     )
+
+
+def test_timeout_is_retried_once_and_other_errors_are_not(monkeypatch):
+    monkeypatch.setattr(svc, "_redis_client", lambda: _FakeRedis())
+    req = httpx.Request("POST", "https://router.example/v1/web/fetch")
+
+    slow_then_ok = MagicMock(side_effect=[httpx.ReadTimeout("timed out", request=req), _html_for()])
+    monkeypatch.setattr("app.services.image_downloader._9router_fetch", slow_then_ok)
+    assert fetch_photo_engagement("GPfanscom", PHOTO_ID_1).likes == 77
+    assert slow_then_ok.call_count == 2
+
+    always_slow = MagicMock(side_effect=httpx.ReadTimeout("timed out", request=req))
+    monkeypatch.setattr("app.services.image_downloader._9router_fetch", always_slow)
+    assert fetch_photo_engagement("GPfanscom", PHOTO_ID_1) is None
+    assert always_slow.call_count == svc._FETCH_ATTEMPTS
+
+    bad_gateway = MagicMock(
+        side_effect=httpx.HTTPStatusError("bad gateway", request=req, response=httpx.Response(502, request=req)))
+    monkeypatch.setattr("app.services.image_downloader._9router_fetch", bad_gateway)
+    assert fetch_photo_engagement("GPfanscom", PHOTO_ID_1) is None
+    assert bad_gateway.call_count == 1
+
+
+def test_claim_outlives_all_fetch_attempts():
+    assert svc._CLAIM_TTL_SECONDS > svc._FETCH_ATTEMPTS * svc._FETCH_TIMEOUT_SECONDS

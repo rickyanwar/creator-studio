@@ -86,3 +86,23 @@ class TestBuildIdeaSkips:
                 # Should skip unconditionally when raw quote is incomplete
                 assert idea is None
                 mock_record.assert_called_once()
+
+
+def test_localize_title_rewrites_news_with_the_real_ig_recreate_signature(monkeypatch):
+    """Regression: the fanpage was passed as the caption, so every Facebook news photo failed."""
+    from types import SimpleNamespace
+
+    from app.services import facebook_photo_source as svc
+
+    prompts = []
+
+    def fake_caption(prompt):
+        prompts.append(prompt)
+        return "**Hamilton** wants **Horner at Ferrari**", "test"
+
+    monkeypatch.setattr("app.services.ai_caption.generate_caption", fake_caption)
+    fanpage = SimpleNamespace(name="Sector One", mode2_title_max_chars=80, caption_language="en", mode2_caption_language="en")
+
+    assert svc._localize_title("news", "Hamilton wants Horner at Ferrari", fanpage) == "**Hamilton** wants **Horner at Ferrari**"
+    assert 'HEADLINE: "Hamilton wants Horner at Ferrari"' in prompts[0]
+    assert "Sector One" in prompts[0]
