@@ -1022,10 +1022,10 @@ def test_pro_poster_vehicle_check_context_and_bikes_and_lazy(db, storage):
          patch("app.services.pro_poster.pipeline.generate_ex", side_effect=fake_gen), \
          patch("app.services.pro_poster.qa.check_safety", return_value=QAResult(passed=True)):
         compose_pro_poster(db, fp, job, article)
-    assert len(checked_calls) == 2
-    assert all("44" in c[3] and "Ferrari" in c[3] for c in checked_calls)
-    assert seen_reqs[-1].refs[1:3] == (hero_path, ferrari_path)
-    assert job.design_analysis_json["local_layout"]["kind"] == "vehicle"
+    # F1 never places the driver beside the car (owner 2026-12-17): no car photo is checked or used
+    assert checked_calls == []
+    assert ferrari_path not in seen_reqs[-1].refs
+    assert job.design_analysis_json["local_layout"]["kind"] == "single_person"
 
     # (c) All vehicle candidates rejected -> falls back to single_person
     with patch("app.services.pro_poster.pipeline.build_brief", return_value=brief), \
@@ -1100,7 +1100,7 @@ def test_ig_and_speaker_vehicle_check_and_fallbacks(db, storage):
          patch("app.services.redesign_pipeline.generate_ex", side_effect=fake_gen), \
          patch("app.services.redesign_pipeline._finish_card", return_value=(str(storage / "out2.png"), "http://x/o2.png")):
         res_ig_sp = redesign_pipeline.redesign_card(db, post=post, fanpage=fp, job=job_ig, pre_analysis=analysis)
-    mock_vc2.assert_called_once()
+    mock_vc2.assert_not_called()  # F1: person + car is never tried
     assert res_ig_sp.ok and job_ig.design_analysis_json["local_layout"]["kind"] == "single_person"
 
     # Speaker design with rejected bike -> falls back to single_person
@@ -1300,7 +1300,7 @@ def test_session_clean_not_dirty_or_in_tx_during_vision_and_layout(storage, monk
 
             def _rec_roles(**kw):
                 dbl.record("pro_roles")
-                return RoleDecision(True, "Max Verstappen", None, False, "car", "ok")
+                return RoleDecision(True, "Max Verstappen", None, False, "motorcycle", "ok")  # person + vehicle runs for bikes only
 
             def _rec_veh(*a, **kw):
                 dbl.record("pro_vehicle")
@@ -1341,7 +1341,7 @@ def test_session_clean_not_dirty_or_in_tx_during_vision_and_layout(storage, monk
 
             def _rec_ig_roles(**kw):
                 dbl.record("ig_roles")
-                return RoleDecision(True, "Max Verstappen", None, False, "car", "ok")
+                return RoleDecision(True, "Max Verstappen", None, False, "motorcycle", "ok")  # person + vehicle runs for bikes only
 
             def _rec_ig_veh(*a, **kw):
                 dbl.record("ig_vehicle")
@@ -1387,7 +1387,7 @@ def test_session_clean_not_dirty_or_in_tx_during_vision_and_layout(storage, monk
 
             def _rec_sp_roles(**kw):
                 dbl.record("sp_roles")
-                return RoleDecision(True, "Max Verstappen", None, False, "car", "ok")
+                return RoleDecision(True, "Max Verstappen", None, False, "motorcycle", "ok")  # person + vehicle runs for bikes only
 
             def _rec_sp_veh(*a, **kw):
                 dbl.record("sp_vehicle")

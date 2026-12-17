@@ -201,7 +201,11 @@ def test_make_local_edit_selects_expected_kind_and_calls_release_tx_before_run(t
     service.cleanup(None)  # no-op
 
 
-def test_make_local_edit_inset_fallback_chain_to_vehicle_then_single_person(tmp_path, monkeypatch):
+@pytest.mark.parametrize("sport, expected", [
+    ("MotoGP", ["inset", "vehicle", "single_person"]),
+    ("Formula 1", ["inset", "single_person"]),  # an F1 driver is never placed beside a car
+])
+def test_make_local_edit_inset_fallback_chain_to_vehicle_then_single_person(tmp_path, monkeypatch, sport, expected):
     monkeypatch.setattr(get_settings(), "storage_base_path", str(tmp_path))
     fmt = formats.get_format("real_photo_v1")
     main_p, sec_p, veh_p = _photo("main"), _photo("sec", "Rossi"), _photo("veh")
@@ -223,10 +227,10 @@ def test_make_local_edit_inset_fallback_chain_to_vehicle_then_single_person(tmp_
         edit = service.make_local_edit(
             _db(True), fmt, _decision(second="Valentino Rossi"),
             main_photos=(main_p,), second_photos=(sec_p,), vehicle_photos=(veh_p,),
-            job_id=77, sport="Formula 1",
+            job_id=77, sport=sport,
         )
 
-    assert seen_kinds == ["inset", "vehicle", "single_person"]
+    assert seen_kinds == expected
     assert edit is not None and edit.kind == "single_person"
     service.cleanup(edit)
 

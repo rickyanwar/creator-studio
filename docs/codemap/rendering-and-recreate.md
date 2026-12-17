@@ -365,6 +365,7 @@ Eval: `python -m app.scripts.pro_poster_eval --jobs <ids> --run <name> [--pace s
   - *Face in the circle* (`geometry._hidden_face_share`): the layout is rejected when the main person or a microphone hides more than 15 % of it; the next photo is tried.
   - *Logo corner* (`services/card_layout.logo_side` → renderer `watermark_side`): top right only when the head is under the top-left corner. The circle starts below the logo on both sides (`inset_top`).
   - *Long quotes* (`card_layout.fit_long_quote`): over 180 characters the quote gets a lower text block and shadow. Words never change.
+  - *Person + vehicle is MotoGP only* (`service._run_with_fallbacks`): the `vehicle` layout is tried only for motorcycles. An F1 driver is never placed beside a car; F1 gets inset, single person or car-only cards.
   - *Car stories* (`services/vehicle_story.py`): a Facebook news post without a person shows a verified car of the F1 team named by the text, the livery or the race number; an unclear team gives no image.
 - **Result QA** (`pro_poster/qa.check_safety`, `redesign_pipeline.py`): identity is checked against `local_edit.main.path` / `.subject`, not the planned hero. Pro poster passes `real_photos=True`, which tells the event check that the photos are real and that team clothing or must-avoid items about a person's portrayal do not apply.
 - **RAM gate & models** (`ram_gate.py`, `model_files.py`):

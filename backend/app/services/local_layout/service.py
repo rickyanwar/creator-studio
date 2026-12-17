@@ -247,7 +247,8 @@ def _run_with_fallbacks(
             edit, can_continue = _attempt("inset", main_cands, second_cands, None)
             if edit is not None:
                 return edit
-        if can_continue and "vehicle" in allowed and (veh_cands := _load_vehicles(vehicle_photos, vehicle_loader, deadline)):
+        # person + vehicle is a MotoGP look only: an F1 driver never stands beside the car (owner 2026-12-17)
+        if can_continue and "vehicle" in allowed and vehicle_kind == "motorcycle" and (veh_cands := _load_vehicles(vehicle_photos, vehicle_loader, deadline)):
             edit, can_continue = _attempt("vehicle", main_cands, veh_cands, vehicle_kind)
             if edit is not None:
                 return edit
