@@ -12,8 +12,10 @@ import {
   listGalleryPeople,
   setGalleryImageFavorite,
 } from "@/lib/api";
+import { readClipboardImage } from "@/lib/clipboardImage";
 import { useSession } from "@/lib/session";
 import { getThumbUrl } from "@/lib/thumb";
+import { usePasteImage } from "@/lib/usePasteImage";
 import type { GalleryImage, GalleryPerson } from "@/lib/types";
 import {
   BULK_DELETE_MAX_IDS,
@@ -30,6 +32,7 @@ import {
 import ConfirmDialog from "@/components/ui/ConfirmDialog";
 import { FavoriteButton } from "@/components/gallery/FavoriteButton";
 import { GalleryReviewLightbox } from "@/components/gallery/GalleryReviewLightbox";
+import { PasteImageDialog } from "@/components/gallery/PasteImageDialog";
 
 interface PendingDeleteRecord {
   entry: PendingDeleteEntry;
@@ -83,11 +86,18 @@ export default function GalleryReviewPage() {
   const [previewIndex, setPreviewIndex] = useState<number | null>(null);
   const [lightboxTriggerEl, setLightboxTriggerEl] = useState<HTMLElement | null>(null);
 
+  // Paste / upload photo
+  const [pasteFile, setPasteFile] = useState<File | null>(null);
+  const [lastPerson, setLastPerson] = useState("");
+  const [peopleRefreshKey, setPeopleRefreshKey] = useState(0);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+
   // Refs for race-free timers, offsets, and keepalive flushes
   const imagesRef = useRef<GalleryImage[]>([]);
   imagesRef.current = images;
   const ranksRef = useRef<Map<number, number>>(new Map());
   const rankSeqRef = useRef(0);
+  const prependRankSeqRef = useRef(-1);
   const filterEpochRef = useRef(0);
   const requestSeqRef = useRef(0);
   const pendingDeletesRef = useRef<Map<number, PendingDeleteRecord>>(new Map());
@@ -134,7 +144,7 @@ export default function GalleryReviewPage() {
     };
   }, [role]);
 
-  // Load people whenever niche changes
+  // Load people whenever niche changes or after a photo upload
   useEffect(() => {
     if (!role) return;
     let cancelled = false;
@@ -150,7 +160,7 @@ export default function GalleryReviewPage() {
     return () => {
       cancelled = true;
     };
-  }, [role, niche]);
+  }, [role, niche, peopleRefreshKey]);
 
   // Commit a single delete to the backend (used after 5s timer expires)
   const commitSingleDelete = useCallback(
@@ -355,6 +365,7 @@ export default function GalleryReviewPage() {
     filterEpochRef.current += 1;
     ranksRef.current = new Map();
     rankSeqRef.current = 0;
+    prependRankSeqRef.current = -1;
     setImages([]);
     setServerTotal(null);
     setHasMore(false);
@@ -525,6 +536,58 @@ export default function GalleryReviewPage() {
     setPreviewIndex(idx);
   }
 
+  usePasteImage({
+    enabled: Boolean(role) && !confirmBulkOpen && previewIndex === null && pasteFile === null,
+    onImage: (file) => setPasteFile(file),
+    onNotImage: () => showMessage("That is a link. Right-click the photo and choose Copy image.", "error"),
+  });
+
+  async function handlePasteButtonClick() {
+    try {
+      const file = await readClipboardImage();
+      if (!file) {
+        showMessage("Copy a photo first, then press Ctrl+V (Cmd+V on a Mac).", "error");
+        return;
+      }
+      setPasteFile(file);
+    } catch {
+      showMessage("Copy a photo first, then press Ctrl+V (Cmd+V on a Mac).", "error");
+    }
+  }
+
+  function handleChooseFile(e: React.ChangeEvent<HTMLInputElement>) {
+    const file = e.target.files?.[0];
+    e.target.value = "";
+    if (!file) return;
+    setPasteFile(file);
+  }
+
+  function fitsActiveFilters(img: GalleryImage): boolean {
+    if (shotType || favoritesOnly) return false;
+    if (person && img.keyword.toLowerCase() !== person.toLowerCase()) return false;
+    if (niche) {
+      const matched = people.find(
+        (p) => p.keyword.toLowerCase() === img.keyword.toLowerCase()
+      );
+      if (!matched || matched.niche !== niche) return false;
+    }
+    return true;
+  }
+
+  function handleUploaded(image: GalleryImage) {
+    setLastPerson(image.keyword);
+    setPasteFile(null);
+
+    if (fitsActiveFilters(image)) {
+      ranksRef.current.set(image.id, prependRankSeqRef.current--);
+      setImages((prev) => [image, ...prev.filter((item) => item.id !== image.id)]);
+      setServerTotal((prev) => (prev === null ? 1 : prev + 1));
+    }
+
+    showMessage(`Photo added to ${image.keyword}.`, "success");
+    setPeopleRefreshKey((k) => k + 1);
+  }
+
   const hasActiveFilters = Boolean(niche || person || shotType || favoritesOnly);
   const displayTotal = computeDisplayTotal(serverTotal, pendingCount);
 
@@ -689,6 +752,39 @@ export default function GalleryReviewPage() {
                 <span>{selectMode ? "Cancel" : "Select"}</span>
               </button>
             </div>
+          </div>
+
+          <div className="pt-1 border-t border-line/60 space-y-1.5">
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                onClick={() => void handlePasteButtonClick()}
+                className="min-h-[44px] px-3.5 rounded-xl border border-line bg-surface hover:bg-surface2 text-text text-sm font-medium inline-flex items-center gap-2 transition-colors cursor-pointer"
+              >
+                <Icon icon="solar:clipboard-add-bold-duotone" width={18} />
+                <span>Paste photo</span>
+              </button>
+
+              <input
+                ref={fileInputRef}
+                type="file"
+                accept="image/*"
+                className="hidden"
+                onChange={handleChooseFile}
+              />
+              <button
+                type="button"
+                onClick={() => fileInputRef.current?.click()}
+                className="min-h-[44px] px-3.5 rounded-xl border border-line bg-surface hover:bg-surface2 text-text text-sm font-medium inline-flex items-center gap-2 transition-colors cursor-pointer"
+              >
+                <Icon icon="solar:upload-bold-duotone" width={18} />
+                <span>Choose file</span>
+              </button>
+            </div>
+
+            <p className="hidden sm:block text-xs text-text2">
+              Tip: right-click a photo in your browser, choose Copy image, then press Ctrl+V here.
+            </p>
           </div>
 
           {username && (
@@ -984,6 +1080,15 @@ export default function GalleryReviewPage() {
         onToggleFavorite={(img) => void handleToggleFavorite(img)}
         onDelete={handleDeleteSingle}
         returnFocusTo={lightboxReturnTarget}
+      />
+
+      {/* ── Paste / Upload Photo Dialog ── */}
+      <PasteImageDialog
+        file={pasteFile}
+        people={people}
+        defaultPerson={person || lastPerson}
+        onClose={() => setPasteFile(null)}
+        onUploaded={handleUploaded}
       />
     </div>
   );

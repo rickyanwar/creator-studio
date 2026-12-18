@@ -17,6 +17,7 @@ import {
   bulkDeleteGalleryImages,
   bulkImportGalleryKeywords,
   listGalleryImages,
+  listGalleryPeople,
   uploadGalleryImage,
   importGalleryLinks,
   getGalleryLinkImportStatus,
@@ -27,12 +28,14 @@ import {
   getSettings,
   updateSettings,
 } from "@/lib/api";
-import type { GalleryImage, GalleryImagePage } from "@/lib/types";
+import { usePasteImage } from "@/lib/usePasteImage";
+import type { GalleryImage, GalleryImagePage, GalleryPerson } from "@/lib/types";
 import ConfirmDialog from "@/components/ui/ConfirmDialog";
 import PromptDialog from "@/components/ui/PromptDialog";
 import Toast, { type ToastData } from "@/components/ui/Toast";
 import { FavoriteButton } from "@/components/gallery/FavoriteButton";
 import { DeletedByReviewersView } from "@/components/gallery/DeletedByReviewersView";
+import { PasteImageDialog } from "@/components/gallery/PasteImageDialog";
 
 type Keyword = {
   id: number;
@@ -99,6 +102,11 @@ export default function GalleryPage() {
   const { data: niches = [], mutate: mutateNiches } = useSWR<string[]>(
     "gallery-niches",
     () => listGalleryNiches().then((r) => r.data as string[])
+  );
+
+  const { data: people = [], mutate: mutatePeople } = useSWR<GalleryPerson[]>(
+    "gallery-people",
+    () => listGalleryPeople().then((r) => r.data)
   );
 
   const [filterKeyword, setFilterKeyword] = useState<string>("");
@@ -309,7 +317,8 @@ export default function GalleryPage() {
   const [confirmDeleteImage, setConfirmDeleteImage] = useState<GalleryImage | null>(null);
   const [deletingImage, setDeletingImage] = useState(false);
   const [pendingUploadFile, setPendingUploadFile] = useState<File | null>(null);
-  const [uploadKeywordInput, setUploadKeywordInput] = useState("");
+  const [lastPastePerson, setLastPastePerson] = useState("");
+  const [showBulkModal, setShowBulkModal] = useState(false);
 
   const [tagTarget, setTagTarget] = useState<GalleryImage | null>(null);
   const [tagInput, setTagInput] = useState("");
@@ -501,27 +510,40 @@ export default function GalleryPage() {
 
   function handleUpload(e: React.ChangeEvent<HTMLInputElement>) {
     const file = e.target.files?.[0];
+    if (fileInputRef.current) fileInputRef.current.value = "";
     if (!file) return;
     if (filterKeyword) {
       doUpload(file, filterKeyword);
     } else {
-      setUploadKeywordInput("");
       setPendingUploadFile(file);
     }
   }
 
-  function confirmUploadKeyword() {
-    if (!pendingUploadFile || !uploadKeywordInput.trim()) return;
-    const file = pendingUploadFile;
-    const keyword = uploadKeywordInput.trim();
+  function handlePasteUploaded(image: GalleryImage) {
+    setLastPastePerson(image.keyword);
     setPendingUploadFile(null);
-    doUpload(file, keyword);
+    mutateImages();
+    mutateKeywords();
+    mutatePeople();
+    notify(`Uploaded to "${image.keyword}".`, "success");
   }
 
-  function cancelUploadKeyword() {
-    setPendingUploadFile(null);
-    if (fileInputRef.current) fileInputRef.current.value = "";
-  }
+  const anyDialogOpen =
+    pendingUploadFile !== null ||
+    lightboxIdx !== null ||
+    showLinkImport ||
+    showBulkModal ||
+    showAIFilterSetup ||
+    filterReview !== null ||
+    confirmDeleteKeyword !== null ||
+    confirmDeleteImage !== null ||
+    tagTarget !== null;
+
+  usePasteImage({
+    enabled: !anyDialogOpen,
+    onImage: (file) => setPendingUploadFile(file),
+    onNotImage: () => notify("That is a link. Right-click the photo and choose Copy image.", "error"),
+  });
 
   function handleDeleteImage(img: GalleryImage) {
     setConfirmDeleteImage(img);
@@ -603,7 +625,6 @@ export default function GalleryPage() {
     "min_width", "min_height", "source_engine", "license_filter",
   ] as const;
 
-  const [showBulkModal, setShowBulkModal] = useState(false);
   const [bulkText, setBulkText] = useState("");
   const [bulkSaving, setBulkSaving] = useState(false);
   const [bulkResult, setBulkResult] = useState<{ created: number; updated: number; errors: string[] } | null>(null);
@@ -685,8 +706,9 @@ export default function GalleryPage() {
           <p className="text-sm text-text2">{subtitle}</p>
         </div>
 
-        <div className="flex flex-wrap items-center gap-2">
-          <input ref={fileInputRef} type="file" accept="image/*" className="hidden" onChange={handleUpload} />
+        <div className="flex flex-col items-end gap-1">
+          <div className="flex flex-wrap items-center gap-2">
+            <input ref={fileInputRef} type="file" accept="image/*" className="hidden" onChange={handleUpload} />
 
           {/* Pause / Resume scraping */}
           <button
@@ -772,6 +794,11 @@ export default function GalleryPage() {
               </div>
             )}
           </div>
+          </div>
+
+          <p className="hidden sm:block text-[11px] text-text2">
+            Tip: right-click a photo in your browser, choose Copy image, then press Ctrl+V here.
+          </p>
         </div>
       </div>
 
@@ -1894,16 +1921,12 @@ export default function GalleryPage() {
         onCancel={() => setConfirmDeleteImage(null)}
       />
 
-      <PromptDialog
-        open={!!pendingUploadFile}
-        title="Keyword for this image"
-        message="Which keyword should this upload be filed under?"
-        placeholder="marc marquez"
-        value={uploadKeywordInput}
-        onChange={setUploadKeywordInput}
-        confirmLabel="Upload"
-        onConfirm={confirmUploadKeyword}
-        onCancel={cancelUploadKeyword}
+      <PasteImageDialog
+        file={pendingUploadFile}
+        people={people}
+        defaultPerson={filterKeyword || lastPastePerson}
+        onClose={() => setPendingUploadFile(null)}
+        onUploaded={handlePasteUploaded}
       />
 
       <PromptDialog

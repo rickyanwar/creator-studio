@@ -4,6 +4,7 @@ import type {
   AuthMe,
   ClipQcHistory,
   EnhanceOptions,
+  GalleryImage,
   GalleryImagePage,
   GalleryPerson,
   MediaLibraryItem,
@@ -226,7 +227,7 @@ export const uploadGalleryImage = (file: File, keyword: string) => {
   const form = new FormData();
   form.append("file", file);
   form.append("keyword", keyword);
-  return api.post("/gallery/images/upload", form, {
+  return api.post<GalleryImage>("/gallery/images/upload", form, {
     headers: { "Content-Type": "multipart/form-data" },
   });
 };

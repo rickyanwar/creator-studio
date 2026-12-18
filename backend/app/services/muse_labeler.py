@@ -206,6 +206,8 @@ def merge_label_attributes(existing: dict | None, labelled: dict) -> dict:
         merged["people"] = labelled_people or [person for person in (existing_people or []) if person.get("source") != "keyword"]
     elif existing_people and (not labelled_people or all(person.get("source") == "keyword" for person in labelled_people)):
         merged["people"] = existing_people
+    if isinstance(existing, dict) and "uploaded_by" in existing:
+        merged["uploaded_by"] = existing["uploaded_by"]
     return merged
 
 
@@ -273,6 +275,10 @@ def process_results(db, payload: dict, worker: str, client=None) -> dict:
         return {"saved": 0, "failed": 0, "skipped": skipped, "errors": []}
     saved = failed = 0
     skipped, errors = [], []
+    from app.models.settings import Settings
+    from app.services.gallery_f1_cars import reject_f1_car
+
+    settings_row = db.query(Settings).filter_by(id=1).first()
     for item in results:
         image_id = item.get("id")
         row = db.query(GalleryImage).filter(GalleryImage.id == image_id).first()
@@ -313,6 +319,7 @@ def process_results(db, payload: dict, worker: str, client=None) -> dict:
                 if item.get("captured_at") and confidence:
                     apply_captured_at(row, item["captured_at"], confidence)
                 apply_archival_photo(row, attrs)
+                reject_f1_car(db, row, settings_row)
                 saved += 1
         except ValueError as exc:
             row.label_attempts = (row.label_attempts or 0) + 1

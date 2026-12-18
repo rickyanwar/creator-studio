@@ -13,6 +13,7 @@ Note: search-result previews are often watermarked/licensed thumbnails capped at
 ~612px on the long side. Ensure the caller's min-size and licensing fit the use.
 """
 
+import hashlib
 import io
 import logging
 import re
@@ -23,7 +24,7 @@ from pathlib import Path
 from urllib.parse import quote
 
 import httpx
-from PIL import Image
+from PIL import Image, ImageOps
 
 from app.config import get_settings
 
@@ -622,30 +623,68 @@ def _fetch_and_store(
     return saved
 
 
-def validate_and_store_upload(file_bytes: bytes, dest_dir: str | Path, min_size: tuple[int, int] = (500, 500)) -> DownloadedImage:
-    """Validate a manually uploaded image (same min-size rule) and store it
-    like a downloaded one. source_url gets a unique manual: marker so the
-    dedup unique-constraint never collides."""
-    img = Image.open(io.BytesIO(file_bytes))
-    img.load()
-    min_w, min_h = min_size
-    if img.width < min_w or img.height < min_h:
-        raise ValueError(f"Image is {img.width}x{img.height}, below the minimum {min_w}x{min_h}")
+_MAX_UPLOAD_PIXELS = 40_000_000
 
+
+def prepare_upload_image(
+    file_bytes: bytes,
+    min_size: tuple[int, int] = (500, 500),
+) -> tuple[Image.Image, str]:
+    """Decode and validate an uploaded image, returning an RGB image and pixel hash key."""
+    img = Image.open(io.BytesIO(file_bytes))
+    width, height = img.size
+    if width * height > _MAX_UPLOAD_PIXELS:
+        raise ValueError("Image exceeds the 40 megapixel limit")
+    img.load()
+    img = ImageOps.exif_transpose(img)
+
+    has_alpha = "A" in img.getbands() or "transparency" in img.info
+    if has_alpha:
+        rgba = img.convert("RGBA")
+        rgb = Image.new("RGB", rgba.size, (255, 255, 255))
+        rgb.paste(rgba, mask=rgba.getchannel("A"))
+    elif img.mode != "RGB":
+        rgb = img.convert("RGB")
+    else:
+        rgb = img
+
+    min_w, min_h = min_size
+    if rgb.width < min_w or rgb.height < min_h:
+        raise ValueError(
+            f"Image is {rgb.width}x{rgb.height}, below the minimum {min_w}x{min_h}. "
+            "Open the full-size photo first, then copy it."
+        )
+
+    digest = hashlib.sha256()
+    digest.update(f"{rgb.width}x{rgb.height}:".encode("ascii"))
+    for top in range(0, rgb.height, 256):  # in bands: a full copy of a large photo costs >100 MB
+        digest.update(rgb.crop((0, top, rgb.width, min(top + 256, rgb.height))).tobytes())
+    return rgb, f"manual:sha256:{digest.hexdigest()}"
+
+
+def store_prepared_upload(rgb: Image.Image, source_url: str, dest_dir: str | Path) -> DownloadedImage:
+    """Save a prepared RGB upload image to disk as JPEG and return its metadata."""
     dest = Path(dest_dir)
     dest.mkdir(parents=True, exist_ok=True)
     filename = f"{uuid.uuid4().hex}.jpg"
     path = dest / filename
-    img.convert("RGB").save(path, format="JPEG", quality=90)
+    rgb.save(path, format="JPEG", quality=90)
 
     return DownloadedImage(
-        source_url=f"manual:{uuid.uuid4().hex}",
+        source_url=source_url,
         local_path=str(path),
         filename=filename,
-        width=img.width,
-        height=img.height,
+        width=rgb.width,
+        height=rgb.height,
         engine="manual",
     )
+
+
+def validate_and_store_upload(file_bytes: bytes, dest_dir: str | Path, min_size: tuple[int, int] = (500, 500)) -> DownloadedImage:
+    """Validate a manually uploaded image (same min-size rule) and store it
+    like a downloaded one. source_url uses a pixel+size sha256 marker for dedup."""
+    rgb, source_url = prepare_upload_image(file_bytes, min_size=min_size)
+    return store_prepared_upload(rgb, source_url, dest_dir)
 
 
 # ── Mode 5: Pinterest content source ──────────────────────────────────────

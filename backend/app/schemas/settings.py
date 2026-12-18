@@ -22,6 +22,7 @@ class SettingsUpdate(BaseModel):
     scraper_proxies: Optional[str] = None   # newline-separated proxy pool for the news scraper
     scraper_relays: Optional[str] = None    # newline-separated relay pool (fallback fetch path)
     gallery_scraping_paused: Optional[bool] = None
+    gallery_block_f1_cars: Optional[bool] = None
     nine_router_base_url: Optional[str] = None
     nine_router_api_key: Optional[str] = None  # plain — will be encrypted before saving
     nine_router_model: Optional[str] = None
@@ -111,6 +112,7 @@ class SettingsOut(BaseModel):
     scraper_relays: Optional[str] = None    # raw text so the UI can edit the pool
     scraper_relay_count: int = 0
     gallery_scraping_paused: bool = False
+    gallery_block_f1_cars: bool = True
     gallery_ai_filter_last_criteria: Optional[str] = None
     nine_router_base_url: Optional[str] = None
     nine_router_model: Optional[str] = None

@@ -9,6 +9,7 @@ from app.database import SessionLocal
 from app.models.gallery import GalleryImage
 from app.models.settings import Settings
 from app.services.gallery_labeler import label_image, LabelerError, LabelerUnavailable
+from app.services.gallery_f1_cars import reject_f1_car
 from app.services.muse_labeler import merge_label_attributes
 from app.services.gallery_label_budget import reserve, release
 from app.tasks.celery_app import celery_app
@@ -193,6 +194,8 @@ def _label_agy_standalone_image(
         img.attributes = merge_label_attributes(img.attributes, norm)
         img.labeled_at = datetime.now(timezone.utc).replace(tzinfo=None)
         img.label_error = None
+        if not relabel:
+            reject_f1_car(db, img, s)
         db.commit()
         reserved = False
         logger.info("%s: successfully labeled image %s", log_label, img_id)
@@ -254,6 +257,8 @@ def label_gallery_image(image_id: int, force: bool = False, relabel: bool = Fals
             img.attributes = merge_label_attributes(img.attributes, norm)
             img.labeled_at = datetime.now(timezone.utc).replace(tzinfo=None)
             img.label_error = None
+            if not relabel:
+                reject_f1_car(db, img, s)
             db.commit()
             logger.info("label_gallery_image: successfully labeled image %d", image_id)
         except (ValueError, LabelerError) as exc:
@@ -457,7 +462,10 @@ def _fallback_pending_images(db, s: Settings, now: datetime) -> tuple[int, bool]
                     row.labeled_at = now
                 row.label_pending = False
                 row.label_error = None
-                labeled += 1
+                if reject_f1_car(db, row, s):
+                    rejected += 1
+                else:
+                    labeled += 1
             db.commit()
         except Exception:
             if reserved:
@@ -586,6 +594,8 @@ def label_new_gallery_images(db=None, *, now: datetime | None = None) -> int:
                 img.attributes = merge_label_attributes(img.attributes, norm)
                 img.labeled_at = datetime.now(timezone.utc).replace(tzinfo=None)
                 img.label_error = None
+                if kind != "relabel":
+                    reject_f1_car(db, img, s)
                 db.commit()
                 processed += 1
                 counts[kind] += 1

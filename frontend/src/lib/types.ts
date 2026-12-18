@@ -592,6 +592,7 @@ export interface AppSettings {
   research_last_report?: Record<string, unknown> | null;
   research_last_call_at?: string | null;
   gallery_labeling_enabled?: boolean;
+  gallery_block_f1_cars?: boolean;
   gallery_new_labeler?: "app" | "muse" | "agy";
   gallery_muse_fallback_hours?: number;
   pro_poster_enabled?: boolean;

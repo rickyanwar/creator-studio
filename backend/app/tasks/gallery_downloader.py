@@ -562,12 +562,17 @@ def download_keyword(self, keyword_id: int, max_num: int | None = None, allow_to
                 label_error=image_label_error,
                 label_pending=pending_mode,
             )
+            rejected_f1 = False
+            if image_labeled_at is not None:
+                from app.services.gallery_f1_cars import reject_f1_car
+                rejected_f1 = reject_f1_car(db, image, s)
             db.add(image)
             try:
                 db.commit()
-                saved += 1
-                if not pending_mode and not image_labeled_at:
-                    _enqueue_label_if_enabled(db, image.id)
+                if not rejected_f1:
+                    saved += 1
+                    if not pending_mode and not image_labeled_at:
+                        _enqueue_label_if_enabled(db, image.id)
             except IntegrityError:
                 # URL already stored under another keyword — drop the duplicate file
                 db.rollback()

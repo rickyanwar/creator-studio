@@ -131,6 +131,21 @@ export function GalleryLabelsSettingsCard({
       </label>
 
       <div>
+        <label className="flex items-center gap-3 text-sm text-text cursor-pointer">
+          <input
+            type="checkbox"
+            className="w-4 h-4 accent-pri rounded"
+            checked={settings?.gallery_block_f1_cars ?? true}
+            onChange={(e) => update("gallery_block_f1_cars", e.target.checked)}
+          />
+          <span>Block new F1 car photos</span>
+        </label>
+        <p className="text-xs text-text2 mt-1 ml-7">
+          Automatic downloads only. Photos with a visible person, MotoGP bikes and photos you add yourself are kept. Blocked photos are removed from disk.
+        </p>
+      </div>
+
+      <div>
         <label className="block text-xs font-semibold text-text mb-1">Daily cap (0–5000)</label>
         <input
           type="number"

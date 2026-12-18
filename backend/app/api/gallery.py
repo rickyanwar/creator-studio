@@ -1,9 +1,11 @@
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+import re
 from typing import Optional
 
 from fastapi import APIRouter, File, Form, HTTPException, Query, UploadFile
 from pydantic import BaseModel, Field, field_validator
+from sqlalchemy.exc import IntegrityError
 from enum import Enum
 
 from app.api.deps import CurrentUser, DB, GalleryUser
@@ -621,10 +623,13 @@ def update_image_keywords(image_id: int, body: ExtraKeywordsBody, db: DB, _: Cur
     return _serialize_image(img)
 
 
+MAX_UPLOAD_BYTES = 20 * 1024 * 1024
+
+
 @router.post("/images/upload")
-async def upload_image(
+def upload_image(
     db: DB,
-    _: CurrentUser,
+    user: GalleryUser,
     file: UploadFile = File(...),
     keyword: str = Form(...),
     people: str = Form(""),
@@ -635,22 +640,62 @@ async def upload_image(
 ):
     """Manually upload an image into the gallery under a keyword."""
     from app.models.gallery import GalleryImage
-    from app.services.image_downloader import keyword_slug, validate_and_store_upload
+    from app.services.image_downloader import keyword_slug, prepare_upload_image, store_prepared_upload
 
-    keyword = keyword.strip().lower()
-    if not keyword:
-        raise HTTPException(status_code=400, detail="keyword is required")
+    keyword = re.sub(r"\s+", " ", keyword.strip().lower())
+    if not keyword or len(keyword) > 128 or not any(ch.isalnum() for ch in keyword):
+        raise HTTPException(
+            status_code=400,
+            detail="keyword must be 1-128 characters and contain a letter or digit",
+        )
 
-    file_bytes = await file.read()
     slug = keyword_slug(keyword)
-    dest_dir = Path(settings.storage_base_path) / "gallery" / slug
+    gallery_root = (Path(settings.storage_base_path) / "gallery").resolve()
+    dest_dir = (gallery_root / slug).resolve()
+    if dest_dir.parent != gallery_root:
+        raise HTTPException(status_code=400, detail="Invalid keyword")
+
+    file_bytes = file.file.read(MAX_UPLOAD_BYTES + 1)
+    if len(file_bytes) > MAX_UPLOAD_BYTES:
+        raise HTTPException(status_code=413, detail="File exceeds 20 MB limit")
 
     try:
-        item = validate_and_store_upload(file_bytes, dest_dir)
+        rgb, source_key = prepare_upload_image(file_bytes)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
     except Exception:
         raise HTTPException(status_code=400, detail="File is not a readable image")
+
+    existing = db.query(GalleryImage).filter_by(source_image_url=source_key).first()
+    if existing is not None:
+        if not existing.is_deleted:
+            raise HTTPException(
+                status_code=409,
+                detail=f"This photo is already in the gallery ({existing.keyword})",
+            )
+        existing.source_image_url = f"{source_key}:replaced:{existing.id}"
+        db.flush()
+
+    item = store_prepared_upload(rgb, source_key, dest_dir)
+
+    owner_hints = {
+        key: value
+        for key, value in {
+            "people": [name.strip() for name in people.split(",") if name.strip()],
+            "session": session.strip() or None,
+            "event_name": event_name.strip() or None,
+            "year": year,
+            "note": note.strip()[:300] or None,
+        }.items()
+        if value not in (None, "", [])
+    }
+    attributes: dict = {"uploaded_by": user.username}
+    if owner_hints:
+        attributes["owner_hints"] = owner_hints
+        attributes["manual_fields"] = sorted(
+            (["people"] if owner_hints.get("people") else [])
+            + [f"event.{field}" for field in ("session", "event_name", "year") if owner_hints.get(field)]
+        )
 
     image = GalleryImage(
         keyword=keyword,
@@ -661,12 +706,22 @@ async def upload_image(
         height=item.height,
         source_engine="manual",
         license_info="manual-upload",
+        attributes=attributes,
     )
-    owner_hints = {key: value for key, value in {"people": [name.strip() for name in people.split(",") if name.strip()], "session": session.strip() or None, "event_name": event_name.strip() or None, "year": year, "note": note.strip()[:300] or None}.items() if value not in (None, "", [])}
-    if owner_hints:
-        image.attributes = {"owner_hints": owner_hints, "manual_fields": sorted((["people"] if owner_hints.get("people") else []) + [f"event.{field}" for field in ("session", "event_name", "year") if owner_hints.get(field)])}
     db.add(image)
-    db.commit()
+    try:
+        db.commit()
+    except IntegrityError:
+        db.rollback()
+        Path(item.local_path).unlink(missing_ok=True)
+        existing_active = db.query(GalleryImage).filter_by(source_image_url=source_key).first()
+        detail = (
+            f"This photo is already in the gallery ({existing_active.keyword})"
+            if existing_active and not existing_active.is_deleted
+            else "This photo is already in the gallery"
+        )
+        raise HTTPException(status_code=409, detail=detail)
+
     db.refresh(image)
     from app.tasks.gallery_labels import label_gallery_image
     label_gallery_image.delay(image.id, force=True)

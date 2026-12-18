@@ -97,6 +97,7 @@ def get_settings(db: DB, _: CurrentUser):
         scraper_relays=row.scraper_relays,
         scraper_relay_count=len(parse_relays(row.scraper_relays)),
         gallery_scraping_paused=row.gallery_scraping_paused,
+        gallery_block_f1_cars=getattr(row, "gallery_block_f1_cars", True) if getattr(row, "gallery_block_f1_cars", None) is not None else True,
         gallery_ai_filter_last_criteria=row.gallery_ai_filter_last_criteria,
         nine_router_base_url=row.nine_router_base_url,
         nine_router_model=row.nine_router_model,
