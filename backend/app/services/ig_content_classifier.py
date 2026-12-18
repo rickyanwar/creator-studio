@@ -213,7 +213,7 @@ def analyze_ig_post(image_bytes: bytes, caption: str, niche: str = "general", al
     if not cfg.base_url:
         raise RuntimeError("9Router base URL not configured")
 
-    from app.services.design_images import _vision_datauri, _vision_chat
+    from app.services.design_images import STRONG_VISION_MODELS, _vision_datauri, _vision_chat
 
     datauri = _vision_datauri(image_bytes, max_dim=1024)
     caption_part = ""
@@ -260,5 +260,5 @@ def analyze_ig_post(image_bytes: bytes, caption: str, niche: str = "general", al
         {"type": "image_url", "image_url": {"url": datauri}}
     ]
 
-    raw = _vision_chat(content, max_tokens=2500, context="ig_analyze")
+    raw = _vision_chat(content, max_tokens=4000, context="ig_analyze", preferred_models=STRONG_VISION_MODELS)
     return _parse_analysis(raw, allow_team_radio)

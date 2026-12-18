@@ -18,10 +18,16 @@ LOGO_WIDTH, LOGO_MARGIN, LOGO_TOP = 0.20, 0.05, 0.045
 # A detected face box leaves out hair, cap and ears.
 HEAD_SIDE, HEAD_TOP = 0.25, 0.60
 FULL_FRAME_TOLERANCE = 0.02
+CARD_WIDTH = 1080
 
-LONG_QUOTE_CHARS = 180
-LONG_QUOTE_TITLE = {"titleGrowMaxHeight": 235, "lineHeight": 0.92}
-LONG_QUOTE_SCRIM_PAD = 150
+# Text size (owner 2026-12-18: the words were hard to read). The template's text area (titleGrowMaxHeight, the 37%
+# zone) stays the limit for headlines; the renderer shrinks the letters until they fit it. Older templates start from
+# a size made for four lines, so a normal two-line headline left half of the area empty: they start larger now.
+SMALL_FONT_SIZE, HEADLINE_GROWTH = 62, 1.3
+# Long quotes also get nearly the full card width, and very long ones more height.
+LONG_QUOTE_CHARS, VERY_LONG_QUOTE_CHARS = 180, 230
+LONG_QUOTE_WIDTH = 0.907                  # of the canvas width
+VERY_LONG_QUOTE_TOP = 846                 # px on the 1080x1350 card: the highest line such a quote may start on
 
 
 def _decode(datauri: str) -> bytes:
@@ -67,19 +73,45 @@ def logo_side(image_srcs: Sequence[str | None], canvas_w: int, canvas_h: int, lo
     return "right" if on_left > 0 and on_right < on_left else "left"
 
 
-def fit_long_quote(template_json: dict[str, Any], title: str | None) -> dict[str, Any]:
-    """A copy of a quote template with a lower, smaller text block when the quote is long.
+def _with_larger_headline(text: dict[str, Any]) -> dict[str, Any]:
+    size = text.get("fontSize")
+    if (
+        not isinstance(size, (int, float)) or size >= SMALL_FONT_SIZE or text.get("titlePreferMaxLines")
+        or not isinstance(text.get("titleGrowMaxHeight"), (int, float))
+    ):
+        return {}
+    return {"fontSize": round(size * HEADLINE_GROWTH)}
 
-    The words never change: only the space the quote may take and the dark area above it shrink.
+
+def _with_long_quote_area(text: dict[str, Any], length: int) -> dict[str, Any]:
+    if not all(isinstance(text.get(k), (int, float)) for k in ("titleGrowMaxHeight", "left", "width")):
+        return {}
+    height = text["titleGrowMaxHeight"]
+    if length > VERY_LONG_QUOTE_CHARS and isinstance(text.get("titleAnchorBottom"), (int, float)):
+        height = max(height, text["titleAnchorBottom"] - VERY_LONG_QUOTE_TOP)
+    changes: dict[str, Any] = {"titleGrowMaxHeight": height}
+    extra = LONG_QUOTE_WIDTH * CARD_WIDTH - text["width"]
+    if extra > 0:
+        origin = text.get("originX", "left")
+        left = text["left"] - extra / 2.0 if origin == "left" else text["left"]
+        changes.update(left=left, width=text["width"] + extra)
+    return changes
+
+
+def fit_text(template_json: dict[str, Any], title: str | None) -> dict[str, Any]:
+    """A copy of the template with the largest readable text for this title.
+
+    The words never change. The renderer still shrinks the letters until the text fits the area.
     """
-    if len((title or "").replace("**", "")) <= LONG_QUOTE_CHARS or find_role_object(template_json, "quoteIcon") is None:
+    text = find_role_object(template_json, "title")
+    if text is None:
         return template_json
-    compact = copy.deepcopy(template_json)
-    text, scrim = find_role_object(compact, "title"), find_role_object(compact, "scrim")
-    grow = (text or {}).get("titleGrowMaxHeight")
-    if text is None or not isinstance(grow, (int, float)) or grow <= LONG_QUOTE_TITLE["titleGrowMaxHeight"]:
+    changes = _with_larger_headline(text)
+    length = len((title or "").replace("**", ""))
+    if length > LONG_QUOTE_CHARS and find_role_object(template_json, "quoteIcon") is not None:
+        changes = {**changes, **_with_long_quote_area(text, length)}
+    if not changes:
         return template_json
-    text.update(LONG_QUOTE_TITLE)
-    if scrim is not None and isinstance(scrim.get("scrimPad"), (int, float)):
-        scrim["scrimPad"] = min(scrim["scrimPad"], LONG_QUOTE_SCRIM_PAD)
-    return compact
+    fitted = copy.deepcopy(template_json)
+    find_role_object(fitted, "title").update(changes)
+    return fitted

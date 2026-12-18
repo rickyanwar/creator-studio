@@ -17,6 +17,13 @@ from app.services.visual_sourcing import _names_are_same_person, get_name_varian
 logger = logging.getLogger(__name__)
 
 CONF_MIN = 0.6
+# A main person the text never names is only taken from the source picture when the vision answer is this sure.
+PAIR_CONF_MIN = 0.8
+# Who is who in the source picture decides the whole card: strongest vision models first, then the usual chain.
+# They reason before answering, hence the budget.
+ROLE_MODELS = design_images.STRONG_VISION_MODELS
+ROLE_MAX_TOKENS = 4000
+_FIRST_NAME_MIN_LEN = 3
 Mode = Literal["news", "ig_recreate", "facebook_recreate"]
 
 _PROMPT_PATH = Path(__file__).resolve().parents[2] / "assets" / "prompts" / "image_roles.txt"
@@ -263,7 +270,7 @@ def read_source_image(image: bytes, text: TextRoles, sport: str) -> SeenImage:
     """Ask vision to identify people and vehicles in the source image."""
     digest = vision_cache.image_digest(image)
     key = hashlib.sha256(json.dumps(
-        {"sport": (sport or "").strip().lower(), "main": text.main or "", "second": text.second or "", "people": list(text.people), "text": text.text or ""},
+        {"sport": (sport or "").strip().lower(), "main": text.main or "", "second": text.second or "", "people": list(text.people), "text": text.text or "", "model": ROLE_MODELS[0]},
         sort_keys=True,
     ).encode("utf-8")).hexdigest()
     try:
@@ -273,7 +280,9 @@ def read_source_image(image: bytes, text: TextRoles, sport: str) -> SeenImage:
     except Exception as exc:
         logger.warning("read_source_image cache lookup failed: %s", exc)
     content = [{"type": "text", "text": _build_prompt(text, sport)}, {"type": "image_url", "image_url": {"url": design_images._vision_datauri(image, max_dim=1024)}}]
-    raw = design_images._vision_chat(content, max_tokens=900, temperature=0, context="local_layout_roles")
+    raw = design_images._vision_chat(
+        content, max_tokens=ROLE_MAX_TOKENS, temperature=0, context="local_layout_roles", preferred_models=ROLE_MODELS,
+    )
     seen = _parse_seen_image(_parse_json_object(raw))
     try:
         vision_cache.put_cached(_CACHE_KIND, digest, key, _seen_to_dict(seen))
@@ -332,7 +341,9 @@ def _pick_recreate_second(seen: SeenImage, text: TextRoles, chosen_main: str) ->
     cand = max(insets, key=lambda p: p.area) if insets else max(seconds, key=lambda p: p.area)
     cand_name = cand.name.strip()
     if cand_name:
-        return cand_name if (_is_supported(cand, text) and not _same_person(cand_name, chosen_main)) else None
+        if _same_person(cand_name, chosen_main):
+            return None
+        return cand_name if (_is_supported(cand, text) or _first_name_supported(cand, text, seen)) else None
     if secondary_count != 1:
         return None
     for fallback in ((text.second or "").strip(), (text.main or "").strip()):
@@ -341,9 +352,44 @@ def _pick_recreate_second(seen: SeenImage, text: TextRoles, chosen_main: str) ->
     return None
 
 
+def _first_name_supported(person: SeenPerson, text: TextRoles, seen: SeenImage) -> bool:
+    """A quote that says only "Kimi" supports the Kimi Antonelli the picture clearly shows (job gpfans 1809640074499854).
+
+    Only for a person vision recognised itself (face or caption) in a picture it is sure of, and only when no other
+    named person in the text shares that first name.
+    """
+    words = _normalize(person.name).split()
+    if len(words) < 2 or person.name_source not in ("face", "caption") or seen.confidence < PAIR_CONF_MIN:
+        return False
+    first = words[0]
+    if len(first) < _FIRST_NAME_MIN_LEN or not text.text or not re.search(rf"\b{re.escape(first)}\b", _normalize(text.text)):
+        return False
+    return not any(
+        len(ow := _normalize(other).split()) >= 2 and ow[0] == first and not _same_person(person.name, other)
+        for other in _text_named_people(text)
+    )
+
+
 def _is_topic_with_person(subject: str, seen_name: str, people: tuple[str, ...]) -> bool:
     """True when the text's subject is a team or topic ("Williams") and the seen person is one the story names."""
     return any(_same_person(seen_name, p) for p in people) and not any(_same_person(subject, p) for p in people)
+
+
+def _source_pairs_subject(seen: SeenImage, text: TextRoles, seen_main: SeenPerson) -> str | None:
+    """The named partner when the source picture pairs a recognised main person with someone the text names.
+
+    A quote card shows the person the quote is about, with the speaker in the circle, while the quote only
+    says "he" (owner 2026-12-18, Clarkson on Hamilton). The picture is the evidence for the main person, so
+    it has to be a clear face the vision step is sure of; the photos used later still pass the identity checks.
+    """
+    if seen.confidence < PAIR_CONF_MIN or seen_main.name_source != "face" or not seen_main.face_visible:
+        return None
+    partners = [
+        p for p in seen.people
+        if p.role in ("inset", "second") and p.name.strip()
+        and _is_supported(p, text) and not _same_person(p.name, seen_main.name)
+    ]
+    return max(partners, key=lambda p: p.area).name.strip() if partners else None
 
 
 def _decide_recreate(text: TextRoles, seen: SeenImage | None, vehicle_kind: str) -> RoleDecision:
@@ -363,7 +409,12 @@ def _decide_recreate(text: TextRoles, seen: SeenImage | None, vehicle_kind: str)
     text_main = (text.main or "").strip()
     if seen_main.name.strip():
         if not _is_supported(seen_main, text):
-            return _rejected(vehicle_kind, "seen main not supported by text")
+            partner = _source_pairs_subject(seen, text, seen_main)
+            if partner is None and text_main and _first_name_supported(seen_main, text, seen):
+                partner = text_main  # "typical Christian" signed Johnny Herbert, over a photo of Christian Horner
+            if partner is None:
+                return _rejected(vehicle_kind, "seen main not supported by text")
+            return RoleDecision(True, seen_main.name.strip(), partner, False, vehicle_kind, "source pairs the named speaker with the main person")
         agrees = (
             not text_main or _same_person(text_main, seen_main.name)
             or any(p.role in ("inset", "second") and p.name.strip() and _same_person(p.name, text_main) for p in seen.people)

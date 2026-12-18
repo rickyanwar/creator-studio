@@ -385,17 +385,17 @@ def _localize_quote(text: str, fanpage) -> str:
 
 def _localize_title(category: str, text: str, fanpage) -> str:
     """The on-card text in the fanpage's language — mirrors ig_recreate
-    (news headline rewritten for punch, quote translated faithfully).
+    (the source headline kept word for word, quote translated faithfully).
     Falls back to the extracted text if the AI returns nothing usable;
     raises on AI failure (the caller leaves the photo unseen)."""
-    from app.tasks.ig_recreate import _rewrite_news_title
+    from app.services.source_headline import source_headline
 
     if category == "quote":
         out = _localize_quote(text, fanpage)
     elif category == "discussion":
         out = _localize_discussion(text, fanpage)
     else:
-        out = _rewrite_news_title(text, "", fanpage)  # Facebook captions are login-walled, so there is none
+        out = source_headline(text, fanpage)
     return _clean_line(out) or text
 
 

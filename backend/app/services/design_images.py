@@ -73,6 +73,12 @@ _VISION_MODEL_FALLBACKS = [
 ]
 
 
+# Strongest live vision models, for the few questions that decide a whole card: who is who in the source, and
+# whether a photo shows the named person (owner 2026-12-18). Not for bulk work such as gallery labels.
+STRONG_VISION_MODELS = ("gemini/gemini-4-hydrogen", "cx/gpt-6.2-sol")
+STRONG_VISION_TIMEOUT_S = 22.0
+
+
 def _vision_models(*, allow_codex_fallback: bool = True) -> list[str]:
     from app.config import get_settings
     from app.services.model_health import is_dead as _is_dead
@@ -96,7 +102,7 @@ def _is_location_error(exc: Exception | None) -> bool:
 
 def _vision_chat(
     content: list, max_tokens: int = 1500, temperature: float = 0, context: str = "vision",
-    *, allow_codex_fallback: bool = True,
+    *, allow_codex_fallback: bool = True, preferred_models: tuple[str, ...] = (),
 ) -> str:
     """Chat-completion call against 9Router, trying each vision model in
     `_vision_models()` in turn until one returns a non-empty response — a
@@ -149,8 +155,11 @@ def _vision_chat(
                 break
             logger.info("vision: relay location error, retry %d in %.0f s", attempt, wait_s)
             time.sleep(wait_s)
-        for model in _vision_models(allow_codex_fallback=allow_codex_fallback):
-            if account_error is not None and model != CODEX_FALLBACK_MODEL:
+        chain = _vision_models(allow_codex_fallback=allow_codex_fallback)
+        from app.services.model_health import is_dead as _is_dead
+        preferred = [m for m in preferred_models if not _is_dead(m)]
+        for model in [*preferred, *(m for m in chain if m not in preferred)]:
+            if account_error is not None and not model.startswith("cx/"):
                 continue  # An account failure skips the rest of the Gemini models.
             models_tried.append(model)
             try:
@@ -159,7 +168,8 @@ def _vision_chat(
                     messages=[{"role": "user", "content": content}],
                     max_tokens=max_tokens,
                     temperature=temperature,
-                    timeout=30.0,
+                    # The first strong model answers in 10-19 s or hangs: move on early (measured 2026-12-18).
+                    timeout=STRONG_VISION_TIMEOUT_S if model in preferred[:1] else 30.0,
                 )
                 text = (c.choices[0].message.content or "").strip()
                 if text:

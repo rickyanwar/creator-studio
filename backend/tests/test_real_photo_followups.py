@@ -133,21 +133,37 @@ def _quote_template():
     return {"objects": [
         {"placeholderRole": "scrim", "scrimPad": 200},
         {"placeholderRole": "quoteIcon"},
-        {"placeholderRole": "title", "titleGrowMaxHeight": 335, "lineHeight": 0.82},
+        {"placeholderRole": "title", "titleGrowMaxHeight": 335, "titleAnchorBottom": 1266, "fontSize": 64, "lineHeight": 0.82, "left": 70, "width": 940},
     ]}
 
 
-def test_only_a_long_quote_gets_the_compact_text_block():
+def test_a_long_quote_keeps_the_whole_text_area_and_gets_wider():
+    """Owner 2026-12-18: the 188 letters of Gianpiero Lambiase were squeezed into 235 px and hard to read."""
     template = _quote_template()
-    assert card_layout.fit_long_quote(template, "a" * 180) is template
-    compact = card_layout.fit_long_quote(template, "a" * 181)
-    assert compact["objects"][2]["titleGrowMaxHeight"] == 235 and compact["objects"][0]["scrimPad"] == 150
+    assert card_layout.fit_text(template, "a" * 180) is template
+    title = card_layout.fit_text(template, "a" * 188)["objects"][2]
+    assert title["titleGrowMaxHeight"] == 335 and title["lineHeight"] == 0.82 and title["fontSize"] == 64
+    assert title["width"] > 940 and title["left"] + title["width"] / 2 == pytest.approx(540)
+    assert card_layout.fit_text(template, "a" * 300)["objects"][2]["titleGrowMaxHeight"] == 1266 - 846
     assert template == _quote_template()
 
 
-def test_a_news_template_is_never_changed():
+@pytest.mark.parametrize("title_fields, expected", [
+    ({"fontSize": 57, "titleGrowMaxHeight": 249}, 74),                              # News Highlight: made for four lines
+    ({"fontSize": 76, "titleGrowMaxHeight": 358}, 76),                              # GP News is large already
+    ({"fontSize": 57}, 57),                                                         # no area limit: never enlarged
+    ({"fontSize": 57, "titleGrowMaxHeight": 249, "titlePreferMaxLines": 2}, 57),    # sized by its own line rule
+])
+def test_small_headlines_start_larger_inside_the_same_area(title_fields, expected):
+    template = {"objects": [{"placeholderRole": "title", "left": 50, "width": 980, **title_fields}]}
+    title = card_layout.fit_text(template, "Hamilton takes Ferrari pole in Monza thriller")["objects"][0]
+    assert title["fontSize"] == expected
+    assert title.get("titleGrowMaxHeight") == title_fields.get("titleGrowMaxHeight") and title["width"] == 980
+
+
+def test_a_long_news_headline_keeps_its_area():
     news = {"objects": [o for o in _quote_template()["objects"] if o["placeholderRole"] != "quoteIcon"]}
-    assert card_layout.fit_long_quote(news, "a" * 300) is news
+    assert card_layout.fit_text(news, "a" * 300) is news
 
 
 # ── Car stories ──────────────────────────────────────────────────────────────

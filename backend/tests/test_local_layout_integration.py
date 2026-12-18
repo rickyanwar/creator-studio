@@ -567,8 +567,10 @@ def test_ig_redesign_paths_matrix_and_guards(db, storage):
          patch("app.services.redesign_pipeline.generate_ex", side_effect=fake_gen), \
          patch("app.services.redesign_pipeline._finish_card", return_value=(str(storage / "out.png"), "http://x/out.png")):
         redesign_pipeline.redesign_card(db, post=post, fanpage=fp, job=job, pre_analysis=radio_analysis)
+        mock_roles.assert_not_called()
+        # Transfer stories use real photos too (owner 2026-12-18): no more skipping to the AI what-if circle.
         redesign_pipeline.redesign_card(db, post=post, fanpage=fp, job=job, pre_analysis=whatif_analysis)
-    mock_roles.assert_not_called()
+    assert mock_roles.call_count == 1 and mock_roles.call_args.kwargs["mode"] == "ig_recreate"
 
     # (e) Echo fails both ON and OFF, Deferred cleans up
     for enabled in (True, False):

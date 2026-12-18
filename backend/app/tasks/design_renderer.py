@@ -30,7 +30,7 @@ from app.tasks.celery_app import celery_app
 from app.database import SessionLocal, release_read_tx
 from app.config import get_settings
 from app.services.brand_look import brand_look
-from app.services.card_layout import fit_long_quote, logo_side
+from app.services.card_layout import fit_text, logo_side
 
 logger = logging.getLogger(__name__)
 settings = get_settings()
@@ -250,8 +250,16 @@ def _maybe_compose_speaker_design(db, fanpage, job, article, *, mode: str, force
         secondary_name = extract_secondary_subject(extraction_title, niche)
         if secondary_name and secondary_name.strip().lower() != speaker.lower():
             subjects = [secondary_name.strip()]
-    if not speaker or not pick_speaker_photos(db, speaker):
+    if not speaker:
         return _compose_facebook_vehicle(db, fanpage, job, sport, idea) if mode == "facebook" else None
+    if not pick_speaker_photos(db, speaker):
+        # The source picture may show somebody we do have, or a clear photo of the speaker (owner 2026-12-18).
+        can_use_source = (
+            mode == "facebook" and local_layout_service.local_layout_format(db, fanpage, sport) is not None
+            and _facebook_source_image(db, job, idea) is not None
+        )
+        if not can_use_source:
+            return _compose_facebook_vehicle(db, fanpage, job, sport, idea) if mode == "facebook" else None
 
     article_text = "\n".join(
         part for part in (
@@ -578,7 +586,7 @@ def render_card_png(
         news_badge_text = _news_badge_text(fanpage, breaking=breaking, job_id=job_id) if category == "news" else ""
 
     title = clean_title_for_render(title)
-    template_json = fit_long_quote(clear_template_text_objects(template_json), title)
+    template_json = fit_text(clear_template_text_objects(template_json), title)
     sub_text, cap_text = _speaker_line_fields(template_json, subtitle, caption)
 
     cfg = get_settings()
@@ -1056,7 +1064,7 @@ def render_discussion(self, job_id: int):
         if is_split:
             focus_points = align_split_focus_points(focus_points)
 
-        template_json = clear_template_text_objects(template_json)
+        template_json = fit_text(clear_template_text_objects(template_json), d_title)
         payload = {
             "template_json": template_json,
             "width": canvas_w,
@@ -1269,8 +1277,8 @@ def render_pinterest(self, job_id: int):
         # branch), so leaving this out cleanly removes the badge/pill from
         # Pinterest cards instead of showing a label that was never
         # actually about the reused template's own News/Discussion framing.
-        template_json = clear_template_text_objects(template_json)
         d_title = clean_title_for_render(job.design_title or "")
+        template_json = fit_text(clear_template_text_objects(template_json), d_title)
         payload = {
             "template_json": template_json,
             "width": template.canvas_width,
@@ -1723,7 +1731,7 @@ def render_facebook_photo(self, job_id: int):
             )
 
         d_title = clean_title_for_render(job.design_title or "")
-        template_json = fit_long_quote(clear_template_text_objects(template_json), d_title)
+        template_json = fit_text(clear_template_text_objects(template_json), d_title)
         logo = watermark_datauri(fanpage)
         sub_text, cap_text = _speaker_line_fields(template_json, subtitle, "")
         payload = {

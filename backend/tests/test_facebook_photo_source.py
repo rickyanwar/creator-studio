@@ -88,8 +88,8 @@ class TestBuildIdeaSkips:
                 mock_record.assert_called_once()
 
 
-def test_localize_title_rewrites_news_with_the_real_ig_recreate_signature(monkeypatch):
-    """Regression: the fanpage was passed as the caption, so every Facebook news photo failed."""
+def test_localize_title_keeps_the_source_headline(monkeypatch):
+    """News photos keep the source headline word for word, only highlight marks are added (owner 2026-12-18)."""
     from types import SimpleNamespace
 
     from app.services import facebook_photo_source as svc
@@ -98,7 +98,7 @@ def test_localize_title_rewrites_news_with_the_real_ig_recreate_signature(monkey
 
     def fake_caption(prompt):
         prompts.append(prompt)
-        return "**Hamilton** wants **Horner at Ferrari**", "test"
+        return '{"source_language": "en", "headline": "**Hamilton** wants **Horner at Ferrari**"}', "test"
 
     monkeypatch.setattr("app.services.ai_caption.generate_caption", fake_caption)
     fanpage = SimpleNamespace(name="Sector One", mode2_title_max_chars=80, caption_language="en", mode2_caption_language="en")

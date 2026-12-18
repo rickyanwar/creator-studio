@@ -1,3 +1,4 @@
+import pytest
 import json
 from unittest.mock import MagicMock, patch
 from app.services.ig_content_classifier import _parse_analysis
@@ -37,9 +38,14 @@ def test_build_quote_attribution():
 
 @patch("app.services.redesign_pipeline.plan_photos")
 @patch("app.services.redesign_pipeline.generate_ex")
+@pytest.mark.parametrize("source_repeats", [True, False])
 @patch("app.services.redesign_pipeline.check_generated")
 @patch("app.services.redesign_pipeline.build_whatif_inset_prompt")
-def test_redesign_routing_whatif(mock_build, mock_check, mock_generate, mock_plan):
+def test_redesign_routing_whatif(mock_build, mock_check, mock_generate, mock_plan, source_repeats, monkeypatch):
+    """The what-if circle repeats the main person, so only when the source itself does (owner 2026-12-18)."""
+    monkeypatch.setattr(
+        "app.services.local_layout.adapters.source_repeats_main", lambda *a, **k: source_repeats,
+    )
     mock_plan.return_value = MagicMock(hero=MagicMock(path="hero.jpg"), inset=MagicMock(path="inset.jpg"), extra=[], notes=[], inset_is_distinct=True)
     mock_check.return_value = MagicMock(passed=True)
     mock_generate.return_value = GenerationResult(b"fake", "9router", {}, None)
@@ -69,7 +75,10 @@ def test_redesign_routing_whatif(mock_build, mock_check, mock_generate, mock_pla
         db.query.return_value.filter.return_value.first.return_value = MagicMock(team_colour="red", logo_path="ferrari.png")
         
         redesign_card(db, post=post, fanpage=fanpage, job=None, pre_analysis=analysis)
-        
+
+        if not source_repeats:
+            mock_build.assert_not_called()
+            return
         mock_build.assert_called_once_with(
             hero_desc="Max Verstappen",
             target_team="Ferrari",

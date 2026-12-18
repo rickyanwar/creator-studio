@@ -29,7 +29,7 @@ from app.services.identity_check import check_identity, IdentityResult
 from app.services.design_images import _vision_chat, _vision_datauri
 from app.services.upscaler import upscale_image_bytes
 from app.services.brand_look import brand_look
-from app.services.card_layout import fit_long_quote, logo_side
+from app.services.card_layout import fit_text, logo_side
 from app.services.qa_toggles import qa_enabled
 from app.services.local_layout import adapters as local_layout_adapters, service as local_layout_service
 from app.services.local_layout.echo import is_upload_echo
@@ -248,7 +248,7 @@ def _finish_card(db, *, fanpage: TargetFanpage, job: PublishJob | None, decision
 
         # Zero baked sample text so the renderer fills from title/subtitle/caption.
         # No colour/icon override — fanpage templates render exactly as configured.
-        template_json = fit_long_quote(clear_template_text_objects(template_json), d_title)
+        template_json = fit_text(clear_template_text_objects(template_json), d_title)
 
         from app.services.design_images import watermark_datauri, focus_points_for, _safe_face_cy_ceiling
         settings = get_settings()
@@ -494,7 +494,15 @@ def redesign_card(
             scenario = getattr(analysis, 'scenario', 'none')
             target = getattr(analysis, 'target_team', '').strip()
             
-            if scenario in ('transfer', 'rumor', 'hypothetical') and target:
+            # The what-if circle repeats the main person in the new team's kit: only when the source itself
+            # repeats him in its circle (owner 2026-12-18). Otherwise the circle needs another real subject.
+            whatif = (
+                scenario in ('transfer', 'rumor', 'hypothetical') and bool(target)
+                and local_layout_adapters.source_repeats_main(db, fanpage, analysis, post, source_image_bytes, sport)
+            )
+            if scenario in ('transfer', 'rumor', 'hypothetical') and target and not whatif:
+                notes.append("What-if circle skipped: the source does not repeat the main person")
+            if whatif:
                 target_team = getattr(analysis, 'target_team', '').strip()
                 notes.append(f"What-if scenario: {analysis.scenario} to {target_team}")
                 team_color = "the team's primary color"

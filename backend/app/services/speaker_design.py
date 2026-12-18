@@ -8,6 +8,8 @@ import os
 import threading
 import re
 from collections import OrderedDict
+from collections.abc import Iterable
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from datetime import date, datetime, time, timedelta, timezone
 from pathlib import Path
@@ -353,20 +355,36 @@ def _usable_face(row: GalleryImage, names: list[str]) -> bool:
     return bool(info and info["box"][2] >= 120)
 
 
+SPEAKER_CANDIDATES = 15
+# A board or poster in the hand tells another story (gpfans 1809640074499854: Toto Wolff with a paddle showing
+# George Russell on a quote about Kimi). Phones, microphones and trophies are fine.
+_PROP_RE = re.compile(r"\b(?:paddles?|placards?|posters?|umbrellas?)\b", re.I)
+
+
+def _holds_prop(row: GalleryImage) -> bool:
+    attrs = getattr(row, "attributes", None)
+    return bool(isinstance(attrs, dict) and _PROP_RE.search(str(attrs.get("caption") or "")))
+
+
+
 def pick_speaker_photos(db, name: str, mood: str = "any", limit: int = 2) -> list[GalleryImage]:
     names = get_name_variants(name)
     candidates = []
-    for row in photo_usage.fresh_first(_rows(db, names))[:15]:
+    # Walk on until enough usable portraits are found: the newest 15 rows of a driver are often all
+    # track, helmet or group shots (Lewis Hamilton, job 28263: 0 of 15, 23 of 100 usable).
+    for row in photo_usage.fresh_first(_rows(db, names)):
+        if len(candidates) >= SPEAKER_CANDIDATES:
+            break
         attrs = row.attributes or {}
         shot = attrs.get("shot_type") if isinstance(attrs, dict) else None
         if (row.label == "face" or shot in ("face_closeup", "portrait", "half_body")) and _usable_face(row, names):
             candidates.append(row)
-    # Sort: (expression rank, half-body first, newest); photos of the last days' cards go last
+    # Sort: (no prop in hand, expression rank, half-body first, newest); photos of the last days' cards go last
     def _sort_key(r):
         expr_rank = _expression_rank(r, mood)
         half_body = 1 if _is_half_body_source(r) else 0
         when = _as_naive_utc(getattr(r, "downloaded_at", None) or getattr(r, "captured_at", None))
-        return (expr_rank, half_body, when)
+        return (not _holds_prop(r), expr_rank, half_body, when)
 
     return photo_usage.fresh_first(sorted(candidates, key=_sort_key, reverse=True))[:limit]
 
@@ -550,9 +568,10 @@ def verify_speaker_photo(photo: GalleryImage | Any, speaker: str) -> str:
         ]
         raw = design_images._vision_chat(
             content,
-            max_tokens=200,
+            max_tokens=3000,
             temperature=0,
             context="speaker_reference_check",
+            preferred_models=design_images.STRONG_VISION_MODELS,
         )
         ans = (raw or "").strip().lower()
         if re.search(r"\byes\b", ans) and not re.search(r"\bno\b", ans):
@@ -586,11 +605,11 @@ def compose_speaker_design(
         local_layout_service.clear_job_analysis(job)
         mood = story_mood(article_text)
         candidate_speakers = pick_speaker_photos(db, speaker, mood=mood)
-        if not candidate_speakers:
+        local_fmt = local_layout_service.local_layout_format(db, fanpage, sport)
+        # Without a gallery photo the Facebook source picture may still give the person (local_layout only).
+        if not candidate_speakers and not (content_kind == "facebook" and source_image_path and local_fmt is not None):
             logger.info("speaker design skipped: missing speaker candidates")
             return None
-
-        local_fmt = local_layout_service.local_layout_format(db, fanpage, sport)
         preloaded_speakers = [
             (
                 cand,
@@ -609,8 +628,14 @@ def compose_speaker_design(
             local_layout_service.commit_pending(db)
             release_read_tx(db)
         verified_speakers: list[Any] = []
-        for cand, gallery_id, cand_bytes in preloaded_speakers:
-            ans = verify_speaker_photo(cand_bytes if cand_bytes is not None else cand, speaker)
+        answers: Iterable[str]
+        if len(preloaded_speakers) > 1 and all(raw is not None for _, _, raw in preloaded_speakers):
+            # Threads only get raw bytes, never an ORM row.
+            with ThreadPoolExecutor(max_workers=len(preloaded_speakers)) as pool:
+                answers = list(pool.map(lambda raw: verify_speaker_photo(raw, speaker), [raw for _, _, raw in preloaded_speakers]))
+        else:
+            answers = (verify_speaker_photo(raw if raw is not None else cand, speaker) for cand, _, raw in preloaded_speakers)
+        for (cand, gallery_id, _), ans in zip(preloaded_speakers, answers):
             logger.info("speaker reference check: speaker=%s gallery_id=%s answer=%s", speaker, gallery_id, ans)
             if ans == "yes":
                 verified_speakers.append(cand)

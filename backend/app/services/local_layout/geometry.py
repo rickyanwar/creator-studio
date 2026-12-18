@@ -15,6 +15,14 @@ if TYPE_CHECKING:
 
 DEFAULT_EDGE_FADE = 32.0
 DEFAULT_CUT_TOLERANCE = 3.0
+# Hair or a cap above the face box, in face heights. YuNet boxes start at the brows; a cap peak reaches ~0.5.
+HEAD_ABOVE_FACE = 0.6
+# Highest allowed face centre, as a share of the canvas height, for a person-led layout.
+MAX_FACE_CENTER_Y = 0.5
+# Share of the circle diameter the main head covers (narrow head, wide head) when a format sets none.
+DEFAULT_CIRCLE_OVERLAP = (0.24, 0.30)
+# Widest head (hair, ears, cap) measured as a multiple of the face width.
+MAX_HEAD_TO_FACE_WIDTH = 1.6
 CAR_RETRY_GEOMETRY = {"second_top": 82, "vehicle_width": 0.70}
 
 
@@ -45,17 +53,51 @@ def alpha_box(alpha: np.ndarray) -> tuple[int, int, int, int]:
     return int(xs.min()), int(ys.min()), int(xs.max()) + 1, int(ys.max()) + 1
 
 
+def person_top(alpha: np.ndarray, face: Face) -> int:
+    """Top of the person used for placement: the top of the head, never a hand raised above it.
+
+    Job 28179 (owner 2026-12-17): a raised finger was the highest point of the cut-out, so the head was
+    pushed to the bottom of the card. Anything above this line may run into the top margin or off the card.
+    """
+    by0 = alpha_box(alpha)[1]
+    _, fy, _, fh = face.box
+    return max(by0, int(fy - HEAD_ABOVE_FACE * fh))
+
+
+# Share of a face box taken by a hand, phone or arm beside the head before that side counts as occupied. A clear
+# turn of the head is only overruled by something large.
+OCCUPIED_SIDE, OCCUPIED_SIDE_TURNED = 0.10, 0.30
+
+
+def _beside_head(alpha: np.ndarray, face: Face) -> tuple[float, float]:
+    """Person pixels left and right of the face between eyes and chin, each as a share of the face box."""
+    fx, fy, fw, fh = face.box
+    h, w = alpha.shape[:2]
+    band = alpha[int(np.clip(fy + 0.3 * fh, 0, h)):int(np.clip(fy + 0.95 * fh, 0, h))] > 0.5
+    x0, x1 = int(np.clip(fx, 0, w)), int(np.clip(fx + fw, 0, w))
+    reach, area = min(int(fw), x0, w - x1), max(1.0, fw * fh)  # same reach on both sides near a photo edge
+    return float(band[:, x0 - reach:x0].sum()) / area, float(band[:, x1:x1 + reach].sum()) / area
+
+
 def choose_side(alpha: np.ndarray, face: Face) -> Side:
-    """Choose 'left' or 'right' for the main person from YuNet nose-eye turn or edge contact."""
+    """Choose 'left' or 'right' for the main person; the circle or vehicle goes to the other side.
+
+    The free side of the head decides first: a hand or a phone beside the head must not cover the circle (owner
+    2026-12-18, Toto Wolff on the phone). Then the turn of the head, then edge contact.
+    """
     _, _, fw, _ = face.box
+    turn = 0.0
     if fw > 0.0 and len(face.landmarks) >= 3:
         mean_eye_x = 0.5 * (face.landmarks[0][0] + face.landmarks[1][0])
-        nose_x = face.landmarks[2][0]
-        turn = (nose_x - mean_eye_x) / fw
-        if turn > 0.06:
-            return "left"
-        if turn < -0.06:
-            return "right"
+        turn = (face.landmarks[2][0] - mean_eye_x) / fw
+    if fw > 0.0:
+        left, right = _beside_head(alpha, face)
+        if abs(left - right) > (OCCUPIED_SIDE_TURNED if abs(turn) > 0.06 else OCCUPIED_SIDE):
+            return "left" if left > right else "right"
+    if turn > 0.06:
+        return "left"
+    if turn < -0.06:
+        return "right"
     touches_left = bool((alpha[:, 0] > 0.5).any())
     touches_right = bool((alpha[:, -1] > 0.5).any())
     if touches_left and not touches_right:
@@ -63,6 +105,12 @@ def choose_side(alpha: np.ndarray, face: Face) -> Side:
     if touches_right and not touches_left:
         return "right"
     return "left"
+
+
+def check_face_height(face_center_y: float, canvas_h: int) -> None:
+    """Reject a person-led layout whose face sits in the lower half of the card."""
+    if face_center_y > MAX_FACE_CENTER_Y * canvas_h:
+        raise LayoutRejected("face_too_low")
 
 
 def _scale_for_body(low: float, high: float, photo_h: int, head_y: float, text_top: float, head_top: float) -> float:
@@ -147,10 +195,17 @@ def _inset_scale(alpha: np.ndarray, main_face: Face, photo_h: int, fmt: ImageFor
     g = fmt.geometry
     head_w_inset = [float(v) * w for v in g["head_width_inset"]]
     _, fy, _, fh = main_face.box
-    bx0, by0, bx1, _ = alpha_box(alpha)
+    bx0, _, bx1, _ = alpha_box(alpha)
+    by0 = person_top(alpha, main_face)
     head_end = max(by0 + 1, int(fy + fh * 0.6))
     cols = np.where((alpha[by0:head_end] > 0.5).any(axis=0))[0]
     head_x0, head_x1 = (int(cols.min()), int(cols.max()) + 1) if len(cols) else (bx0, bx1)
+    # A raised arm or hand beside the head is not head (job 28146): never wider than the face allows.
+    fx, _, fw, _ = main_face.box
+    widest = int(fw * MAX_HEAD_TO_FACE_WIDTH)
+    if head_x1 - head_x0 > widest:
+        centre = fx + fw / 2.0
+        head_x0, head_x1 = max(head_x0, int(centre - widest / 2.0)), min(head_x1, int(centre + widest / 2.0))
     head_span = max(1, head_x1 - head_x0)
     s = _scale_for_body(
         head_w_inset[0] / head_span, head_w_inset[1] / head_span, photo_h, by0, float(g["text_top"]), float(g["head_top"])
@@ -179,9 +234,14 @@ def layout_inset(
     s, (head_x0, head_x1), by0 = _inset_scale(alpha, main_face, main.shape[0], fmt)
     head_span = max(1, head_x1 - head_x0)
     cx = w - circle_margin - circle_d if side == "left" else circle_margin
-    overlap = (0.24 if head_span * s <= 0.46 * w else 0.30) * circle_d
+    small_overlap, big_overlap = (float(v) for v in g.get("circle_overlap", DEFAULT_CIRCLE_OVERLAP))
+    overlap = (small_overlap if head_span * s <= 0.46 * w else big_overlap) * circle_d
+    # The whole head stays on the card: between the circle it overlaps and the far edge (job 28146, a large profile).
+    room = w - circle_margin - circle_d + overlap - float(g.get("head_side_margin", 0.03)) * w
+    s = min(s, room / head_span)
     ox = cx + overlap - head_x1 * s if side == "left" else cx + circle_d - overlap - head_x0 * s
     oy = head_top - by0 * s
+    check_face_height((main_face.box[1] + main_face.box[3] / 2.0) * s + oy, h)
 
     base = _scene(main, s, ox, oy, w, h)
     out = _circle_layer(base, second, second_face, cx, circle_top, fmt)
@@ -249,7 +309,8 @@ def _vehicle_person_scale(alpha: np.ndarray, main_face: Face, photo_h: int, fmt:
     face_w_vehicle = [float(v) * w for v in g["face_width_vehicle"]]
     person_w = [float(v) * w for v in g["person_width"]]
     fw = main_face.box[2]
-    bx0, by0, bx1, _ = alpha_box(alpha)
+    bx0, _, bx1, _ = alpha_box(alpha)
+    by0 = person_top(alpha, main_face)
     low, high = (min(f / max(1.0, fw), pw / max(1, bx1 - bx0)) for f, pw in zip(face_w_vehicle, person_w))
     return _scale_for_body(low, high, photo_h, by0, float(g["text_top"]), float(g["head_top"]))
 
@@ -270,7 +331,8 @@ def _place_person_for_vehicle(
     head_side_margin = float(g["head_side_margin"]) * w
 
     _, fy, _, fh = main_face.box
-    bx0, by0, bx1, _ = alpha_box(alpha)
+    bx0, _, bx1, _ = alpha_box(alpha)
+    by0 = person_top(alpha, main_face)
     s = _vehicle_person_scale(alpha, main_face, main.shape[0], fmt)
     off = max(0.0, (bx1 - bx0) * s - person_w[0])
     ox = w - bx1 * s + off if side == "right" else -bx0 * s - off
@@ -367,7 +429,7 @@ def _single_person_scale(alpha: np.ndarray, main_face: Face, photo_h: int, fmt: 
     face_w = [float(v) * w for v in g["single_face_width"]]
     edge_fade = float(g.get("single_edge_fade", DEFAULT_EDGE_FADE))
     fw = main_face.box[2]
-    y0 = alpha_box(alpha)[1]
+    y0 = person_top(alpha, main_face)
     fill = (h + edge_fade - float(g["head_top"])) / max(1.0, float(photo_h - y0))
     if fill * fw > face_w[1]:
         # Even the largest face cannot make this close-up reach the lower edge. The AI has to continue
@@ -405,11 +467,12 @@ def layout_single_person(
     g = fmt.geometry
     head_top = float(g["head_top"])
 
-    fx, _, fw, _ = main_face.box
-    _, y0, _, _ = alpha_box(alpha)
+    fx, fy, fw, fh = main_face.box
+    y0 = person_top(alpha, main_face)
     s = _single_person_scale(alpha, main_face, photo.shape[0], fmt)
     ox = float(np.clip(w / 2.0 - (fx + fw / 2.0) * s, min(0.0, w - photo.shape[1] * s), 0.0))
     oy = head_top - y0 * s
+    check_face_height((fy + fh / 2.0) * s + oy, h)
     bottom = photo.shape[0] * s + oy
     out = _scene(photo, s, ox, oy, w, h)
     if bottom < h:

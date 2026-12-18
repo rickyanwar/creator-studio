@@ -121,7 +121,7 @@ def classify_facebook_photo(image_bytes: bytes, niche: str = "general", topic_fi
     if not cfg.base_url:
         raise RuntimeError("9Router base URL not configured — cannot classify Facebook photos")
 
-    from app.services.design_images import _vision_datauri, _vision_chat
+    from app.services.design_images import STRONG_VISION_MODELS, _vision_datauri, _vision_chat
 
     datauri = _vision_datauri(image_bytes, max_dim=1024)
     topic = " ".join((topic_filter or "").split())[:300]
@@ -132,7 +132,7 @@ def classify_facebook_photo(image_bytes: bytes, niche: str = "general", topic_fi
         {"type": "text", "text": prompt},
         {"type": "image_url", "image_url": {"url": datauri}},
     ]
-    raw = _vision_chat(content, max_tokens=1500)
+    raw = _vision_chat(content, max_tokens=4000, preferred_models=STRONG_VISION_MODELS)
     result = _parse(raw, strict_topic=bool(topic))
     logger.info("Facebook photo classify → %s (niche=%r, on_topic=%s)", result["type"], niche, result["on_topic"])
     return result

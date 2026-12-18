@@ -186,7 +186,10 @@ def test_read_source_image_fences_two_mains_unknown_roles_and_clamping(isolated_
         seen = read_source_image(b"img-bytes-1", TextRoles("Alex Marquez", text="Alex wins"), "MotoGP")
 
     mock_uri.assert_called_once_with(b"img-bytes-1", max_dim=1024)
-    assert mock_chat.call_args.kwargs == {"max_tokens": 900, "temperature": 0, "context": "local_layout_roles"}
+    assert mock_chat.call_args.kwargs == {
+        "max_tokens": 4000, "temperature": 0, "context": "local_layout_roles",
+        "preferred_models": ("gemini/gemini-4-hydrogen", "cx/gpt-6.2-sol"),
+    }
     assert (seen.confidence, seen.style, seen.vehicle_present, seen.vehicle_kind, seen.race_number, seen.vehicle_role) == (
         1.0, "inset", True, "motorcycle", "73", "background"
     )
@@ -281,3 +284,83 @@ def test_resolve_roles_none_source_image_skips_vision():
     mock_chat.assert_not_called()
     assert news_res.confident is True and news_res.main == "Max Verstappen"
     assert recreate_res.confident is False and recreate_res.main is None
+
+
+CLARKSON_QUOTE = TextRoles(
+    main="Jeremy Clarkson",
+    people=("Jeremy Clarkson", "Greta Thunberg"),
+    text="He's a lovely chap, I'm sure. Nice to his mother. But like Greta Thunberg, he didn't spend much "
+         "time getting an education. JEREMY CLARKSON",
+)
+
+
+@pytest.mark.parametrize(
+    "seen, conf, main, second, reason",
+    [
+        # Job 28263: Hamilton is the photo, Clarkson (printed under the quote) is in the circle.
+        (_s(_p("Lewis Hamilton", area=0.6), _p("Jeremy Clarkson", source="printed_text", role="inset", area=0.1)),
+         True, "Lewis Hamilton", "Jeremy Clarkson", "source pairs the named speaker with the main person"),
+        # Not sure enough of the picture: stay closed.
+        (_s(_p("Lewis Hamilton", area=0.6), _p("Jeremy Clarkson", source="printed_text", role="inset", area=0.1), confidence=0.7),
+         False, None, None, "seen main not supported by text"),
+        # Main named from the caption or a livery, not from the face: stay closed.
+        (_s(_p("Lewis Hamilton", source="number_or_livery", area=0.6), _p("Jeremy Clarkson", source="printed_text", role="inset", area=0.1)),
+         False, None, None, "seen main not supported by text"),
+        # Face hidden: stay closed.
+        (_s(_p("Lewis Hamilton", face=False, area=0.6), _p("Jeremy Clarkson", source="printed_text", role="inset", area=0.1)),
+         False, None, None, "seen main not supported by text"),
+        # Nobody in the picture is named by the text: stay closed.
+        (_s(_p("Lewis Hamilton", area=0.6), _p("Toto Wolff", role="inset", area=0.1)),
+         False, None, None, "seen main not supported by text"),
+        # No second person at all: stay closed.
+        (_s(_p("Lewis Hamilton", area=0.6)), False, None, None, "seen main not supported by text"),
+    ],
+)
+def test_recreate_keeps_the_person_a_quote_is_about(seen, conf, main, second, reason):
+    for mode in ("ig_recreate", "facebook_recreate"):
+        d = decide(mode, CLARKSON_QUOTE, seen)
+        assert (d.confident, d.main, d.second, d.reason) == (conf, main, second, reason)
+
+
+WOLFF_ON_KIMI = (
+    "2018. We always knew that with Kimi, it was a it was a multi-year plan, and last year (2025) was difficult at times."
+)
+
+
+@pytest.mark.parametrize("second_seen, confidence, text, expected", [
+    (_p("Kimi Antonelli", source="face", role="second", area=0.25), 0.9, WOLFF_ON_KIMI, "Kimi Antonelli"),
+    (_p("Kimi Antonelli", source="caption", role="second", area=0.25), 0.9, WOLFF_ON_KIMI, "Kimi Antonelli"),
+    (_p("Kimi Antonelli", source="face", role="second", area=0.25), 0.7, WOLFF_ON_KIMI, None),         # unsure picture
+    (_p("Kimi Antonelli", source="face", role="second", area=0.25), 0.9, "A multi-year plan.", None),  # not named at all
+    (_p("Kimi Raikkonen", source="face", role="second", area=0.25), 0.9,                               # another Kimi is named
+     WOLFF_ON_KIMI + " Kimi Antonelli is not Kimi Raikkonen.", "Kimi Raikkonen"),
+])
+def test_recreate_second_person_named_by_first_name_only(second_seen, confidence, text, expected):
+    """gpfans 2026-12-18: Toto Wolff on "Kimi"; the picture clearly shows Kimi Antonelli beside him."""
+    seen = _s(_p("Toto Wolff", source="printed_text", role="main", area=0.3), second_seen, confidence=confidence)
+    decision = decide("facebook_recreate", TextRoles(main="Toto Wolff", second="Kimi", people=("Toto Wolff", "Kimi"), text=text), seen)
+    assert decision.confident and decision.main == "Toto Wolff"
+    assert decision.second == expected
+
+
+def test_first_name_never_overrides_a_different_named_person():
+    text = WOLFF_ON_KIMI + " Kimi Raikkonen agreed."
+    seen = _s(_p("Toto Wolff", source="printed_text"), _p("Kimi Antonelli", role="second", area=0.25))
+    decision = decide("facebook_recreate", TextRoles(main="Toto Wolff", second=None, people=("Toto Wolff", "Kimi Raikkonen"), text=text), seen)
+    assert decision.second is None
+
+
+@pytest.mark.parametrize("source, confidence, text, main", [
+    ("face", 0.9, "Making typical Christian plays to get attention.", "Christian Horner"),
+    ("face", 0.7, "Making typical Christian plays to get attention.", None),       # unsure picture
+    ("printed_text", 0.9, "He has not helped himself.", "Johnny Herbert"),         # see below: only the printed name
+    ("face", 0.9, "He has not helped himself.", None),                             # nothing in the text names him
+])
+def test_quote_about_somebody_named_by_first_name_shows_that_person(source, confidence, text, main):
+    """gpfans 1810128851117643: a Johnny Herbert quote about "Christian" over a photo of Christian Horner."""
+    name = "Johnny Herbert" if source == "printed_text" else "Christian Horner"
+    decision = decide("facebook_recreate", TextRoles(main="Johnny Herbert", people=("Johnny Herbert",), text=text),
+                      _s(_p(name, source=source, area=0.4), confidence=confidence))
+    assert decision.main == main
+    if main == "Christian Horner":
+        assert decision.second == "Johnny Herbert"

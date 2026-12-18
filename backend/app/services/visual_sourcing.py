@@ -363,6 +363,7 @@ def _find_inset_pick(
     niche: str,
     exclude_keys: set[str],
     notes: list,
+    source_image_path: str | None = None,
 ) -> 'InsetPlan | None':
     """
     Pick an inset photo based on inset_context.
@@ -583,6 +584,10 @@ def _find_inset_pick(
         or _is_person_subject(db, analysis, inset_subj)
     )
     if is_inset_person:
+        crop = _source_inset_pick(source_image_path, inset_subj, label)
+        if crop is not None:
+            notes.append(f"Inset: {inset_subj} taken from the source picture's own circle")
+            return InsetPlan(pick=crop, mode='real', context_desc=inset_context)
         notes.append("Inset: person without a verified real photo, dropped")
         return None
     if "motogp" in (niche or "").lower():
@@ -593,6 +598,28 @@ def _find_inset_pick(
     notes.append("Inset: no real or asset found, using imagined mode")
     return InsetPlan(pick=None, mode='imagined', context_desc=inset_context)
 
+
+
+def _source_inset_pick(source_image_path: str | None, person: str, label: str) -> 'PhotoPick | None':
+    """The source's own circle photo of `person` (owner 2026-12-18), or None."""
+    if not source_image_path or not person:
+        return None
+    try:
+        from pathlib import Path
+
+        from app.config import get_settings
+        from app.services.source_inset import crop_source_inset
+
+        with open(source_image_path, "rb") as f:
+            image = f.read()
+        path = crop_source_inset(image, person, Path(get_settings().storage_base_path) / "source_insets")
+    except Exception as exc:
+        logger.warning("source inset pick failed: %s", exc)
+        return None
+    if path is None:
+        return None
+    return PhotoPick(path=path, source="source_post", gallery_id=None, url=None, label=label,
+                     reason=f"Inset: {person} from the source circle")
 
 
 def plan_photos(db, analysis: PostAnalysis, layout: str, niche: str, source_image_path: str | None, exclude_keys: set[str]) -> PhotoPlan:
@@ -830,6 +857,7 @@ def plan_photos(db, analysis: PostAnalysis, layout: str, niche: str, source_imag
                     niche=niche,
                     exclude_keys=exclude_keys,
                     notes=notes,
+                    source_image_path=source_image_path,
                 )
                 if plan_item:
                     insets_list.append(plan_item)

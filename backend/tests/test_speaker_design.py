@@ -846,3 +846,20 @@ def test_generation_failure_returns_none(monkeypatch):
         object(), object(), speaker="Marc Marquez", subjects=[], article_text="win",
         sport="MotoGP", around=datetime.now(timezone.utc),
     ) is None
+
+
+def test_pick_speaker_photos_looks_past_the_newest_action_shots(monkeypatch):
+    """Lewis Hamilton, job 28263: the newest 15 rows were all track/helmet/group shots."""
+    from types import SimpleNamespace
+
+    action = [SimpleNamespace(id=i, label="action", attributes={"shot_type": "car_on_track"}) for i in range(20)]
+    portraits = [SimpleNamespace(id=100 + i, label="face", attributes={"shot_type": "portrait"}, downloaded_at=None, captured_at=None) for i in range(3)]
+    monkeypatch.setattr(speaker_design, "_rows", lambda db, names: [*action, *portraits])
+    monkeypatch.setattr(speaker_design.photo_usage, "fresh_first", lambda rows: list(rows))
+    monkeypatch.setattr(speaker_design, "_usable_face", lambda row, names: row.label == "face")
+    monkeypatch.setattr(speaker_design, "_expression_rank", lambda row, mood: 0)
+    monkeypatch.setattr(speaker_design, "_is_half_body_source", lambda row: False)
+
+    picked = speaker_design.pick_speaker_photos(None, "Lewis Hamilton", limit=2)
+
+    assert [r.id for r in picked] and {r.id for r in picked} <= {100, 101, 102}

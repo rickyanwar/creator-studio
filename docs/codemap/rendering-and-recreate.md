@@ -254,8 +254,9 @@ Template resolution (`design_images.py:resolve_template`, called by all tasks):
      - `solo`: Fallback layout.
 2. **Photo Sourcing (`services/visual_sourcing.py:plan_photos`)**:
    - Hero: `GalleryImage` with exact name variants, then surname ILIKE only for multiword person names; niche-scoped keywords, nonpending/nonmismatch filters. Person face candidates require `vision_verify_subject` confidence ≥ 0.70, trying the picker winner then up to two alternatives. Nonperson heroes use action photos; F1 people outside the driver grid require face photos.
-   - Inset: `_find_inset_pick` rejects hero face/helmet and mismatched context/sport; person face candidates also need identity verification. Jina fallback is event-window-only and requires explicit same-sport/context matches. Team-logo assets are allowed. Missing real person references are dropped, never imagined; MotoGP also drops all imagined insets.
+   - Inset: `_find_inset_pick` rejects hero face/helmet and mismatched context/sport; person face candidates also need identity verification. Jina fallback is event-window-only and requires explicit same-sport/context matches. Team-logo assets are allowed. Missing real person references first try the source picture's own circle (`source_inset.crop_source_inset`: vision box, plausible size/shape, ring trimmed, cached), then are dropped, never imagined; MotoGP also drops all imagined insets.
    - What-If Alternative: Finds alternate photo of hero with different pose (`:646`).
+   - What-if circle (main person again, in the target team's kit) only when the source itself repeats the main person in its circle (`local_layout.adapters.source_repeats_main`, owner 2026-12-18); otherwise the circle needs another real subject. Transfer/rumour stories go through the local real-photo layout like any other story.
 3. **Prompt Composition**:
    - `prompt_rules.py:text_zone_line` reserves the bottom 35% for template badge/headline: plain, not dark; no faces, hands, insets or important objects. Shared prompts retain real logos and prohibit invented faces, added text and glow.
 4. **Visual QA Gate (`services/visual_qa.py:check_generated`)**:
@@ -364,7 +365,7 @@ Eval: `python -m app.scripts.pro_poster_eval --jobs <ids> --run <name> [--pace s
   - *Close-ups without a body* (`geometry._single_person_scale`, `block_short_body.txt`): the person is placed small (face 31 % of the width) and the prompt asks the AI to continue the body instead of enlarging the head.
   - *Face in the circle* (`geometry._hidden_face_share`): the layout is rejected when the main person or a microphone hides more than 15 % of it; the next photo is tried.
   - *Logo corner* (`services/card_layout.logo_side` → renderer `watermark_side`): top right only when the head is under the top-left corner. The circle starts below the logo on both sides (`inset_top`).
-  - *Long quotes* (`card_layout.fit_long_quote`): over 180 characters the quote gets a lower text block and shadow. Words never change.
+  - *Text size* (`card_layout.fit_text`, every render path): headlines of templates that start below 62 px start 1.3x larger and the renderer shrinks them into the unchanged text area (37% zone). Quotes over 180 characters use nearly the full width; over 230 the text may start at y 846. Words never change (owner 2026-12-18).
   - *Person + vehicle is MotoGP only* (`service._run_with_fallbacks`): the `vehicle` layout is tried only for motorcycles. An F1 driver is never placed beside a car; F1 gets inset, single person or car-only cards.
   - *Car stories* (`services/vehicle_story.py`): a Facebook news post without a person shows a verified car of the F1 team named by the text, the livery or the race number; an unclear team gives no image.
 - **Result QA** (`pro_poster/qa.check_safety`, `redesign_pipeline.py`): identity is checked against `local_edit.main.path` / `.subject`, not the planned hero. Pro poster passes `real_photos=True`, which tells the event check that the photos are real and that team clothing or must-avoid items about a person's portrayal do not apply.
@@ -456,6 +457,13 @@ Prevents race conditions between Celery beat sweeps, manual UI triggers, and ret
 - **Fatal Job Failure (`job.status = failed`)**:
   - Empty `design_title` in `render_ig_recreate` (`ig_recreate.py:456`).
   - Redesign pipeline fails when `content_type == 'other'` (`ig_recreate.py:512`). There is no safe template fallback for unclassified "other" posts.
+  - `recreate_post_for_fanpage` never creates a job for an image with no quote and no news: plain IG recreate returns, and a Viral Radar decision becomes `skipped_no_text` (owner 2026-12-18, job 28179 meme collage). Team radio is the only text-less radar type kept.
+  - `local_layout.roles.read_source_image` (who is who in the source picture) asks `ROLE_MODELS` first (`gemini/gemini-4-hydrogen`, then `cx/gpt-6.2-sol`, ids from the live `/v1/models`) via `_vision_chat(preferred_models=...)`, then the normal vision chain (owner 2026-12-18). A second person the picture clearly shows counts as named when the text gives only the first name ("Kimi") and no other named person shares it (`_first_name_supported`).
+  - Facebook recreate without a gallery photo of the main person: `adapters.with_source_main` uses the source's own photo through `source_person.crop_source_person`. Only for a source with one person; the identity is confirmed on the crop without the printed text, because a card signed by X often shows Y. Any doubt means no photo. Never used for News.
+  - The second person of the story without a gallery photo: `source_person.crop_source_companion` cuts a portrait from a source photo that shows both (Lambiase beside Verstappen); exactly one face must be confirmed as that person.
+  - A quote about somebody named only by first name shows that person as main (Johnny Herbert on "Christian" over a photo of Horner), with the speaker as the circle person when the gallery has him.
+  - `geometry.choose_side`: the circle goes to the free side of the head (no hand, phone or arm beside the face), then the turn of the head decides. Circle size and place are measured from the owner's single-circle references (diameter 50-54% of the width, edge margin 5-11%).
+  - `design_images.STRONG_VISION_MODELS` also reads the source in `ig_analyze` and the Facebook classifier, and checks the speaker photo. The first model gets `STRONG_VISION_TIMEOUT_S`, then the next one is asked. Gallery labels keep the normal chain.
 - **Graceful Halt to Manual Review (`job.status = pending_design`)**:
   - Missing template configuration (`last_error = "no design template configured..."`).
   - No matching photo found in gallery/search (`last_error = "needs manual image..."`).

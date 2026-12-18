@@ -189,6 +189,7 @@ _TERMINAL_RADAR_DECISION_STATUSES = (
     "skipped_no_distinct_photo",
     "skipped_similar_caption",
     "skipped_daily_max",
+    "skipped_no_text",
     "failed",
 )
 

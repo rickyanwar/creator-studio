@@ -121,10 +121,10 @@ def test_main_person_does_not_mutate_input_and_choose_side_rules() -> None:
     edge_right[:, 60:100] = 1.0
     edge_both = np.ones((100, 100), np.float32)
     edge_none = np.zeros((100, 100), np.float32)
-    edge_none[:, 30:70] = 1.0
+    edge_none[:, 20:60] = 1.0   # the head itself, nothing beside it
 
-    assert geometry.choose_side(edge_right, _face(20, 10, 40, 40, turn=0.08)) == "left"
-    assert geometry.choose_side(edge_left, _face(20, 10, 40, 40, turn=-0.08)) == "right"
+    assert geometry.choose_side(edge_none, _face(20, 10, 40, 40, turn=0.08)) == "left"
+    assert geometry.choose_side(edge_none, _face(20, 10, 40, 40, turn=-0.08)) == "right"
     assert geometry.choose_side(edge_left, _face(20, 10, 40, 40, turn=0.0)) == "left"
     assert geometry.choose_side(edge_right, _face(20, 10, 40, 40, turn=0.0)) == "right"
     assert geometry.choose_side(edge_both, _face(20, 10, 40, 40, turn=0.0)) == "left"

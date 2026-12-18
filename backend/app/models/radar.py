@@ -38,6 +38,7 @@ class DecisionStatus:
     SKIPPED_NO_DISTINCT_PHOTO = "skipped_no_distinct_photo"
     SKIPPED_SIMILAR_CAPTION = "skipped_similar_caption"
     SKIPPED_DAILY_MAX = "skipped_daily_max"
+    SKIPPED_NO_TEXT = "skipped_no_text"   # an image with no quote and no news, e.g. a meme collage (owner 2026-12-18)
     AWAITING_VISUAL_ENGINE = "awaiting_visual_engine"
     HELD_QUOTE_MISMATCH = "held_quote_mismatch"
     FAILED = "failed"

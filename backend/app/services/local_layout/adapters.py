@@ -217,6 +217,54 @@ def _ig_people_photos(
     return main, second
 
 
+def with_source_inset(
+    second_photos: list[SourcePhoto], decision: RoleDecision, src_bytes: bytes | None, *, beside_main: bool = False,
+) -> list[SourcePhoto]:
+    """No gallery photo of the circle person: the source's own circle photo of him (owner 2026-12-18).
+
+    `beside_main` also allows a portrait cut from a source photo that shows him next to the main person.
+    """
+    if second_photos or decision.vehicle_only or not decision.second or not src_bytes:
+        return second_photos
+    from pathlib import Path
+
+    from app.config import get_settings
+    from app.services.source_inset import crop_source_inset
+    from app.services.source_person import crop_source_companion
+
+    out_dir = Path(get_settings().storage_base_path) / "source_insets"
+    path = crop_source_inset(src_bytes, decision.second, out_dir)
+    if path is None and beside_main:
+        path = crop_source_companion(src_bytes, decision.second, out_dir, others=(decision.main,) if decision.main else ())
+    if path is None:
+        return second_photos
+    logger.info("local_layout: circle photo of %r taken from the source picture", decision.second)
+    return [SourcePhoto(path, subject=decision.second)]
+
+
+def with_source_main(
+    main_photos: list[SourcePhoto], decision: RoleDecision, src_bytes: bytes | None, text: TextRoles, sport: str,
+) -> list[SourcePhoto]:
+    """No gallery photo of the main person: the source's own photo, when it shows that one person (owner 2026-12-18)."""
+    if main_photos or decision.vehicle_only or not decision.main or not src_bytes:
+        return main_photos
+    seen = roles.read_source_image(src_bytes, text, sport)  # cached by resolve_roles
+    if len([p for p in seen.people if p.role != "background"]) != 1 or seen.confidence < roles.PAIR_CONF_MIN:
+        logger.info("local_layout: no gallery photo of %r and the source does not show one clear person", decision.main)
+        return main_photos
+    from pathlib import Path
+
+    from app.config import get_settings
+    from app.services.source_person import crop_source_person
+
+    others = [p for p in (text.main, text.second, *text.people) if p and not _same_person(p, decision.main)]
+    path = crop_source_person(src_bytes, decision.main, Path(get_settings().storage_base_path) / "source_insets", others=tuple(dict.fromkeys(others)))
+    if path is None:
+        return main_photos
+    logger.info("local_layout: main photo of %r taken from the source picture", decision.main)
+    return [SourcePhoto(path, subject=decision.main)]
+
+
 def _names_several(subject: str, person: str) -> bool:
     """True when `subject` joins several names and one of them is `person`."""
     parts = [part for part in re.split(r"\s+(?:and|und|y|e|et|vs\.?)\s+|\s*[&,/+]\s*", subject) if part.strip()]
@@ -247,6 +295,40 @@ def _settle_ig_main(db: Any, analysis: Any, decision: RoleDecision, plan_hero: s
     return replace(decision, main=plan_hero, second=None)
 
 
+def _ig_text_roles(analysis: Any, post: Any) -> TextRoles:
+    main_subj = (getattr(analysis, "main_subject", "") or getattr(analysis, "speaker", "") or "").strip() or None
+    sec_subj = (getattr(analysis, "secondary", "").strip() or None) if getattr(analysis, "secondary_kind", "none") == "person" else None
+    people = tuple(p.strip() for p in (getattr(analysis, "people", ()) or ()) if isinstance(p, str) and p.strip())
+    text = "\n".join(p.strip() for p in (getattr(analysis, "text", ""), getattr(post, "original_caption", "") or "") if isinstance(p, str) and p.strip())
+    return TextRoles(main=main_subj, second=sec_subj, people=people, text=text)
+
+
+def source_repeats_main(db: Any, fanpage: Any, analysis: Any, post: Any, source_image_bytes: bytes, sport: str) -> bool:
+    """True when the source picture itself shows the main person again in its circle.
+
+    Only then may a card repeat the main person in the inset (owner 2026-12-18). Uses the same cached
+    vision answer as the local layout; any doubt or error means no.
+    """
+    try:
+        text_roles = _ig_text_roles(analysis, post)
+        main = (text_roles.main or "").strip()
+        if not main:
+            return False
+        seen = roles.read_source_image(source_image_bytes, text_roles, ig_sport_for_fanpage(db, fanpage, sport))
+        in_circle = [p for p in seen.people if p.role == "inset" and p.name.strip()]
+        on_main = [p for p in seen.people if p.role == "main" and p.name.strip()]
+        return (
+            seen.confidence >= roles.CONF_MIN
+            and any(_same_person(p.name, main) for p in in_circle)
+            and any(_same_person(p.name, main) for p in on_main)
+        )
+    except SoftTimeLimitExceeded:
+        raise
+    except Exception as exc:
+        logger.warning("source_repeats_main failed: %s", exc)
+        return False
+
+
 def prepare_ig_redesign_edit(
     db: Any, fanpage: Any, job: Any, post: Any, analysis: Any, plan: Any, layout: str, source_image_bytes: bytes, sport: str,
     used_photo_keys: Collection[str] = (),
@@ -256,18 +338,18 @@ def prepare_ig_redesign_edit(
     A plan without any hero photo is allowed: the main person then only gets verified gallery portraits.
     """
     try:
-        if layout not in ("inset", "inset2", "solo", "action") or getattr(analysis, "scenario", "none") in ("transfer", "rumor", "hypothetical"):
+        # Rumour and transfer stories too: their AI "what-if" circle repeated the main person in a drawn kit
+        # (jobs 28156, 28162, 28173-28175); the owner wants real photos (2026-12-18).
+        if layout not in ("inset", "inset2", "solo", "action"):
             return None
         eff_sport = ig_sport_for_fanpage(db, fanpage, sport)
         if (fmt := service.local_layout_format(db, fanpage, eff_sport)) is None:
             return None
-        main_subj = (getattr(analysis, "main_subject", "") or getattr(analysis, "speaker", "") or "").strip() or None
-        sec_subj = (getattr(analysis, "secondary", "").strip() or None) if getattr(analysis, "secondary_kind", "none") == "person" else None
-        people = tuple(p.strip() for p in (getattr(analysis, "people", ()) or ()) if isinstance(p, str) and p.strip())
-        text = "\n".join(p.strip() for p in (getattr(analysis, "text", ""), getattr(post, "original_caption", "") or "") if isinstance(p, str) and p.strip())
+        text_roles = _ig_text_roles(analysis, post)
+        people = text_roles.people
         plan_hero, job_id = (getattr(analysis, "speaker", "") or getattr(analysis, "main_subject", "") or "").strip(), getattr(job, "id", None)
         release_read_tx(db)
-        decision = roles.resolve_roles(mode="ig_recreate", text=TextRoles(main=main_subj, second=sec_subj, people=people, text=text), source_image=source_image_bytes, sport=eff_sport)
+        decision = roles.resolve_roles(mode="ig_recreate", text=text_roles, source_image=source_image_bytes, sport=eff_sport)
         if not decision.confident:
             logger.info("local_layout skipped for ig job=%s (%s)", job_id, decision.reason)
             return None
@@ -282,6 +364,7 @@ def prepare_ig_redesign_edit(
             return None
         main_name = decision.main or plan_hero
         main_photos, second_photos = _ig_people_photos(db, plan, analysis, decision, main_name, eff_sport, used_photo_keys)
+        second_photos = with_source_inset(second_photos, decision, source_image_bytes)
         main_paths = {p.path for p in main_photos}
         others = tuple(p for p in (decision.second, *people) if p and not _same_person(p, main_name))
         vk = service.resolve_vehicle_kind(decision, eff_sport)
@@ -301,13 +384,14 @@ def prepare_ig_redesign_edit(
 def _gather_speaker_photos(
     db: Any, job_id: Any, speaker: str, decision: RoleDecision, mood: str, verified: Sequence[Any], candidates: Sequence[Any],
     *, include_vehicles: bool = True, others: Sequence[str] = (), vehicle_kind: str = "car", sport: str = "",
+    allow_missing_main: bool = False,
 ) -> tuple[list[SourcePhoto], list[SourcePhoto], list[SourcePhoto], dict[str, Any]] | None:
     gallery_by_path: dict[str, Any] = {}
     main_name = decision.main or speaker
     main_photos: list[SourcePhoto] = []
     if not decision.vehicle_only:
         main_rows = _speaker_rows(db, speaker, main_name, mood, verified, candidates, limit=MAIN_PHOTO_LIMIT)
-        if not main_rows and not _same_person(main_name, speaker):
+        if not main_rows and not allow_missing_main and not _same_person(main_name, speaker):
             logger.info("local_layout skipped for speaker job=%s: swapped main %r has no verified photo", job_id, main_name)
             return None
         main_photos = _rows_to_source_photos(main_rows, main_name, gallery_by_path)
@@ -335,14 +419,21 @@ def prepare_speaker_edit(
         text = "\n".join(p.strip() for p in (source_text, article_text) if isinstance(p, str) and p.strip())
         job_id, src_bytes = getattr(job, "id", None), _read_bytes_safe(source_image_path)
         release_read_tx(db)
-        decision = roles.resolve_roles(mode="facebook_recreate" if content_kind == "facebook" else "news",
-                                       text=TextRoles(main=speaker, second=second, people=people, text=text), source_image=src_bytes, sport=sport)
+        is_facebook, text_roles = content_kind == "facebook", TextRoles(main=speaker, second=second, people=people, text=text)
+        decision = roles.resolve_roles(mode="facebook_recreate" if is_facebook else "news", text=text_roles, source_image=src_bytes, sport=sport)
         if not decision.confident:
             logger.info("local_layout skipped for speaker job=%s (%s)", job_id, decision.reason)
             return None
-        if (gathered := _gather_speaker_photos(db, job_id, speaker, decision, mood, verified_speakers, candidate_speakers, include_vehicles=False)) is None:
+        if decision.vehicle_only and not candidate_speakers:
+            return None  # a car post without a person: vehicle_story makes that card
+        if (gathered := _gather_speaker_photos(
+            db, job_id, speaker, decision, mood, verified_speakers, candidate_speakers, include_vehicles=False, allow_missing_main=is_facebook,
+        )) is None:
             return None
         main_photos, second_photos, _, gallery_by_path = gathered
+        second_photos = with_source_inset(second_photos, decision, src_bytes, beside_main=is_facebook)
+        if is_facebook:  # never for News: a publisher's photo is not ours to reuse
+            main_photos = with_source_main(main_photos, decision, src_bytes, text_roles, sport)
         main_paths, main_name = {p.path for p in main_photos}, decision.main or speaker
         others = tuple(p for p in (decision.second, *people) if p and not _same_person(p, main_name))
         vk = service.resolve_vehicle_kind(decision, sport)

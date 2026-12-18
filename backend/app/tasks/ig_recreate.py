@@ -233,14 +233,14 @@ def recreate_post_for_fanpage(self, post_id: int, fanpage_id: int, radar_decisio
         ctype = analysis.type
         
         if decision:
-            if ctype == "other" or not analysis.text:
-                if effective_engine in ('chatgpt', 'auto', 'gflow'):
-                    # We can proceed to create a job for redesign
-                    pass
-                else:
-                    decision.status = DecisionStatus.AWAITING_VISUAL_ENGINE
-                    db.commit()
-                    return
+            if ctype == "other" or (not analysis.text and ctype != "team_radio"):
+                # An image with no quote and no news (a meme, a collage, a plain photo) is never
+                # recreated, not even by Viral Radar (owner 2026-12-18, job 28179).
+                logger.info("IG-recreate: radar post %d fp %d has no quote or news ('%s') → skipped", post_id, fanpage_id, ctype)
+                decision.status = DecisionStatus.SKIPPED_NO_TEXT
+                decision.reason = f"no quote or news text ({ctype})"
+                db.commit()
+                return
 
             if ctype == "quote":
                 extracted_quote = analysis.text
@@ -265,8 +265,8 @@ def recreate_post_for_fanpage(self, post_id: int, fanpage_id: int, radar_decisio
                         db.commit()
                         return
 
-        if decision and ctype in ("other", "team_radio"):
-            # It's an other or team_radio post but radar decided to proceed
+        if decision and ctype == "team_radio":
+            # A team radio post that radar decided to proceed with
             pass
         elif ctype == "other" or not analysis.text:
             logger.info("IG-recreate: post %d fp %d classified '%s' → skipped", post_id, fanpage_id, ctype)
@@ -290,8 +290,13 @@ def recreate_post_for_fanpage(self, post_id: int, fanpage_id: int, radar_decisio
         else:  # news, other
             other_titles = [j.design_title for j in other_jobs if j.design_title]
             try:
-                text_to_rewrite = analysis.moment_summary if ctype == "other" else analysis.text
-                design_title = _rewrite_news_title(text_to_rewrite, post.original_caption or "", fanpage, other_titles=other_titles)
+                if ctype == "other":
+                    # No headline on the source: the title describes the moment.
+                    design_title = _rewrite_news_title(analysis.moment_summary, post.original_caption or "", fanpage, other_titles=other_titles)
+                else:
+                    # The source's own headline, never reworded (owner 2026-12-18).
+                    from app.services.source_headline import source_headline
+                    design_title = source_headline(analysis.text, fanpage)
             except GroqRateLimitError:
                 raise self.retry(countdown=120)
 
@@ -663,6 +668,7 @@ def render_ig_recreate(self, job_id: int):
             db.commit()
 
         from app.tasks.design_renderer import clean_title_for_render, clear_template_text_objects
+        from app.services.card_layout import fit_text
         job.design_title = clean_title_for_render(job.design_title or "")
         if not job.design_title:
             job.status = PublishJobStatus.failed
@@ -852,7 +858,7 @@ def render_ig_recreate(self, job_id: int):
             expand=bool(fanpage.design_expand),
         )
 
-        template_json = clear_template_text_objects(template_json)
+        template_json = fit_text(clear_template_text_objects(template_json), job.design_title)
         # Fanpage templates render exactly as configured — no colour/icon override.
         # visual_style (accent + treatment) is used only for the AI image prompt
         # in redesign_pipeline.redesign_card, not the template layer.
