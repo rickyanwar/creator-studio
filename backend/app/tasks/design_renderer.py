@@ -1202,7 +1202,9 @@ def render_pinterest(self, job_id: int):
         # image, title/description as plain post text — no crop, no
         # overlay. Per the user's own call for Mode 5: don't force a bad
         # crop onto a photo that was never going to fit.
-        if not photo_crops_well(image_bytes, template.canvas_width, template.canvas_height):
+        # The brand can also ask for every Pinterest photo to be posted this way.
+        post_direct = bool(getattr(fanpage, "pinterest_post_direct", False))
+        if post_direct or not photo_crops_well(image_bytes, template.canvas_width, template.canvas_height):
             job.design_image_path = gallery_image.local_path
             job.design_image_url = gallery_image.public_url
             job.design_template_id = None
@@ -1214,8 +1216,8 @@ def render_pinterest(self, job_id: int):
             gallery_image.is_used = True
             db.commit()
             logger.info(
-                "Pinterest: job %d posted directly (photo doesn't crop well onto template %d)",
-                job_id, template.id,
+                "Pinterest: job %d posted directly (%s, template %d)",
+                job_id, "brand posts photos directly" if post_direct else "photo doesn't crop well", template.id,
             )
             from app.services.fb_share.group_jobs import is_group_only
             if fanpage.pinterest_publish_mode == PublishMode.auto or is_group_only(db, job.id):

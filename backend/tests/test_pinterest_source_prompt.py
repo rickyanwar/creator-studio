@@ -29,6 +29,7 @@ def test_pinterest_source_process_candidate_uses_pinterest_custom_prompt():
         pinterest_custom_prompt="ONLY elite-level UFC/boxing",
         caption_custom_prompt="Global caption persona should not be here",
         pinterest_allow_low_quality=False,
+        pinterest_post_direct=False,
     )
     candidate = SimpleNamespace(
         image_url="http://example.com/test.jpg",

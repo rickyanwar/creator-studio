@@ -153,6 +153,21 @@ export function PinterestTab({
               </span>
             </label>
 
+            <label className="flex items-start gap-3 rounded-lg border border-line p-3 cursor-pointer">
+              <input
+                type="checkbox"
+                className="mt-0.5 w-4 h-4 rounded accent-pri"
+                checked={Boolean(form.pinterest_post_direct)}
+                onChange={(e) => set("pinterest_post_direct", e.target.checked)}
+              />
+              <span>
+                <span className="block text-sm font-medium text-text">Post photos without a template</span>
+                <span className="block text-[11px] text-text2 mt-0.5">
+                  Publish the Pinterest photo itself, with its title and description as the post text. No card design is drawn.
+                </span>
+              </span>
+            </label>
+
             {/* Curated reference links */}
             <div className="border-t border-line pt-4 space-y-3">
               <div>

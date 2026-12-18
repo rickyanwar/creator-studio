@@ -202,3 +202,40 @@ def test_manual_render_hands_over(db, monkeypatch, tmp_path, mode, marked, direc
         getattr(yt_clip_render if module == yt_clip else design_renderer, render).run(job.id)
     assert job.status == PublishJobStatus.pending_publish
     assert publish.call_args_list == ([((job.id,), {})] if marked else [])
+
+
+@pytest.mark.parametrize("post_direct", [False, True])
+def test_pinterest_brand_can_post_every_photo_without_a_template(db, monkeypatch, tmp_path, post_direct):
+    mode = next(m for m in MODES if m[0] is pinterest)
+    page, _ = prepare(db, monkeypatch, mode)
+    page.pinterest_post_direct = post_direct
+    photo = tmp_path / "photo.jpg"
+    photo.write_bytes(b"photo")
+    image = GalleryImage(local_path=str(photo), public_url="https://example.test/photo.jpg",
+                         source_image_url="https://example.test/photo.jpg", width=100, height=100,
+                         keyword="Driver", source_engine="pinterest")
+    db.add(image)
+    db.flush()
+    job = PublishJob(fanpage_id=1, content_type=ContentType.pinterest_content, status=PublishJobStatus.pending_design,
+                     design_title="Race", design_caption="Driver", source_gallery_image_id=image.id)
+    db.add(job)
+    db.commit()
+    monkeypatch.setattr(design_renderer, "SessionLocal", lambda: db)
+    monkeypatch.setattr(design_renderer.settings, "storage_base_path", str(tmp_path))
+    monkeypatch.setattr(design_renderer, "_release_queued_lock", lambda *a: None)
+    template = SimpleNamespace(id=7, template_json={"objects": []}, canvas_width=100, canvas_height=100)
+    monkeypatch.setattr("app.services.design_images.resolve_template", lambda *a, **kw: template)
+    monkeypatch.setattr("app.services.design_images.prepare_design_images", lambda *a, **kw: ({"objects": []}, []))
+    monkeypatch.setattr("app.services.design_images.focus_points_for", lambda *a, **kw: [])
+    monkeypatch.setattr("app.services.design_images.watermark_datauri", lambda *a: None)
+    monkeypatch.setattr("app.services.design_images.photo_crops_well", lambda *a: True)  # the photo would fit a card
+    monkeypatch.setattr(design_renderer.httpx, "post", lambda *a, **kw: SimpleNamespace(content=b"png", raise_for_status=lambda: None))
+    monkeypatch.setattr("app.tasks.publisher.publish_job.delay", Mock())
+
+    design_renderer.render_pinterest.run(job.id)
+
+    assert job.status == PublishJobStatus.pending_publish
+    if post_direct:
+        assert job.design_template_id is None and job.design_image_path == str(photo)
+    else:
+        assert job.design_image_path != str(photo)

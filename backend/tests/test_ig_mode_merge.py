@@ -157,6 +157,7 @@ def test_update_fanpage_api_with_ig_mode():
         pinterest_custom_prompt="",
         pinterest_hashtag_count=5,
         pinterest_allow_low_quality=False,
+        pinterest_post_direct=False,
         facebook_photo_enabled=False,
         facebook_photo_publish_mode="manual_review",
         facebook_photo_daily_count=2,

@@ -194,6 +194,8 @@ class TargetFanpage(Base):
     # no caption field of their own to bake them into.
     pinterest_hashtag_count = Column(Integer, default=5, nullable=False, server_default="5")
     pinterest_allow_low_quality = Column(Boolean, default=False, nullable=False, server_default="false")
+    # Post the Pinterest photo itself (title/description as post text), never on a card template.
+    pinterest_post_direct = Column(Boolean, default=False, nullable=False, server_default="false")
 
     # ── Mode 6: Facebook photo recreate ────────────
     # Clone another Facebook page's (not this fanpage's own) `/photos`

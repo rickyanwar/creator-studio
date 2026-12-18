@@ -96,6 +96,7 @@ class FanpageBase(BaseModel):
     pinterest_custom_prompt: str = ""
     pinterest_hashtag_count: int = 5
     pinterest_allow_low_quality: bool = False
+    pinterest_post_direct: bool = False
 
     # ── Mode 6: Facebook photo recreate ──
     facebook_photo_enabled: bool = False

@@ -85,6 +85,7 @@ CREATE TABLE IF NOT EXISTS target_fanpages (
     pinterest_custom_prompt TEXT,
     pinterest_hashtag_count INTEGER,
     pinterest_allow_low_quality INTEGER,
+    pinterest_post_direct INTEGER,
     facebook_photo_enabled INTEGER,
     facebook_photo_publish_mode TEXT,
     facebook_photo_daily_count INTEGER,
