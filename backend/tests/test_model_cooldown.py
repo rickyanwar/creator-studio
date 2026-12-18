@@ -228,3 +228,35 @@ def test_radar_llm_loop_cools_failed_model(fake_redis, monkeypatch):
     assert llm.judge_same_story("a", "b") is True
     assert model_health.is_dead("ag/m1") is True
     assert model_health.is_dead("ag/m2") is False
+
+
+def test_strong_model_gets_a_long_wait_and_rests_after_a_timeout(fake_redis, monkeypatch):
+    """Owner 2026-12-19: wait longer for Hydrogen, but one card must not wait that long for every question."""
+    import httpx
+    import openai
+
+    calls: list[tuple[str, float]] = []
+
+    class _Client:
+        def __init__(self, **_kw):
+            self.chat = SimpleNamespace(completions=SimpleNamespace(create=self._create))
+
+        def _create(self, *, model, timeout, **_kw):
+            calls.append((model, timeout))
+            if model == "gemini/strong":
+                raise openai.APITimeoutError(request=httpx.Request("POST", "http://router"))
+            return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content="ok"))])
+
+    monkeypatch.setattr(openai, "OpenAI", _Client)
+    monkeypatch.setattr("app.services.nine_router.get_nine_router_config", lambda: SimpleNamespace(base_url="http://router", api_key="k"))
+    monkeypatch.setattr(ai_caption, "log_ai_copy_event", lambda **_kw: None)
+    monkeypatch.setattr(design_images, "_vision_models", lambda **_kw: ["cx/gpt-6-luna"])
+    ask = lambda: design_images._vision_chat([], preferred_models=("gemini/strong", "cx/sol"))
+
+    assert ask() == "ok"
+    assert calls == [("gemini/strong", design_images.STRONG_VISION_TIMEOUT_S), ("cx/sol", 30.0)]
+    assert fake_redis.ttls["ai:model_cooldown:gemini/strong"] == model_health.TIMEOUT_COOLDOWN_S
+
+    calls.clear()
+    assert ask() == "ok"
+    assert calls == [("cx/sol", 30.0)]  # the resting model is skipped, the next one keeps the short wait

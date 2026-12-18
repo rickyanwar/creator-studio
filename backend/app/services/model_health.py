@@ -34,6 +34,7 @@ _REDIS_TTL_S = 26 * 3600  # 26 hours
 _PROBE_TIMEOUT_S = 40.0
 _INTER_PROBE_PAUSE_S = 0.5
 COOLDOWN_S = 900
+TIMEOUT_COOLDOWN_S = 600
 _COOLDOWN_KEY = "ai:model_cooldown:{model}"
 
 
@@ -210,6 +211,15 @@ def note_failure(model: str, exc_or_text) -> bool:
     except Exception as exc:
         logger.debug("model_health.note_failure(%s) Redis error (fail-open): %s", model, exc)
         return False
+
+
+def note_timeout(model: str) -> None:
+    """Skip a model that did not answer within its long wait for a while. Fail-open on any Redis error."""
+    try:
+        _get_redis().set(_COOLDOWN_KEY.format(model=model), "timed out", ex=TIMEOUT_COOLDOWN_S)
+        logger.info("model %s timed out, cooling down %ss", model, TIMEOUT_COOLDOWN_S)
+    except Exception as exc:
+        logger.debug("model_health.note_timeout(%s) Redis error (fail-open): %s", model, exc)
 
 
 def is_dead(model: str) -> bool:

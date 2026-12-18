@@ -76,7 +76,9 @@ _VISION_MODEL_FALLBACKS = [
 # Strongest live vision models, for the few questions that decide a whole card: who is who in the source, and
 # whether a photo shows the named person (owner 2026-12-18). Not for bulk work such as gallery labels.
 STRONG_VISION_MODELS = ("gemini/gemini-4-hydrogen", "cx/gpt-6.2-sol")
-STRONG_VISION_TIMEOUT_S = 22.0
+# agy low answers a picture in 12 s (31 s at most) plus up to 12 s in its queue. While agy rests or sleeps the gateway sends
+# the call to the Router instead, which needs 27-60 s, or minutes (measured 2026-12-19). Owner: wait longer for Hydrogen.
+STRONG_VISION_TIMEOUT_S = 75.0
 
 
 def _vision_models(*, allow_codex_fallback: bool = True) -> list[str]:
@@ -123,7 +125,7 @@ def _vision_chat(
         raise vision_breaker.VisionPausedError("vision paused after repeated Router failures")
 
     import time
-    from openai import OpenAI  # type: ignore
+    from openai import APITimeoutError, OpenAI  # type: ignore
     from app.services.ai_caption import log_ai_copy_event
     from app.services.nine_router import get_nine_router_config
     from app.services.ai_errors import is_account_error, VisionAccountError
@@ -168,8 +170,7 @@ def _vision_chat(
                     messages=[{"role": "user", "content": content}],
                     max_tokens=max_tokens,
                     temperature=temperature,
-                    # The first strong model answers in 10-19 s or hangs: move on early (measured 2026-12-18).
-                    timeout=STRONG_VISION_TIMEOUT_S if model in preferred[:1] else 30.0,
+                    timeout=STRONG_VISION_TIMEOUT_S if model in preferred_models[:1] else 30.0,
                 )
                 text = (c.choices[0].message.content or "").strip()
                 if text:
@@ -187,8 +188,10 @@ def _vision_chat(
                 last_exc = exc
                 logger.debug("vision model %s failed: %s", model, exc)
                 try:
-                    from app.services.model_health import note_failure
+                    from app.services.model_health import note_failure, note_timeout
                     note_failure(model, exc)
+                    if model in preferred_models[:1] and isinstance(exc, APITimeoutError):
+                        note_timeout(model)  # one card asks several questions: do not wait this long for each
                 except Exception:
                     pass
                 if is_account_error(exc):

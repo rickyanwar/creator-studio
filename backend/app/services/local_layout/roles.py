@@ -19,6 +19,7 @@ logger = logging.getLogger(__name__)
 CONF_MIN = 0.6
 # A main person the text never names is only taken from the source picture when the vision answer is this sure.
 PAIR_CONF_MIN = 0.8
+EQUAL_SPLIT_CONF_MIN = 0.4
 # Who is who in the source picture decides the whole card: strongest vision models first, then the usual chain.
 # They reason before answering, hence the budget.
 ROLE_MODELS = design_images.STRONG_VISION_MODELS
@@ -392,8 +393,30 @@ def _source_pairs_subject(seen: SeenImage, text: TextRoles, seen_main: SeenPerso
     return max(partners, key=lambda p: p.area).name.strip() if partners else None
 
 
+def _equal_split_pair(seen: SeenImage, text: TextRoles) -> tuple[str, str] | None:
+    """(main, second) of a side by side picture whose two people are both named in the text.
+
+    Two halves of the same size leave vision unsure who is the main person, not who they are (owner 2026-12-19: the card
+    of a story about two people dropped one of them). The text then decides; the photos still pass the identity checks.
+    """
+    people = [p for p in seen.people if p.role != "background"]
+    if seen.style != "split" or seen.confidence < EQUAL_SPLIT_CONF_MIN or len(people) != 2:
+        return None
+    if not all(p.name.strip() and p.face_visible and _is_supported(p, text) for p in people):
+        return None
+    first, second = (p.name.strip() for p in people)
+    if _same_person(first, second):
+        return None
+    text_main = (text.main or "").strip()
+    if text_main and _same_person(second, text_main):
+        return second, first
+    return (first, second) if text_main and _same_person(first, text_main) else None
+
+
 def _decide_recreate(text: TextRoles, seen: SeenImage | None, vehicle_kind: str) -> RoleDecision:
     if seen is None or seen.confidence < CONF_MIN:
+        if seen is not None and (pair := _equal_split_pair(seen, text)):
+            return RoleDecision(True, *pair, False, vehicle_kind, "side by side picture, main person from the text")
         return _rejected(vehicle_kind, "low or missing image confidence")
     non_bg = [p for p in seen.people if p.role != "background"]
     if not non_bg:

@@ -364,3 +364,20 @@ def test_quote_about_somebody_named_by_first_name_shows_that_person(source, conf
     assert decision.main == main
     if main == "Christian Horner":
         assert decision.second == "Johnny Herbert"
+
+
+@pytest.mark.parametrize("main, conf, style, names, expected", [
+    ("Charles Leclerc", 0.56, "split", ("Carlos Sainz", "Charles Leclerc"), ("Charles Leclerc", "Carlos Sainz")),
+    ("Carlos Sainz", 0.56, "split", ("Carlos Sainz", "Charles Leclerc"), ("Carlos Sainz", "Charles Leclerc")),
+    ("Charles Leclerc", 0.30, "split", ("Carlos Sainz", "Charles Leclerc"), None),       # not sure who they are
+    ("Charles Leclerc", 0.56, "photo", ("Carlos Sainz", "Charles Leclerc"), None),       # not side by side
+    ("Charles Leclerc", 0.56, "split", ("Lando Norris", "Charles Leclerc"), None),       # not in the text
+    ("Charles Leclerc", 0.56, "split", ("", "Charles Leclerc"), None),                   # unknown person
+    ("Ferrari", 0.56, "split", ("Carlos Sainz", "Charles Leclerc"), None),               # the text names no main person
+])
+def test_equal_side_by_side_picture_takes_the_main_person_from_the_text(main, conf, style, names, expected):
+    """Two halves of the same size: vision knew both people but not who is the main one, and the card lost one of them."""
+    text = TextRoles(main, people=("Charles Leclerc", "Carlos Sainz"), text="Charles Leclerc and Carlos Sainz")
+    people = (_p(names[0], source="caption", area=0.38), _p(names[1], source="caption", role="second", area=0.35))
+    decision = decide("ig_recreate", text, SeenImage(people, False, "none", "", "background", style, conf))
+    assert (decision.confident, decision.main, decision.second) == ((True, *expected) if expected else (False, None, None))

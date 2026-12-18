@@ -168,3 +168,14 @@ def test_the_circle_moves_to_the_other_side_before_a_photo_is_dropped(monkeypatc
             engine._inset_on_free_side(prep, second, None, "left", None)
     else:
         assert engine._inset_on_free_side(prep, second, None, "left", None)[2] == expected
+
+
+def test_inset_prompt_removes_championship_logos_for_both_people():
+    """The F1 logo on the microphone of the circle person stayed: the rule only named the main person (2026-12-19)."""
+    from pathlib import Path
+
+    import app
+
+    text = (Path(next(iter(app.__path__))) / "assets/image_formats/real_photo_v1/inset.txt").read_text()
+    rule = next(line for line in text.splitlines() if line.startswith("CHAMPIONSHIP LOGOS"))
+    assert "person in the circle" in rule and "microphone becomes plain black foam" in rule
