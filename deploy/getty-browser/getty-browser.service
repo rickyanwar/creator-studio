@@ -1,0 +1,30 @@
+# Install:
+# 1. Copy deploy/getty-browser/server.py to /opt/getty-browser/server.py
+# 2. Copy deploy/getty-browser/getty-browser.env.example to /etc/getty-browser.env (chmod 600)
+#    and set GETTY_BROWSER_TOKEN (openssl rand -hex 32) and GETTY_BROWSER_PROXY.
+# 3. Copy deploy/getty-browser/getty-browser.service to /etc/systemd/system/getty-browser.service
+# 4. systemctl daemon-reload && systemctl enable --now getty-browser
+#
+# Timeout budget (client timeout 180s):
+# 55s max single-browser lock wait + 100s browser deadline (60s nav + 30s render wait) + cleanup margin.
+
+[Unit]
+Description=Getty Browser Host Service
+After=network-online.target tailscaled.service docker.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=root
+Group=root
+WorkingDirectory=/opt/getty-browser
+EnvironmentFile=/etc/getty-browser.env
+ExecStart=/usr/bin/xvfb-run -a /root/.local/bin/uv run --no-project --with patchright==1.64.4 python /opt/getty-browser/server.py
+Restart=always
+RestartSec=10
+TimeoutStopSec=15
+KillMode=control-group
+NoNewPrivileges=true
+
+[Install]
+WantedBy=multi-user.target

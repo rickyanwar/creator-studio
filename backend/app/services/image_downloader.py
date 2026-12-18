@@ -5,13 +5,17 @@ Sources fetched per keyword (in the same download_images call):
     taken-date window yesterday..today WIB, falling back through older
     windows (`FLICKR_FALLBACK_WINDOWS`, 1 page each) when too few new URLs are found,
     via Flickr search page rendered as markdown by 9Router/jina-reader.
-  - Getty (remainder): editorial search via 9Router/jina-reader, newest-first.
-    Bot-check pages pause Getty for 6 h (`SourceBlocked`) while keeping block
-    metadata in Redis for 14 days.
+  - Getty (remainder): editorial search via the private host browser service
+    when `gallery_getty_browser_url` is configured, or legacy 9Router/jina-reader
+    when blank, newest-first. Still records `source_engine="9router"` for Getty
+    provenance compatibility across API and existing tests. Unresolved bot-check
+    pages pause the active Getty transport for 6 h (`SourceBlocked`) while keeping
+    transport-scoped block metadata in Redis for 14 days.
 
-Both sources use `_fetch_and_store` for dedup, min-size validation, and
-vision-gating (rejects crowd/stage/logo-only shots, screenshots, unusably
-blurry/tiny/obstructed subjects).
+Both sources use `_fetch_and_store` for dedup (query-stripped `_dedup_key`, while
+retaining the full signed URL to download the image), per-keyword min-size
+validation, and optional vision-gating (`gate_and_label_image`, rejecting
+crowd/stage/logo-only shots, screenshots, and blurry/tiny/obstructed subjects).
 
 Note: search-result previews are often watermarked/licensed thumbnails capped at
 ~612px on the long side. Ensure the caller's min-size and licensing fit the use.
@@ -22,6 +26,7 @@ import io
 import json
 import logging
 import re
+import time
 import uuid
 from dataclasses import dataclass
 from datetime import date, datetime, time as dtime, timedelta, timezone
@@ -60,7 +65,7 @@ class DownloadedImage:
     filename: str
     width: int
     height: int
-    engine: str  # "9router" (Getty) | "flickr" | "manual"
+    engine: str  # "9router" (Getty, including host browser transport) | "flickr" | "manual"
     label: str | None = None  # vision label: "face" | "action" | "other"
     captured_at: date | None = None  # shot date parsed from the Getty caption, if found
     attributes: dict | None = None
@@ -129,9 +134,18 @@ def download_images(
 
     remaining = max_num - len(results)
     if remaining > 0:
-        urls, captured_dates = _collect_urls_9router(
-            keyword, remaining * 2, skip_urls, max_pages, allow_topup, search_hint=search_hint,
-        )
+        try:
+            urls, captured_dates = _collect_urls_9router(
+                keyword, remaining * 2, skip_urls, max_pages, allow_topup, search_hint=search_hint,
+            )
+        except Exception:
+            if results:
+                logger.warning(
+                    "Gallery: Getty source failed for %r; returning %d partial Flickr result(s)",
+                    keyword, len(results),
+                )
+                return results
+            raise
         if not urls:
             if not results:
                 logger.info(
@@ -242,8 +256,25 @@ class SourceBlocked(RuntimeError):
 
 GETTY_BLOCK_KEY = "gallery:source_blocked:getty"
 GETTY_PAUSE_KEY = "gallery:source_paused:getty"
+GETTY_BROWSER_BLOCK_KEY = "gallery:source_blocked:getty_browser"
+GETTY_BROWSER_PAUSE_KEY = "gallery:source_paused:getty_browser"
 GETTY_BLOCK_PAUSE_SECONDS = 6 * 3600
 _GETTY_BLOCK_TTL_SECONDS = 14 * 24 * 3600
+_GETTY_BROWSER_TIMEOUT_SECONDS = 180.0
+_GETTY_BROWSER_CONNECT_TIMEOUT_SECONDS = 5.0
+_GETTY_MEDIA_HOST = "media.gettyimages.com"
+_COLLECTION_TIME_BUDGET_SECONDS = 600.0
+_GETTY_CDN_MIN_INTERVAL_SECONDS = 2.0
+
+
+def _getty_browser_configured() -> bool:
+    return bool((getattr(get_settings(), "gallery_getty_browser_url", "") or "").strip())
+
+
+def _active_getty_keys() -> tuple[str, str]:
+    if _getty_browser_configured():
+        return GETTY_BROWSER_BLOCK_KEY, GETTY_BROWSER_PAUSE_KEY
+    return GETTY_BLOCK_KEY, GETTY_PAUSE_KEY
 
 
 def _is_getty_url(url: str) -> bool:
@@ -278,13 +309,15 @@ def _redis():
         return None
 
 
-def getty_block() -> dict | None:
-    """Return stored Getty block metadata {"since": iso, "last_seen": iso} or None."""
+def getty_block(keys: tuple[str, str] | None = None) -> dict | None:
+    """Return stored Getty block metadata {"since": iso, "last_seen": iso} or None
+    for the active Getty transport (or the specified Redis key pair)."""
+    block_key, _ = keys or _active_getty_keys()
     r = _redis()
     if r is None:
         return None
     try:
-        raw = r.get(GETTY_BLOCK_KEY)
+        raw = r.get(block_key)
         if not raw:
             return None
         data = json.loads(raw)
@@ -294,26 +327,28 @@ def getty_block() -> dict | None:
         return None
 
 
-def getty_paused() -> bool:
-    """Return True while Getty fetches are temporarily paused after a bot check."""
+def getty_paused(keys: tuple[str, str] | None = None) -> bool:
+    """Return True while the active Getty transport is paused after a bot check."""
+    _, pause_key = keys or _active_getty_keys()
     r = _redis()
     if r is None:
         return False
     try:
-        return bool(r.exists(GETTY_PAUSE_KEY))
+        return bool(r.exists(pause_key))
     except Exception as exc:
         logger.debug("Gallery: failed to check Getty pause key (%s)", exc)
         return False
 
 
-def _mark_getty_blocked() -> None:
+def _mark_getty_blocked(keys: tuple[str, str] | None = None) -> None:
+    block_key, pause_key = keys or _active_getty_keys()
     r = _redis()
     if r is None:
         return
     now_iso = datetime.now(timezone.utc).isoformat()
     try:
         since = now_iso
-        raw = r.get(GETTY_BLOCK_KEY)
+        raw = r.get(block_key)
         if raw:
             try:
                 existing = json.loads(raw)
@@ -322,26 +357,176 @@ def _mark_getty_blocked() -> None:
             except Exception:
                 pass
         payload = json.dumps({"since": since, "last_seen": now_iso})
-        r.set(GETTY_BLOCK_KEY, payload, ex=_GETTY_BLOCK_TTL_SECONDS)
-        r.set(GETTY_PAUSE_KEY, "1", ex=GETTY_BLOCK_PAUSE_SECONDS)
+        r.set(block_key, payload, ex=_GETTY_BLOCK_TTL_SECONDS)
+        r.set(pause_key, "1", ex=GETTY_BLOCK_PAUSE_SECONDS)
     except Exception as exc:
         logger.debug("Gallery: failed to mark Getty blocked (%s)", exc)
 
 
-def _clear_getty_block() -> None:
+def _clear_getty_block(keys: tuple[str, str] | None = None) -> None:
+    block_key, pause_key = keys or _active_getty_keys()
     r = _redis()
     if r is None:
         return
     try:
-        r.delete(GETTY_BLOCK_KEY, GETTY_PAUSE_KEY)
+        r.delete(block_key, pause_key)
     except Exception as exc:
         logger.debug("Gallery: failed to clear Getty block state (%s)", exc)
+
+
+def _is_valid_getty_media_url(url: str) -> bool:
+    if not isinstance(url, str) or not url:
+        return False
+    if any(ord(ch) < 32 or ch.isspace() or ch in "()\"'<>" for ch in url):
+        return False
+    parsed = urlparse(url)
+    if parsed.scheme.lower() != "https":
+        return False
+    if parsed.username is not None or parsed.password is not None:
+        return False
+    try:
+        if parsed.port not in (None, 443):
+            return False
+    except ValueError:
+        return False
+    if parsed.fragment:
+        return False
+    host = (parsed.hostname or "").lower().rstrip(".")
+    if host != _GETTY_MEDIA_HOST:
+        return False
+    if ".." in parsed.path.split("/"):
+        return False
+    return bool(re.fullmatch(r"/id/\d+/.+\.(?:jpg|jpeg|png|webp)", parsed.path, re.IGNORECASE))
+
+
+def _sanitize_markdown_caption(caption: str) -> str:
+    cleaned = re.sub(r"[\r\n]+", " ", caption)
+    cleaned = cleaned.replace("[", "(").replace("]", ")")
+    return cleaned.strip()
+
+
+def _browser_payload_to_markdown(data: object) -> str:
+    """Validate the host Getty browser JSON contract and format as markdown image lines."""
+    if not isinstance(data, dict) or "images" not in data:
+        raise RuntimeError("Getty browser service returned malformed response")
+    images = data["images"]
+    if not isinstance(images, list):
+        raise RuntimeError("Getty browser service returned malformed images list")
+
+    lines: list[str] = []
+    for item in images:
+        if not isinstance(item, dict):
+            raise RuntimeError("Getty browser service returned malformed image entry")
+        url = item.get("url")
+        caption = item.get("caption")
+        if not isinstance(url, str) or not isinstance(caption, str):
+            raise RuntimeError("Getty browser service returned malformed image entry")
+        if not _is_valid_getty_media_url(url):
+            raise RuntimeError("Getty browser service returned invalid Getty media URL")
+        lines.append(f"![{_sanitize_markdown_caption(caption)}]({url})")
+    return "\n".join(lines)
+
+
+def _sanitize_error_message(exc: Exception, secret: str = "") -> str:
+    msg = str(exc) or type(exc).__name__
+    if secret:
+        msg = msg.replace(secret, "<redacted>")
+    msg = re.sub(r"Bearer\s+\S+", "Bearer <redacted>", msg, flags=re.IGNORECASE)
+    return msg[:512]
+
+
+def _format_browser_http_error(resp: httpx.Response, body: object) -> str:
+    if isinstance(body, dict) and isinstance(body.get("error"), str) and body["error"].strip():
+        detail = body["error"].strip()[:200]
+        return f"Getty browser service HTTP {resp.status_code}: {detail}"
+    return f"Getty browser service HTTP {resp.status_code}"
+
+
+def _getty_browser_fetch_markdown(
+    search_url: str, context: str = "unknown", keyword: str | None = None, niche: str | None = None,
+) -> str:
+    """Fetch a Getty search/detail URL via the private host browser service.
+
+    Does not fall back to 9Router/jina-reader when configured. Only an explicit
+    HTTP 403 {"error": "challenge"} response pauses Getty fetches (using the
+    browser-scoped Redis keys for 6 h); transport errors, non-challenge 4xx/5xx
+    responses, and malformed payloads fail explicitly without marking a challenge."""
+    keys = (GETTY_BROWSER_BLOCK_KEY, GETTY_BROWSER_PAUSE_KEY)
+    if getty_paused(keys):
+        raise SourceBlocked("Getty is paused: it answers with a bot check page")
+
+    settings = get_settings()
+    base = (settings.gallery_getty_browser_url or "").strip().rstrip("/")
+    token = (settings.gallery_getty_browser_token or "").strip()
+
+    started = time.monotonic()
+    error_message: str | None = None
+    try:
+        if not base.startswith(("http://", "https://")):
+            raise RuntimeError("Getty browser URL is invalid — cannot fetch Getty images")
+        if not token:
+            raise RuntimeError("Getty browser token is not configured — cannot fetch Getty images")
+
+        timeout = httpx.Timeout(
+            _GETTY_BROWSER_TIMEOUT_SECONDS,
+            connect=_GETTY_BROWSER_CONNECT_TIMEOUT_SECONDS,
+        )
+        try:
+            with httpx.Client(timeout=timeout, trust_env=False, follow_redirects=False) as client:
+                resp = client.post(
+                    f"{base}/search",
+                    headers={
+                        "Authorization": f"Bearer {token}",
+                        "Content-Type": "application/json",
+                    },
+                    json={"url": search_url},
+                )
+        except httpx.HTTPError as exc:
+            raise RuntimeError(f"Getty browser service unavailable: {_sanitize_error_message(exc, token)}") from exc
+
+        body: object = None
+        try:
+            body = resp.json()
+        except Exception:
+            body = None
+
+        if resp.status_code == 403:
+            if isinstance(body, dict) and body.get("error") == "challenge":
+                _mark_getty_blocked(keys)
+                logger.warning(
+                    "Gallery: Getty browser service hit a bot check page; pausing Getty fetches for %dh",
+                    GETTY_BLOCK_PAUSE_SECONDS // 3600,
+                )
+                raise SourceBlocked("Getty answered with a bot check page")
+            raise RuntimeError(_format_browser_http_error(resp, body))
+
+        if resp.status_code != 200:
+            raise RuntimeError(_format_browser_http_error(resp, body))
+
+        if body is None:
+            raise RuntimeError("Getty browser service returned invalid JSON")
+
+        markdown = _browser_payload_to_markdown(body)
+        if getty_block(keys):
+            _clear_getty_block(keys)
+        return markdown
+    except Exception as exc:
+        error_message = _sanitize_error_message(exc, token)
+        raise
+    finally:
+        latency_ms = int((time.monotonic() - started) * 1000)
+        _log_fetch_event(context, keyword, niche, search_url, error_message, latency_ms)
 
 
 def _9router_fetch_markdown(
     search_url: str, context: str = "unknown", keyword: str | None = None, niche: str | None = None,
 ) -> str:
-    """Fetch a URL through 9Router web-fetch using the provider's default markdown format."""
+    """Fetch a URL as markdown through the configured Getty browser service (for
+    Getty URLs when gallery_getty_browser_url is set) or 9Router web-fetch."""
+    if _is_getty_url(search_url) and _getty_browser_configured():
+        return _getty_browser_fetch_markdown(
+            search_url, context=context, keyword=keyword, niche=niche,
+        )
     return _9router_fetch(search_url, context=context, keyword=keyword, niche=niche)
 
 
@@ -359,8 +544,9 @@ def _9router_fetch(
 
     from app.services.nine_router import get_nine_router_config
 
+    jina_keys = (GETTY_BLOCK_KEY, GETTY_PAUSE_KEY)
     is_getty = _is_getty_url(search_url)
-    if is_getty and getty_paused():
+    if is_getty and getty_paused(jina_keys):
         raise SourceBlocked("Getty is paused: it answers with a bot check page")
 
     settings = get_settings()
@@ -391,14 +577,14 @@ def _9router_fetch(
         text = (data.get("content") or {}).get("text", "") if isinstance(data, dict) else ""
         if is_getty:
             if _is_bot_check_page(text):
-                _mark_getty_blocked()
+                _mark_getty_blocked(jina_keys)
                 logger.warning(
                     "Gallery: Getty returned a bot check page; pausing Getty fetches for %dh",
                     GETTY_BLOCK_PAUSE_SECONDS // 3600,
                 )
                 raise SourceBlocked("Getty answered with a bot check page")
-            if getty_block():
-                _clear_getty_block()
+            if getty_block(jina_keys):
+                _clear_getty_block(jina_keys)
         return text
     except Exception as exc:
         error_message = str(exc)[:512]
@@ -423,6 +609,8 @@ def _collect_urls_for_phrase(
     seen_keys: set[str],
     pages: int,
     captured_dates: dict[str, date],
+    errors: list[Exception] | None = None,
+    deadline: float | None = None,
 ) -> list[str]:
     """Collect NEW candidate image URLs for one search phrase by fetching
     search-result pages (newest-first) through 9Router (jina-reader) and
@@ -448,11 +636,19 @@ def _collect_urls_for_phrase(
     consecutive_dupes = 0  # run of already-downloaded images (newest-first → older ahead)
 
     for page in range(1, pages + 1):
+        if deadline is not None and time.monotonic() >= deadline:
+            logger.warning(
+                "Gallery: collection time budget reached for %r before page %d (%d urls collected)",
+                phrase, page, len(collected),
+            )
+            break
         search_url = template.format(query=encoded, page=page)
         try:
             markdown = _9router_fetch_markdown(search_url, context="gallery", keyword=phrase)
         except Exception as exc:
             logger.warning("Gallery: 9Router fetch failed for %r page %d (%s)", phrase, page, exc)
+            if errors is not None:
+                errors.append(exc)
             break
 
         page_matches = list(_CAPTION_IMG_RE.finditer(markdown))
@@ -510,11 +706,18 @@ def _collect_urls_9router(
     max_pages: int | None = None,
     allow_topup: bool = True,
     search_hint: str | None = None,
+    errors: list[Exception] | None = None,
+    deadline: float | None = None,
 ) -> tuple[list[str], dict[str, date]]:
     """Collect NEW candidate image URLs for a keyword, trying the bare keyword
     (or keyword + search_hint) first and only spending extra web/fetch calls on the
     "{keyword} press" variant if the bare search didn't find enough — see _TOPUP_QUERY_SUFFIX.
     `allow_topup=False` skips that second call outright.
+
+    When the Getty host browser service is configured, enforces a 600s collection
+    budget, skips the press top-up after a first-phrase error, preserves partial
+    results from earlier pages, and re-raises genuine total failures rather than
+    masquerading as an empty result.
 
     Returns (urls, captured_dates) — captured_dates maps each URL's dedup key
     to its parsed Getty shot date where one was found (see
@@ -524,6 +727,10 @@ def _collect_urls_9router(
     pages = max_pages if max_pages and max_pages > 0 else settings.gallery_max_pages
     seen_keys: set[str] = set()  # shared across phrases this run
     captured_dates: dict[str, date] = {}
+    browser_mode = _getty_browser_configured()
+    local_errors: list[Exception] = errors if errors is not None else []
+    if deadline is None and browser_mode:
+        deadline = time.monotonic() + _COLLECTION_TIME_BUDGET_SECONDS
 
     hint = search_hint.strip() if search_hint else None
     if hint and hint.lower() not in keyword.lower():
@@ -531,15 +738,26 @@ def _collect_urls_9router(
     else:
         first_phrase = keyword
 
-    collected = _collect_urls_for_phrase(first_phrase, max_num, skip_urls, seen_keys, pages, captured_dates)
+    collected = _collect_urls_for_phrase(
+        first_phrase, max_num, skip_urls, seen_keys, pages, captured_dates,
+        errors=local_errors, deadline=deadline,
+    )
 
-    if allow_topup and len(collected) < max_num and _TOPUP_QUERY_SUFFIX:
+    skip_topup = browser_mode and bool(local_errors)
+    budget_ok = deadline is None or time.monotonic() < deadline
+    if allow_topup and len(collected) < max_num and _TOPUP_QUERY_SUFFIX and not skip_topup and budget_ok:
         topup_phrase = f"{first_phrase} {_TOPUP_QUERY_SUFFIX}"
         remaining = max_num - len(collected)
-        topup = _collect_urls_for_phrase(topup_phrase, remaining, skip_urls, seen_keys, pages, captured_dates)
+        topup = _collect_urls_for_phrase(
+            topup_phrase, remaining, skip_urls, seen_keys, pages, captured_dates,
+            errors=local_errors, deadline=deadline,
+        )
         if topup:
             logger.info("Gallery: keyword %r topped up with %d image(s) via %r", keyword, len(topup), topup_phrase)
         collected.extend(topup)
+
+    if browser_mode and not collected and local_errors:
+        raise local_errors[0]
 
     return collected, captured_dates
 
@@ -712,25 +930,32 @@ def _fetch_and_store(
     fetcher=None,
     vision_gate: bool = True,
 ) -> list[DownloadedImage]:
-    import time
-
     captured_dates = captured_dates or {}
     dest = Path(dest_dir)
     dest.mkdir(parents=True, exist_ok=True)
     min_w, min_h = min_size
+    browser_configured = fetcher is None and _getty_browser_configured()
 
     saved: list[DownloadedImage] = []
     seen_keys: set[str] = set()
     loop_start = time.monotonic()
+    last_getty_request_start: float | None = None
+
+    def _budget_exceeded(ts: float) -> bool:
+        if ts - loop_start <= _FETCH_LOOP_TIME_BUDGET_SECONDS:
+            return False
+        logger.warning(
+            "Gallery: hit %ds time budget for %r after %d/%d candidates (%d saved) — "
+            "stopping early, remaining URLs deferred to the next scheduled run",
+            _FETCH_LOOP_TIME_BUDGET_SECONDS, subject, len(seen_keys), len(urls), len(saved),
+        )
+        return True
+
     for url in urls:
         if len(saved) >= max_num:
             break
-        if time.monotonic() - loop_start > _FETCH_LOOP_TIME_BUDGET_SECONDS:
-            logger.warning(
-                "Gallery: hit %ds time budget for %r after %d/%d candidates (%d saved) — "
-                "stopping early, remaining URLs deferred to the next scheduled run",
-                _FETCH_LOOP_TIME_BUDGET_SECONDS, subject, len(seen_keys), len(urls), len(saved),
-            )
+        now = time.monotonic()
+        if _budget_exceeded(now):
             break
         # Dedup on the stable key (query stripped), but download via the full
         # signed URL — Getty rejects the bare URL with HTTP 400.
@@ -739,8 +964,31 @@ def _fetch_and_store(
             continue
         seen_keys.add(key)
 
+        is_paced_getty = browser_configured and _is_getty_url(url)
+        if is_paced_getty:
+            if last_getty_request_start is not None:
+                gap = _GETTY_CDN_MIN_INTERVAL_SECONDS - (now - last_getty_request_start)
+                if gap > 0:
+                    if _budget_exceeded(now + gap):
+                        break
+                    time.sleep(gap)
+                    now = time.monotonic()
+                    if _budget_exceeded(now):
+                        break
+            last_getty_request_start = now
+
         try:
-            content = fetcher(url) if fetcher is not None else httpx.get(url, headers={"User-Agent": _UA}, timeout=_FETCH_TIMEOUT, follow_redirects=True).content
+            if fetcher is not None:
+                content = fetcher(url)
+            else:
+                resp = httpx.get(url, headers={"User-Agent": _UA}, timeout=_FETCH_TIMEOUT, follow_redirects=True)
+                if is_paced_getty and resp.status_code in (403, 429):
+                    logger.warning(
+                        "Gallery: Getty CDN returned HTTP %d for %r after %d saved — stopping current Getty batch",
+                        resp.status_code, subject, len(saved),
+                    )
+                    break
+                content = resp.content
             img = Image.open(io.BytesIO(content))
             img.load()
         except Exception as exc:

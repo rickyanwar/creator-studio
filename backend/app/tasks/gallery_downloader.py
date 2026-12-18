@@ -356,31 +356,184 @@ def _evict_oldest_images(db, keyword: str, count: int) -> int:
     return len(rows)
 
 
+_BROWSER_SWEEP_MAX_PHOTOS = 12
+_BROWSER_SWEEP_MAX_KEYWORDS = 2
+_BROWSER_SWEEP_CLAIM_KEY = "gallery:download_sweep:browser"
+_BROWSER_SWEEP_CLAIM_TTL_SECONDS = 1500
+
+
+def _normalize_dt(dt: datetime | None) -> datetime:
+    if dt is None:
+        return datetime.min
+    if dt.tzinfo is not None:
+        return dt.astimezone(timezone.utc).replace(tzinfo=None)
+    return dt
+
+
+def _claim_browser_sweep() -> bool:
+    from app.services.image_downloader import _redis
+
+    r = _redis()
+    if r is None:
+        return True
+    try:
+        return bool(r.set(_BROWSER_SWEEP_CLAIM_KEY, "1", nx=True, ex=_BROWSER_SWEEP_CLAIM_TTL_SECONDS))
+    except Exception as exc:
+        logger.debug("Gallery: browser sweep claim unavailable (%s) — continuing", exc)
+        return True
+
+
+def _release_browser_sweep() -> None:
+    from app.services.image_downloader import _redis
+
+    r = _redis()
+    if r is None:
+        return
+    try:
+        r.delete(_BROWSER_SWEEP_CLAIM_KEY)
+    except Exception:
+        pass
+
+
+def _run_legacy_sweep(db, keywords, now: datetime, today, mention_cutoff: datetime) -> None:
+    for kw in keywords:
+        in_event_window = _in_event_window(kw, today)
+        interval_hours = _interval_hours_for(kw, today, now)
+        if kw.last_downloaded_at and now - _normalize_dt(kw.last_downloaded_at) < timedelta(hours=interval_hours):
+            continue
+
+        fresh_count, usage_target, active_count = _fresh_supply_status(db, kw.keyword)
+        mentioned = _recently_mentioned(db, kw.keyword, mention_cutoff)
+        active_tier = mentioned or in_event_window
+        tier_label = "event window" if in_event_window else ("newsworthy" if mentioned else "quiet")
+
+        if active_tier:
+            if active_count >= _ACTIVE_KEYWORD_CEILING:
+                if not in_event_window:
+                    logger.debug(
+                        "Gallery: keyword %r (%s) already at its ceiling (%d/%d) — skipping",
+                        kw.keyword, tier_label, active_count, _ACTIVE_KEYWORD_CEILING,
+                    )
+                    continue
+                evicted = _evict_oldest_images(db, kw.keyword, _EVENT_WINDOW_EVICTION_BATCH)
+                if not evicted:
+                    continue
+                active_count -= evicted
+                logger.info(
+                    "Gallery: keyword %r at its ceiling during event window — evicted %d oldest photo(s) to make room",
+                    kw.keyword, evicted,
+                )
+            needed = _ACTIVE_KEYWORD_CEILING - active_count
+        else:
+            if active_count >= _QUIET_KEYWORD_CEILING:
+                logger.debug("Gallery: keyword %r (quiet) at its ceiling (%d/%d) — skipping", kw.keyword, active_count, _QUIET_KEYWORD_CEILING)
+                continue
+            if fresh_count >= usage_target:
+                logger.debug(
+                    "Gallery: keyword %r (quiet) has enough fresh supply for its usage (%d fresh >= target %d) — skipping",
+                    kw.keyword, fresh_count, usage_target,
+                )
+                continue
+            needed = min(usage_target - fresh_count, _QUIET_KEYWORD_CEILING - active_count)
+
+        allow_topup = active_tier and not in_event_window
+        download_keyword.delay(kw.id, max_num=needed, allow_topup=allow_topup)
+        logger.info(
+            "Gallery: dispatched keyword %d (%s, %s) — active=%d, fresh=%d/target=%d, requesting %d",
+            kw.id, kw.keyword, tier_label, active_count, fresh_count, usage_target, needed,
+        )
+
+
+def _run_browser_demand_sweep(db, keywords, now: datetime, today, mention_cutoff: datetime) -> int:
+    candidates = []
+    for kw in keywords:
+        in_event_window = _in_event_window(kw, today)
+        interval_hours = _interval_hours_for(kw, today, now)
+        if kw.last_downloaded_at and now - _normalize_dt(kw.last_downloaded_at) < timedelta(hours=interval_hours):
+            continue
+
+        fresh_count, usage_target, active_count = _fresh_supply_status(db, kw.keyword)
+        mentioned = _recently_mentioned(db, kw.keyword, mention_cutoff)
+        active_tier = mentioned or in_event_window
+        ceiling = _ACTIVE_KEYWORD_CEILING if active_tier else _QUIET_KEYWORD_CEILING
+
+        if in_event_window:
+            needed = min(max(0, ceiling - active_count), _BROWSER_SWEEP_MAX_PHOTOS)
+        else:
+            if active_count >= ceiling:
+                logger.debug(
+                    "Gallery: keyword %r (%s) already at its ceiling (%d/%d) — skipping",
+                    kw.keyword, "newsworthy" if mentioned else "quiet", active_count, ceiling,
+                )
+                continue
+            if fresh_count >= usage_target:
+                logger.debug(
+                    "Gallery: keyword %r (%s) has enough fresh supply (%d fresh >= target %d) — skipping",
+                    kw.keyword, "newsworthy" if mentioned else "quiet", fresh_count, usage_target,
+                )
+                continue
+            needed = min(max(0, usage_target - fresh_count), ceiling - active_count, _BROWSER_SWEEP_MAX_PHOTOS)
+            if needed <= 0:
+                continue
+
+        candidates.append((kw, in_event_window, mentioned, active_count, fresh_count, usage_target, ceiling, needed))
+
+    candidates.sort(
+        key=lambda item: (
+            not item[1],  # event-window keywords first
+            item[0].last_downloaded_at is not None,  # None oldest
+            _normalize_dt(item[0].last_downloaded_at),
+            item[0].id,
+        )
+    )
+
+    dispatched = 0
+    for kw, in_event_window, mentioned, active_count, fresh_count, usage_target, ceiling, needed in candidates:
+        if dispatched >= _BROWSER_SWEEP_MAX_KEYWORDS:
+            break
+        tier_label = "event window" if in_event_window else ("newsworthy" if mentioned else "quiet")
+        if in_event_window and active_count >= ceiling:
+            evicted = _evict_oldest_images(db, kw.keyword, min(_EVENT_WINDOW_EVICTION_BATCH, _BROWSER_SWEEP_MAX_PHOTOS))
+            if not evicted:
+                continue
+            active_count -= evicted
+            needed = min(ceiling - active_count, _BROWSER_SWEEP_MAX_PHOTOS)
+            logger.info(
+                "Gallery: keyword %r at its ceiling during event window — evicted %d oldest photo(s) to make room",
+                kw.keyword, evicted,
+            )
+        if needed <= 0:
+            continue
+
+        download_keyword.delay(kw.id, max_num=needed, allow_topup=False)
+        dispatched += 1
+        logger.info(
+            "Gallery: dispatched keyword %d (%s, %s) — active=%d, fresh=%d/target=%d, requesting %d",
+            kw.id, kw.keyword, tier_label, active_count, fresh_count, usage_target, needed,
+        )
+    return dispatched
+
+
 @celery_app.task(name="app.tasks.gallery_downloader.download_all_keywords")
 def download_all_keywords():
-    """Dispatch a download for every active keyword whose daily interval
-    elapsed and that's below its tier's ceiling — actively-newsworthy
-    keywords (mentioned in a recently scraped article) grow toward
-    _ACTIVE_KEYWORD_CEILING regardless of past pick rate; quiet ones stop
-    once their own cooldown-fresh pool already covers their actual usage
-    (_fresh_supply_status), capped at the much smaller
-    _QUIET_KEYWORD_CEILING. Both exist purely to avoid spending paid
-    web/fetch calls where they won't help.
+    """Dispatch downloads for active keywords whose interval elapsed.
 
-    A keyword AT its ceiling during its own event window gets its oldest
-    stock evicted to make room instead of being skipped (see
-    _evict_oldest_images) — the ceiling is a stock-size target, not a
-    lifetime cap, and freshness matters most exactly when a keyword is in
-    its event window.
+    When the Getty host browser service is configured, uses the demand-limited
+    schedule: outside event windows skips keywords with fresh_count >= usage_target
+    even if recently mentioned and caps needed to max(0, usage_target - fresh_count)
+    within quiet/active ceilings; inside event windows allows new-photo top-up
+    even when the fresh pool is sufficient (keeping favorite/reviewed eviction
+    protections); caps each 30-min sweep to 12 requested photos per keyword and
+    2 dispatched keywords (sorted event-first, oldest last_downloaded_at with None
+    first, then id) with extra press top-up disabled. Blank config keeps legacy
+    behavior. Explicit manual "Download Now" (download_keyword.delay) is unaffected.
 
-    Skips entirely while Settings.gallery_scraping_paused is set — a global
-    kill switch for the scheduled sweep. Doesn't affect an explicit
-    "Download Now" (download_keyword.delay called directly from the API) —
-    that always runs regardless of these budget checks."""
+    Skips entirely while Settings.gallery_scraping_paused is set."""
     db = SessionLocal()
     try:
         from app.models.gallery import GalleryKeyword
         from app.models.settings import Settings
+        from app.services.image_downloader import _getty_browser_configured
 
         row = db.query(Settings).filter_by(id=1).first()
         if row and row.gallery_scraping_paused:
@@ -390,66 +543,23 @@ def download_all_keywords():
         now = datetime.now(timezone.utc).replace(tzinfo=None)
         today = datetime.now(_WIB).date()
         mention_cutoff = now - timedelta(days=_MENTION_LOOKBACK_DAYS)
-        keywords = db.query(GalleryKeyword).filter(GalleryKeyword.is_active == True).all()
 
-        for kw in keywords:
-            in_event_window = _in_event_window(kw, today)
-            interval_hours = _interval_hours_for(kw, today, now)
-            if kw.last_downloaded_at and now - kw.last_downloaded_at < timedelta(hours=interval_hours):
-                continue
+        if not _getty_browser_configured():
+            keywords = db.query(GalleryKeyword).filter(GalleryKeyword.is_active == True).all()
+            _run_legacy_sweep(db, keywords, now, today, mention_cutoff)
+            return
 
-            fresh_count, usage_target, active_count = _fresh_supply_status(db, kw.keyword)
-            mentioned = _recently_mentioned(db, kw.keyword, mention_cutoff)
-            active_tier = mentioned or in_event_window
-            tier_label = "event window" if in_event_window else ("newsworthy" if mentioned else "quiet")
+        if not _claim_browser_sweep():
+            logger.info("Gallery: browser sweep already claimed — skipping duplicate sweep")
+            return
 
-            if active_tier:
-                if active_count >= _ACTIVE_KEYWORD_CEILING:
-                    if not in_event_window:
-                        logger.debug(
-                            "Gallery: keyword %r (%s) already at its ceiling (%d/%d) — skipping",
-                            kw.keyword, tier_label, active_count, _ACTIVE_KEYWORD_CEILING,
-                        )
-                        continue
-                    # At its ceiling DURING its own event window — the one
-                    # time a frozen lifetime cap actively works against the
-                    # goal instead of for it (see _EVENT_WINDOW_EVICTION_BATCH).
-                    # Evict the oldest stock to make room for this weekend's
-                    # fresh photos rather than skip the keyword entirely.
-                    evicted = _evict_oldest_images(db, kw.keyword, _EVENT_WINDOW_EVICTION_BATCH)
-                    if not evicted:
-                        continue  # nothing to evict (shouldn't happen at cap, but be safe)
-                    active_count -= evicted
-                    logger.info(
-                        "Gallery: keyword %r at its ceiling during event window — evicted %d oldest photo(s) to make room",
-                        kw.keyword, evicted,
-                    )
-                needed = _ACTIVE_KEYWORD_CEILING - active_count
-            else:
-                if active_count >= _QUIET_KEYWORD_CEILING:
-                    logger.debug("Gallery: keyword %r (quiet) at its ceiling (%d/%d) — skipping", kw.keyword, active_count, _QUIET_KEYWORD_CEILING)
-                    continue
-                if fresh_count >= usage_target:
-                    logger.debug(
-                        "Gallery: keyword %r (quiet) has enough fresh supply for its usage (%d fresh >= target %d) — skipping",
-                        kw.keyword, fresh_count, usage_target,
-                    )
-                    continue
-                needed = min(usage_target - fresh_count, _QUIET_KEYWORD_CEILING - active_count)
-
-            # No point spending the "{keyword} press" top-up call inside the
-            # event window itself — Getty is actively flooding the bare name
-            # with press/practice/race coverage that day, so the plain
-            # search alone already saturates max_num. Top-up still earns its
-            # keep for a keyword that's merely "newsworthy" (mentioned in an
-            # article, but not currently in its own event window), where the
-            # bare name search is more likely to run dry before max_num.
-            allow_topup = active_tier and not in_event_window
-            download_keyword.delay(kw.id, max_num=needed, allow_topup=allow_topup)
-            logger.info(
-                "Gallery: dispatched keyword %d (%s, %s) — active=%d, fresh=%d/target=%d, requesting %d",
-                kw.id, kw.keyword, tier_label, active_count, fresh_count, usage_target, needed,
-            )
+        dispatched = 0
+        try:
+            keywords = db.query(GalleryKeyword).filter(GalleryKeyword.is_active == True).all()
+            dispatched = _run_browser_demand_sweep(db, keywords, now, today, mention_cutoff)
+        finally:
+            if dispatched == 0:
+                _release_browser_sweep()
     finally:
         db.close()
 

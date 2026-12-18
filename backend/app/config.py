@@ -81,7 +81,14 @@ class Settings(BaseSettings):
     # largest general-purpose text model.
     groq_model: str = "openai/gpt-oss-120b"
 
-    # ── Gallery image fetch (via 9Router web-fetch) ──
+    # ── Gallery image fetch (via 9Router web-fetch or host Getty browser) ──
+    # Optional private host service (e.g. http://172.17.0.1:8118) for Getty
+    # search/detail pages when jina-reader is blocked. Uses local non-proxied
+    # HTTP (180s read / 5s connect, trust_env=False) and enables demand-limited
+    # scheduled sweeps + 2s Getty CDN download pacing. Leave blank for legacy
+    # 9Router/jina-reader fetches.
+    gallery_getty_browser_url: str = ""
+    gallery_getty_browser_token: str = ""
     # jina-reader gets past bot-walls that block plain HTTP. The template's
     # {query} is URL-encoded from the keyword; {page} is 1-based.
     gallery_fetch_provider: str = "jina-reader"
