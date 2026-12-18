@@ -155,8 +155,8 @@ export function FacebookTab({
             <p className="text-[11px] text-text2">
               Renders on the News/Quote/Discussion Templates set in the Global tab (Design Templates) — no
               separate template setting for FB photo recreate. Captions use the IG Repost caption settings, without the
-              &quot;via @source&quot; attribution line. Set Minimum Likes on any source card below to filter and rank
-              newly collected eligible photos by verified Likes.
+              &quot;via @source&quot; attribution line. Set Minimum Reactions on any source card below to filter and rank
+              newly collected eligible photos by their total reactions.
             </p>
 
             {/* Curated source pages */}

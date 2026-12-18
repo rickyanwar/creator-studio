@@ -20,9 +20,10 @@ reaches the design.
 When a source's ``minimum_likes`` is ``None``, candidates are evaluated in
 grid discovery order with no engagement fetch. When ``minimum_likes`` is
 configured, ``_topup_queue`` reads public post engagement for at most
-``_TOPUP_BATCH`` candidates, keeps only verified ``likes >= minimum_likes``
-(missing or below-threshold photos are never downloaded or marked seen),
-sorts descending by exact likes (preserving discovery order on ties), and
+``_TOPUP_BATCH`` candidates, keeps only photos whose total reactions (exact
+Like count when the total is unreadable) reach ``minimum_likes`` (missing or
+below-threshold photos are never downloaded or marked seen), sorts them
+descending by that count (preserving discovery order on ties), and
 stages ideas in that priority order with their engagement counters.
 """
 
@@ -75,6 +76,17 @@ def _target_by_now(quota: int, now_wib_hour: float) -> int:
     frac = (now_wib_hour - _WINDOW_START_HOUR) / (_WINDOW_END_HOUR - _WINDOW_START_HOUR)
     import math
     return min(quota, math.ceil(quota * frac + 0.0001) if frac > 0 else 1)
+
+
+def _engagement_count(engagement) -> int | None:
+    """Count compared with a source's ``minimum_likes``: every reaction
+    (owner 2026-12-18), the same total Facebook shows under the photo. When
+    the total is unreadable the exact Like count stands in; it can never be
+    larger than the total, so it never lets a photo through too early."""
+    for value in (getattr(engagement, "reactions", None), getattr(engagement, "likes", None)):
+        if isinstance(value, int) and not isinstance(value, bool):
+            return value
+    return None
 
 
 def _topup_queue(db, fanpage) -> int:
@@ -161,13 +173,13 @@ def _topup_queue(db, fanpage) -> int:
                 continue
             if engagement is None:
                 continue
-            likes = getattr(engagement, "likes", None)
-            if likes is None or isinstance(likes, bool) or likes < minimum_likes:
+            count = _engagement_count(engagement)
+            if count is None or count < minimum_likes:
                 continue
-            eligible.append((candidate, engagement, idx))
+            eligible.append((candidate, engagement, idx, count))
 
-        eligible.sort(key=lambda item: (-item[1].likes, item[2]))
-        for candidate, engagement, _ in eligible:
+        eligible.sort(key=lambda item: (-item[3], item[2]))
+        for candidate, engagement, _, _ in eligible:
             if pending_count >= _MIN_QUEUE_SIZE:
                 break
             try:

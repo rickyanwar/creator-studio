@@ -216,7 +216,7 @@ def test_ties_and_exact_threshold_all_fit_in_empty_queue(db, monkeypatch):
     assert built == ["20", "30", "10"]
 
 
-def test_unknown_below_and_reactions_only_never_download_or_mark_seen_and_source_rotates(
+def test_unknown_and_below_threshold_never_download_or_mark_seen_and_source_rotates(
     db, tmp_path, monkeypatch,
 ):
     fp = TargetFanpage(id=1, name="Brand", mode2_gallery_niches=[], facebook_photo_topic_filter=None, is_active=True)
@@ -253,9 +253,9 @@ def test_unknown_below_and_reactions_only_never_download_or_mark_seen_and_source
         if fbid == "1":
             raise RuntimeError("transient provider error")
         if fbid == "2":
-            return _eng("2", None, comments=40, reactions=5000)  # high reactions, unknown likes -> reject
+            return _eng("2", None, comments=40, reactions=None)  # no readable count -> reject
         if fbid == "3":
-            return _eng("3", 80, comments=20, reactions=5000)    # high reactions, likes < 100 -> reject
+            return _eng("3", 60, comments=20, reactions=90)      # 90 reactions < 100 -> reject
         if fbid == "4":
             return None                                          # unknown engagement -> reject
         if fbid == "5":
@@ -529,3 +529,33 @@ def test_celery_route_and_beat_cadence():
 
     assert facebook_photo.generate_facebook_photo_content.soft_time_limit == 1500
     assert facebook_photo.generate_facebook_photo_content.time_limit == 1620
+
+
+def test_threshold_counts_every_reaction_and_falls_back_to_likes(db, monkeypatch):
+    """Owner 2026-12-18: minimum_likes is compared with every reaction, the
+    total Facebook shows under the photo (901 Likes + other reactions = 1192
+    passes 1000). An unreadable total falls back to the exact Like count."""
+    fp = TargetFanpage(id=1, name="Brand", mode2_gallery_niches=[], facebook_photo_topic_filter=None, is_active=True)
+    db.add(fp)
+    db.add(FacebookPhotoSource(id=1, fanpage_id=1, page_url="sportskeeda", is_active=True, minimum_likes=1000))
+    db.commit()
+
+    engagements = {
+        "1": _eng("1", 901, reactions=1192),                                  # passes on reactions
+        "2": _eng("2", 999, reactions=999),                                   # below
+        "3": FacebookPhotoEngagement(post_url="u3", likes=1500, comments=1, reactions=None),  # total unreadable -> likes
+        "4": FacebookPhotoEngagement(post_url="u4", likes=None, comments=1, reactions=2000),  # likes unreadable -> reactions
+    }
+    monkeypatch.setattr(source_svc, "fetch_photo_candidates", lambda *a, **k: [_candidate(f) for f in "1234"])
+    monkeypatch.setattr(engagement_svc, "fetch_photo_engagement", lambda url, fbid: engagements[fbid])
+    built = []
+
+    def fake_build(db_, fanpage, candidate, source_id, engagement=None):
+        built.append(candidate.fbid)
+        return object()
+
+    monkeypatch.setattr(source_svc, "build_idea_from_candidate", fake_build)
+
+    assert facebook_photo._topup_queue(db, fp) == 3
+    # Sorted by the compared count: 2000, 1500, 1192.
+    assert built == ["4", "3", "1"]

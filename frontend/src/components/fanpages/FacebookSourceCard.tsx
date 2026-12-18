@@ -21,7 +21,7 @@ function parseMinimumLikesInput(
   }
   const parsed = Number(trimmed);
   if (!Number.isSafeInteger(parsed) || parsed < 1 || parsed > MAX_MINIMUM_LIKES) {
-    return { valid: false, error: "Minimum Likes must be between 1 and 10,000,000." };
+    return { valid: false, error: "Minimum Reactions must be between 1 and 10,000,000." };
   }
   return { valid: true, value: parsed };
 }
@@ -155,7 +155,7 @@ export function FacebookSourceCard({ source, fanpageId, onToggle, onRemove, onSa
       latestSourceRef.current = merged;
       onSavedRef.current(merged);
     } catch (err: unknown) {
-      setMinLikesError(extractErrorMessage(err, "Failed to update Minimum Likes"));
+      setMinLikesError(extractErrorMessage(err, "Failed to update Minimum Reactions"));
     } finally {
       setMinLikesSaving(false);
     }
@@ -277,10 +277,10 @@ export function FacebookSourceCard({ source, fanpageId, onToggle, onRemove, onSa
           <div className="flex items-center gap-1.5">
             <Icon icon="solar:heart-bold-duotone" width={13} className="text-text2" aria-hidden="true" />
             <label htmlFor={`${id}-min-likes`} className="text-[11px] font-medium text-text2 uppercase tracking-wide">
-              Minimum Likes
+              Minimum Reactions
             </label>
             {minLikesSaving && (
-              <Icon icon="svg-spinners:ring-resize" width={11} className="text-pri" aria-label="Saving Minimum Likes" role="status" />
+              <Icon icon="svg-spinners:ring-resize" width={11} className="text-pri" aria-label="Saving Minimum Reactions" role="status" />
             )}
           </div>
           {minLikesSaving ? (
@@ -331,7 +331,7 @@ export function FacebookSourceCard({ source, fanpageId, onToggle, onRemove, onSa
           </p>
         )}
         <p id={`${id}-min-likes-help`} className="text-[10px] text-text2">
-          Ranks new eligible photos by Likes (1–10,000,000). Leave blank to turn off.
+          Counts every reaction, the total Facebook shows under the photo. Ranks new eligible photos by it (1–10,000,000). Leave blank to turn off.
         </p>
       </div>
       <p className="text-[10px] text-text2">Captions are written by AI from the text in the photo (Facebook hides post captions without login).</p>
