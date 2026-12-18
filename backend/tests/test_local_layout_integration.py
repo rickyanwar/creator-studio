@@ -1414,7 +1414,7 @@ def test_session_clean_not_dirty_or_in_tx_during_vision_and_layout(storage, monk
                 ("sp_verify", False, False), ("sp_roles", False, False), ("sp_vehicle", False, False), ("sp_run", False, False)
             ]
 
-        # 4. With method OFF, commit behaviour stays unchanged (no extra commits in compose_pro_poster)
+        # 4. With method OFF, the only commit records the use of the photo, after the poster is finished
         with SessionStrict() as raw:
             raw.query(Settings).first().local_layout_enabled = False
             raw.commit()
@@ -1429,8 +1429,12 @@ def test_session_clean_not_dirty_or_in_tx_during_vision_and_layout(storage, monk
                  patch("app.services.pro_poster.art_direction.direct", return_value=legacy_dir), \
                  patch("app.services.pro_poster.pipeline.generate_ex", return_value=GenerationResult(_png_bytes((220, 220, 10)), "gptcli", {}, None)), \
                  patch("app.services.pro_poster.qa.check_safety", return_value=QAResult(passed=True)):
+                raw.add(GalleryImage(id=1, keyword="max verstappen", extra_keywords="[]", source_image_url="u1", local_path=hero_path,
+                                     public_url="u1", width=1080, height=1350, source_engine="manual"))
+                raw.commit()
                 compose_pro_poster(dbl, fp, job, art)
-            assert dbl.commits == 0
+            assert dbl.commits == 1
+            assert raw.get(GalleryImage, 1).last_used_at is not None
         engine.dispose()
 
 

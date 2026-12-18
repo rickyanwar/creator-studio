@@ -396,7 +396,7 @@ def _post_generate_codex(
 ) -> GptcliTextResponse:
     cfg = get_nine_router_config()
     if not cfg.base_url or not cfg.api_key:
-        raise PolishUnavailable("codex_unavailable", "9Router is not configured")
+        raise PolishUnavailable("codex_unavailable", "Router is not configured")
 
     from app.database import SessionLocal
     from app.services.codex_budget import codex_resting
@@ -591,7 +591,7 @@ def polish_clips(clips: list[dict], *, template, niche: str | None, config: Poli
                  narration_engine: str = "flow") -> PolishResult:
     """Rewrite clip prompts through ChatGPT CLI and Codex."""
     if config is None:
-        raise PolishUnavailable("not_configured", "Configure ChatGPT CLI or 9Router Codex")
+        raise PolishUnavailable("not_configured", "Configure ChatGPT CLI or Router Codex")
     names_allowed = bool(template.raw.get("real_names_allowed"))
 
     total_seconds = 0.0

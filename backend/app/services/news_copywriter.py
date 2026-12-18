@@ -702,7 +702,7 @@ def _generate_with_fallback(
             _log_ai_copy_event(
                 context=context, fanpage_id=fanpage_id, article_id=article_id,
                 outcome="recovered", models_tried=models_tried, final_provider=provider,
-                error_message=f"9Router exhausted, last error: {last_error}",
+                error_message=f"Router exhausted, last error: {last_error}",
                 latency_ms=_elapsed_ms(),
             )
             return result, provider

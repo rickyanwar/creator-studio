@@ -21,6 +21,7 @@ import { ProPosterSettingsCard } from "@/components/settings/ProPosterSettingsCa
 import { LocalLayoutSettingsCard } from "@/components/settings/LocalLayoutSettingsCard";
 import { F1DriversSettings } from "@/components/settings/F1DriversSettings";
 import { DevicesSettingsCard } from "@/components/settings/DevicesSettingsCard";
+import { GalleryAccessCard } from "@/components/settings/GalleryAccessCard";
 import type { AppSettings } from "@/lib/types";
 
 const fetcher = () => getSettings().then((r) => r.data as AppSettings);
@@ -46,7 +47,7 @@ const TABS: NavItem[] = [
     id: "ai",
     label: "AI models",
     title: "AI models",
-    desc: "All AI goes through 9Router. Only models listed on its /v1/models can be picked.",
+    desc: "All AI goes through Router. Only models listed on its /v1/models can be picked.",
   },
   {
     id: "image",
@@ -425,6 +426,9 @@ export default function SettingsPage() {
               {/* Hermes API Tokens */}
               <HermesTokensCard />
 
+              {/* Gallery Access (reviewer accounts) */}
+              <GalleryAccessCard />
+
               <SaveButton />
             </div>
           )}
@@ -443,7 +447,7 @@ export default function SettingsPage() {
                   Use the secondary ChatGPT account first
                 </label>
                 <p className="text-xs text-text2">
-                  Mode 2 reuses one conversation per brand niche. 9Router handles brands without a
+                  Mode 2 reuses one conversation per brand niche. Router handles brands without a
                   single configured niche and requests the secondary service cannot complete.
                 </p>
                 <div className="grid gap-3 md:grid-cols-2">
@@ -480,7 +484,7 @@ export default function SettingsPage() {
               {/* 9Router Card */}
               <section className="bg-surface border border-line rounded-[14px] p-5 flex flex-col gap-3.5">
                 <div className="flex flex-wrap items-center justify-between gap-2.5">
-                  <h3 className="text-base font-semibold text-text">9Router (Primary AI)</h3>
+                  <h3 className="text-base font-semibold text-text">Router (Primary AI)</h3>
                   {settings?.has_nine_router_key ? (
                     <span className="px-2.5 py-0.5 rounded-full text-xs font-semibold bg-pri-soft text-pri-text">
                       Reachable
@@ -493,7 +497,7 @@ export default function SettingsPage() {
                 </div>
 
                 <p className="text-[13px] leading-relaxed text-text2">
-                  Captions &amp; news copy route through 9Router first, then fall back to Gemini→Groq. Overrides NINE_ROUTER_* env vars.
+                  Captions &amp; news copy route through Router first, then fall back to Gemini→Groq. Overrides NINE_ROUTER_* env vars.
                 </p>
 
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
@@ -501,7 +505,7 @@ export default function SettingsPage() {
                     Base URL
                     <input
                       className="h-10 px-3 rounded-[10px] border border-line bg-surface text-text text-sm font-normal"
-                      placeholder="http://your-9router-host:20128/v1"
+                      placeholder="http://your-router-host:20128/v1"
                       value={(form.nine_router_base_url as string) ?? ""}
                       onChange={(e) => set("nine_router_base_url", e.target.value)}
                     />

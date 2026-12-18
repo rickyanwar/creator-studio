@@ -23,12 +23,16 @@ import {
   deleteGalleryImage,
   updateGalleryImageKeywords,
   updateGalleryImageLabels,
+  setGalleryImageFavorite,
   getSettings,
   updateSettings,
 } from "@/lib/api";
+import type { GalleryImage, GalleryImagePage } from "@/lib/types";
 import ConfirmDialog from "@/components/ui/ConfirmDialog";
 import PromptDialog from "@/components/ui/PromptDialog";
 import Toast, { type ToastData } from "@/components/ui/Toast";
+import { FavoriteButton } from "@/components/gallery/FavoriteButton";
+import { DeletedByReviewersView } from "@/components/gallery/DeletedByReviewersView";
 
 type Keyword = {
   id: number;
@@ -45,21 +49,6 @@ type Keyword = {
   last_download_error: string | null;
   image_count: number;
   next_event_date: string | null;
-};
-
-type GalleryImage = {
-  id: number;
-  keyword: string;
-  extra_keywords: string[];
-  source_image_url: string;
-  public_url: string;
-  width: number;
-  height: number;
-  source_engine: string;
-  is_used: boolean;
-  downloaded_at: string | null;
-  attributes: Record<string, any>;
-  labeled_at: string | null;
 };
 
 type FilterCandidate = { id: number; public_url: string; keyword: string; confidence: number };
@@ -121,6 +110,8 @@ export default function GalleryPage() {
   const [labelPeopleFilter, setLabelPeopleFilter] = useState<string>("any");
   const [labelShotFilter, setLabelShotFilter] = useState<string>("any");
   const [hideArchival, setHideArchival] = useState<boolean>(false);
+  const [favoritesOnly, setFavoritesOnly] = useState<boolean>(false);
+  const [viewMode, setViewMode] = useState<"active" | "deleted">("active");
 
   // Add photos menu dropdown
   const [showAddMenu, setShowAddMenu] = useState<boolean>(false);
@@ -138,26 +129,26 @@ export default function GalleryPage() {
 
   // ── Infinite scroll (offset pagination) ──
   const PAGE_SIZE = 60;
-  type ImagePage = { total: number; images: GalleryImage[] };
   const {
     data: pages,
     size,
     setSize,
     mutate: mutateImages,
     isValidating,
-  } = useSWRInfinite<ImagePage>(
-    (index, prev: ImagePage | null) => {
+  } = useSWRInfinite<GalleryImagePage>(
+    (index, prev: GalleryImagePage | null) => {
       if (prev && prev.images.length < PAGE_SIZE) return null;
-      return ["gallery-images", filterKeyword, filterNiche, imageSearchDebounced, index] as const;
+      return ["gallery-images", filterKeyword, filterNiche, imageSearchDebounced, favoritesOnly, index] as const;
     },
-    ([, kw, nc, s, index]) =>
+    ([, kw, nc, s, fav, index]) =>
       listGalleryImages({
         keyword: (kw as string) || undefined,
         niche: (nc as string) || undefined,
         search: (s as string) || undefined,
+        favorite: fav ? true : undefined,
         limit: PAGE_SIZE,
         offset: (index as number) * PAGE_SIZE,
-      }).then((r) => r.data as ImagePage),
+      }).then((r) => r.data as GalleryImagePage),
     { revalidateFirstPage: false }
   );
 
@@ -167,10 +158,10 @@ export default function GalleryPage() {
   const reachedEnd = !!lastPage && lastPage.images.length < PAGE_SIZE;
   const loadingMore = isValidating;
 
-  // Reset to first page whenever the keyword/niche/search filter changes
+  // Reset to first page whenever the keyword/niche/search/favorites filter changes
   useEffect(() => {
     setSize(1);
-  }, [filterKeyword, filterNiche, imageSearchDebounced, setSize]);
+  }, [filterKeyword, filterNiche, imageSearchDebounced, favoritesOnly, setSize]);
 
   // Client-side filtering by attributes (people count, shot, archival)
   const images = rawImages.filter((img) => {
@@ -551,6 +542,35 @@ export default function GalleryPage() {
     }
   }
 
+  async function handleToggleFavorite(img: GalleryImage) {
+    const nextFav = !img.is_favorite;
+    await mutateImages(
+      (current) =>
+        current?.map((page) => ({
+          ...page,
+          images: page.images.map((item) =>
+            item.id === img.id ? { ...item, is_favorite: nextFav } : item
+          ),
+        })),
+      false
+    );
+    try {
+      await setGalleryImageFavorite(img.id, nextFav);
+    } catch {
+      await mutateImages(
+        (current) =>
+          current?.map((page) => ({
+            ...page,
+            images: page.images.map((item) =>
+              item.id === img.id ? { ...item, is_favorite: !nextFav } : item
+            ),
+          })),
+        false
+      );
+      notify("Could not update favorite. Please try again.", "error");
+    }
+  }
+
   function openTagDialog(img: GalleryImage) {
     setTagInput("");
     setTagTarget(img);
@@ -755,6 +775,40 @@ export default function GalleryPage() {
         </div>
       </div>
 
+      {/* ── View Switcher: Active photos / Deleted by reviewers ── */}
+      <div
+        role="tablist"
+        aria-label="Gallery view"
+        className="inline-flex items-center gap-1 p-1 rounded-xl bg-surface2 border border-line"
+      >
+        <button
+          type="button"
+          role="tab"
+          aria-selected={viewMode === "active"}
+          onClick={() => setViewMode("active")}
+          className={`h-8 px-3 rounded-lg text-xs font-semibold transition-colors cursor-pointer ${
+            viewMode === "active"
+              ? "bg-surface text-text shadow-sm"
+              : "text-text2 hover:text-text"
+          }`}
+        >
+          Active photos
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={viewMode === "deleted"}
+          onClick={() => setViewMode("deleted")}
+          className={`h-8 px-3 rounded-lg text-xs font-semibold transition-colors cursor-pointer ${
+            viewMode === "deleted"
+              ? "bg-surface text-text shadow-sm"
+              : "text-text2 hover:text-text"
+          }`}
+        >
+          Deleted by reviewers
+        </button>
+      </div>
+
       {/* ── 2. Collapsible Keywords Panel ── */}
       {keywordsExpanded && (
         <section className="bg-surface border border-line rounded-[14px] p-5 space-y-3.5">
@@ -864,7 +918,7 @@ export default function GalleryPage() {
                     value={form.source_engine}
                     onChange={(e) => setField("source_engine", e.target.value)}
                   >
-                    <option value="9router">9Router (web-fetch)</option>
+                    <option value="9router">Router (web-fetch)</option>
                     <option value="bing">Bing (legacy)</option>
                     <option value="google">Google (legacy)</option>
                   </select>
@@ -1027,7 +1081,16 @@ export default function GalleryPage() {
         </section>
       )}
 
-      {/* ── 3. Main Content: Left Filters Aside + Right Photos Section ── */}
+      {/* ── 3. Main Content: Deleted view OR Left Filters Aside + Right Photos Section ── */}
+      {viewMode === "deleted" ? (
+        <DeletedByReviewersView
+          onRestored={() => {
+            void mutateImages();
+            void mutateKeywords();
+          }}
+          onNotify={notify}
+        />
+      ) : (
       <div className="flex flex-col md:flex-row gap-5 items-start">
         {/* Left Sidebar Filters */}
         <aside
@@ -1158,6 +1221,15 @@ export default function GalleryPage() {
               />
               <span>Hide archival photos</span>
             </label>
+            <label className="flex items-center gap-2 text-[13px] text-text cursor-pointer pt-0.5">
+              <input
+                type="checkbox"
+                checked={favoritesOnly}
+                onChange={(e) => setFavoritesOnly(e.target.checked)}
+                className="w-4 h-4 rounded accent-pri border-line"
+              />
+              <span>Favorites only</span>
+            </label>
           </div>
 
           {/* Auto-download status */}
@@ -1205,6 +1277,19 @@ export default function GalleryPage() {
                   return (
                     <div key={img.id} className="flex flex-col gap-1.5 group">
                       <div className="relative aspect-[4/3] rounded-[10px] overflow-hidden bg-surface2 border border-line">
+                        {/* Favorite heart button */}
+                        <FavoriteButton
+                          isFavorite={Boolean(img.is_favorite)}
+                          onToggle={() => void handleToggleFavorite(img)}
+                          labelContext={img.keyword}
+                          size="compact"
+                          className={`absolute top-2 left-2 z-10 shadow-sm ${
+                            img.is_favorite
+                              ? "bg-white/90 text-bad opacity-100"
+                              : "bg-black/60 text-white opacity-0 group-hover:opacity-100 focus-visible:opacity-100 hover:bg-black/80 hover:text-bad"
+                          }`}
+                        />
+
                         {/* Used badge */}
                         {img.is_used && (
                           <span className="absolute right-2 top-2 px-1.5 py-0.5 rounded-md bg-black/70 text-white text-[11px] font-semibold z-10">
@@ -1292,6 +1377,7 @@ export default function GalleryPage() {
           )}
         </section>
       </div>
+      )}
 
       {/* ── Lightbox ── */}
       {lightboxIdx !== null && images[lightboxIdx] && (
@@ -1348,7 +1434,7 @@ export default function GalleryPage() {
                 <span className="text-white/60"> (+ {images[lightboxIdx].extra_keywords.join(", ")})</span>
               )}
               {" · "}{images[lightboxIdx].width}×{images[lightboxIdx].height}
-              {" · "}{images[lightboxIdx].source_engine}
+              {" · "}{images[lightboxIdx].source_engine === "9router" ? "Router" : images[lightboxIdx].source_engine}
               {" · "}{lightboxIdx + 1}/{images.length}
             </div>
 

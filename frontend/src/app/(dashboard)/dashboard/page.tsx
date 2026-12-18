@@ -498,7 +498,7 @@ export default function DashboardPage() {
                 }}
               >
                 <span className="w-1.5 h-1.5 rounded-full bg-current" />
-                9Router ready
+                Router ready
               </span>
             </div>
             <p className="text-xs text-text2 leading-relaxed">

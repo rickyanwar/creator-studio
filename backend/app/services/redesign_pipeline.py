@@ -4,6 +4,7 @@ from pathlib import Path
 import uuid
 import logging
 from dataclasses import dataclass, replace
+from types import SimpleNamespace
 from typing import Literal
 import time
 
@@ -30,6 +31,7 @@ from app.services.design_images import _vision_chat, _vision_datauri
 from app.services.upscaler import upscale_image_bytes
 from app.services.brand_look import brand_look
 from app.services.card_layout import fit_text, logo_side
+from app.services import photo_usage
 from app.services.qa_toggles import qa_enabled
 from app.services.local_layout import adapters as local_layout_adapters, service as local_layout_service
 from app.services.local_layout.echo import is_upload_echo
@@ -774,6 +776,25 @@ def redesign_card(
         if reuse_key:
             _remember_raw(db, fanpage=fanpage, job=job, raw_bytes=gen_bytes, reuse_key=reuse_key,
                           engine=engine_label, qa_checked=qa_on, layout=layout, local_layout=local_meta)
+
+        if local_edit is None and plan is not None:
+            ref_paths = set(req.refs or ())
+            picks = [
+                plan.hero,
+                plan.inset,
+                *(getattr(inst, "pick", None) for inst in getattr(plan, "insets", ()) or ()),
+                *plan.extra,
+            ]
+            used_gallery = [
+                SimpleNamespace(gallery_image_id=p.gallery_id)
+                for p in picks
+                if p is not None
+                and getattr(p, "source", None) != "source_post"
+                and isinstance(getattr(p, "gallery_id", None), int)
+                and not isinstance(getattr(p, "gallery_id", None), bool)
+                and getattr(p, "path", None) in ref_paths
+            ]
+            photo_usage.mark_used(db, used_gallery)
 
         # 8. Record used_photo_key
         if decision:

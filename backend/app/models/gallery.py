@@ -1,4 +1,4 @@
-from sqlalchemy import Column, Integer, SmallInteger, String, Boolean, Date, DateTime, func, Index
+from sqlalchemy import Column, Integer, SmallInteger, String, Boolean, Date, DateTime, func, Index, text
 from sqlalchemy.dialects.postgresql import ARRAY, JSONB
 from app.database import Base
 
@@ -99,9 +99,16 @@ class GalleryImage(Base):
     downloaded_at = Column(DateTime, server_default=func.now(), nullable=False)
     # Soft delete: the row (and its source_image_url) stays so the same URL is
     # never re-downloaded. local_path/public_url are left as historical
-    # references even though the file on disk is removed.
+    # references even though the file on disk is removed (except for
+    # gallery_editor deletes, which keep the file on disk so an admin can restore).
     is_deleted = Column(Boolean, default=False, nullable=False, server_default="false", index=True)
     deleted_at = Column(DateTime, nullable=True)
+    deleted_by = Column(String(64), nullable=True)
+
+    # Curator favorite curation
+    is_favorite = Column(Boolean, default=False, nullable=False, server_default="false")
+    favorited_at = Column(DateTime, nullable=True)
+    favorited_by = Column(String(64), nullable=True)
 
     # Rich label attributes & metadata
     attributes = Column(JSONB(none_as_null=True), nullable=True)
@@ -112,4 +119,5 @@ class GalleryImage(Base):
 
     __table_args__ = (
         Index("ix_gallery_images_attributes", "attributes", postgresql_using="gin"),
+        Index("ix_gallery_images_favorite_keyword", "keyword", postgresql_where=text("is_favorite")),
     )

@@ -206,7 +206,10 @@ def _query_person_rows(db, names: list[str]) -> list[GalleryImage]:
         return (
             db.query(GalleryImage)
             .filter(GalleryImage.is_deleted.is_(False), or_(*conditions), not_keyword_mismatch(), not_label_pending())
-            .order_by(func.coalesce(GalleryImage.captured_at, GalleryImage.downloaded_at).desc())
+            .order_by(
+                photo_usage.favorite_first_clause(),
+                func.coalesce(GalleryImage.captured_at, GalleryImage.downloaded_at).desc(),
+            )
             .limit(100)
             .all()
         )
@@ -251,7 +254,10 @@ def _query_context_rows(db, series: str) -> list[GalleryImage]:
                 conditions = [cast(GalleryImage.attributes["event"]["series"], String).ilike(s) for s in series_list]
                 query = query.filter(or_(*conditions))
         return (
-            query.order_by(func.coalesce(GalleryImage.captured_at, GalleryImage.downloaded_at).desc())
+            query.order_by(
+                photo_usage.favorite_first_clause(),
+                func.coalesce(GalleryImage.captured_at, GalleryImage.downloaded_at).desc(),
+            )
             .limit(100)
             .all()
         )
@@ -432,10 +438,15 @@ def gather_candidates(
         year_val = int(year) if year else 0
         is_brief_year = 1 if (brief.event.year and year_val == brief.event.year) else 0
 
-        when = _as_naive_utc(getattr(r, "captured_at", None) or getattr(r, "downloaded_at", None))
-        return (shot_score, is_brief_year, year_val, when)
+        return (shot_score, is_brief_year, year_val)
 
-    sorted_context = sorted(matching_context, key=_context_sort_key, reverse=True)
+    # The right event comes first. Among equally fitting photos: unused favorites, then the newest, recently used last.
+    newest_first = sorted(
+        matching_context,
+        key=lambda r: _as_naive_utc(getattr(r, "captured_at", None) or getattr(r, "downloaded_at", None)),
+        reverse=True,
+    )
+    sorted_context = sorted(photo_usage.fresh_first(newest_first), key=_context_sort_key, reverse=True)
     for row in sorted_context[:10]:
         gid = getattr(row, "id", None)
         if gid is not None:

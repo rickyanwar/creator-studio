@@ -20,7 +20,7 @@ export default function LoginPage() {
     try {
       const res = await login(username, password, remember);
       localStorage.setItem("token", res.data.access_token);
-      router.push("/dashboard");
+      router.push(res.data.role === "gallery_editor" ? "/gallery-review" : "/dashboard");
     } catch {
       setError("That username and password do not match.");
     } finally {

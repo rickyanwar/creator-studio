@@ -127,7 +127,7 @@ def check_agy_gateway(db=None, now=None, notifier=None) -> None:
                 )[:200]
                 msg = (
                     f"Antigravity account {name} looks banned or blocked ({reason}). "
-                    f"The gateway stopped using it; 9Router serves its share."
+                    f"The gateway stopped using it; Router serves its share."
                 )
             elif info.get("would_refuse") == "cooldown":
                 cooldown_until = info.get("cooldown_until")

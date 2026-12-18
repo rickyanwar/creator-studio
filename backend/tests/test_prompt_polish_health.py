@@ -458,7 +458,7 @@ def test_watchdog_owner_only_notifies_immediately_once_per_24h(db):
 
     check_prompt_polish(db=session, now=t0, notifier=lambda m: notified.append(m))
     assert len(notified) == 1
-    assert "Configure ChatGPT CLI or 9Router Codex" in notified[0]
+    assert "Configure ChatGPT CLI or Router Codex" in notified[0]
 
     check_prompt_polish(db=session, now=t0 + timedelta(minutes=10), notifier=lambda m: notified.append(m))
     assert len(notified) == 1
@@ -494,7 +494,7 @@ def test_watchdog_hermes_fail_calls_telegram_fallback(db):
             check_prompt_polish(db=session, now=datetime.now(timezone.utc))
             mock_tg.assert_called_once()
             msg = mock_tg.call_args[0][0]
-            assert "Configure ChatGPT CLI or 9Router Codex" in msg
+            assert "Configure ChatGPT CLI or Router Codex" in msg
 
 
 # ── 4. API tests ──────────────────────────────────────────────────────────────

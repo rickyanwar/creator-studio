@@ -249,7 +249,7 @@ def _9router_fetch(
     cfg = get_nine_router_config()
     base = cfg.base_url
     if not base:
-        raise RuntimeError("9Router base URL is not configured — cannot fetch gallery images")
+        raise RuntimeError("Router base URL is not configured — cannot fetch gallery images")
 
     started = time.monotonic()
     error_message: str | None = None
@@ -269,7 +269,7 @@ def _9router_fetch(
         resp.raise_for_status()
         data = resp.json()
         if isinstance(data, dict) and data.get("error"):
-            raise RuntimeError(f"9Router web-fetch error: {data['error']}")
+            raise RuntimeError(f"Router web-fetch error: {data['error']}")
         return (data.get("content") or {}).get("text", "") if isinstance(data, dict) else ""
     except Exception as exc:
         error_message = str(exc)[:512]

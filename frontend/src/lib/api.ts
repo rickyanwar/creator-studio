@@ -1,7 +1,21 @@
 import axios from "axios";
-import type { AiVideoEngines, ClipQcHistory, EnhanceOptions, MediaLibraryItem, PromptPolishHealth, PromptPolishIdea, PromptPolishJob, ScraperHealth } from "./types";
+import type {
+  AiVideoEngines,
+  AuthMe,
+  ClipQcHistory,
+  EnhanceOptions,
+  GalleryImagePage,
+  GalleryPerson,
+  MediaLibraryItem,
+  PromptPolishHealth,
+  PromptPolishIdea,
+  PromptPolishJob,
+  ReviewerUser,
+  ScraperHealth,
+  UserRole,
+} from "./types";
 
-const API_URL = process.env.NEXT_PUBLIC_API_URL || "http://localhost:8000";
+export const API_URL = process.env.NEXT_PUBLIC_API_URL || "http://localhost:8000";
 
 export const api = axios.create({
   baseURL: API_URL,
@@ -31,7 +45,8 @@ api.interceptors.response.use(
 
 // ── Auth ────────────────────────────────────────────────────────────────────
 export const login = (username: string, password: string) =>
-  api.post<{ access_token: string }>("/auth/login", { username, password });
+  api.post<{ access_token: string; role: UserRole }>("/auth/login", { username, password });
+export const getMe = () => api.get<AuthMe>("/auth/me");
 
 // ── Dashboard ────────────────────────────────────────────────────────────────
 export const getDashboardStats = () => api.get("/dashboard/stats");
@@ -178,8 +193,10 @@ export const startAIFilterScan = (criteria: string, keyword?: string) =>
   api.post("/gallery/ai-filter/scan", { criteria, keyword: keyword || undefined });
 export const getAIFilterScanStatus = (taskId: string) =>
   api.get(`/gallery/ai-filter/scan/${taskId}`);
+export const listGalleryPeople = (niche?: string) =>
+  api.get<GalleryPerson[]>("/gallery/people", { params: niche ? { niche } : undefined });
 export const bulkDeleteGalleryImages = (imageIds: number[]) =>
-  api.post("/gallery/images/bulk-delete", { image_ids: imageIds });
+  api.post<{ deleted: number }>("/gallery/images/bulk-delete", { image_ids: imageIds });
 export const bulkImportGalleryKeywords = (items: Record<string, unknown>[]) =>
   api.post("/gallery/keywords/bulk-import", items);
 export const listGalleryImages = (params: {
@@ -187,9 +204,24 @@ export const listGalleryImages = (params: {
   niche?: string;
   search?: string;
   only_unused?: boolean;
+  favorite?: boolean;
+  shot_type?: string;
+  deleted?: boolean;
   limit?: number;
   offset?: number;
-}) => api.get("/gallery/images", { params });
+}) => api.get<GalleryImagePage>("/gallery/images", { params });
+export const setGalleryImageFavorite = (id: number, isFavorite: boolean) =>
+  api.put<{ id: number; is_favorite: boolean }>(`/gallery/images/${id}/favorite`, { is_favorite: isFavorite });
+export const restoreGalleryImage = (id: number) =>
+  api.post<{ ok: boolean }>(`/gallery/images/${id}/restore`);
+export const deleteGalleryImageKeepalive = (id: number): Promise<Response> => {
+  const token = typeof window !== "undefined" ? localStorage.getItem("token") : null;
+  return fetch(`${API_URL.replace(/\/$/, "")}/gallery/images/${id}`, {
+    method: "DELETE",
+    keepalive: true,
+    headers: token ? { Authorization: `Bearer ${token}` } : {},
+  });
+};
 export const uploadGalleryImage = (file: File, keyword: string) => {
   const form = new FormData();
   form.append("file", file);
@@ -672,3 +704,13 @@ export const getEnhanceOptions = () =>
 // ── Image Formats (local photo composites) ───────────────────────────────────
 export const listImageFormats = () =>
   api.get<import("./types").ImageFormatInfo[]>("/image-formats");
+
+// ── Users (gallery_editor accounts) ──────────────────────────────────────────
+export const listUsers = () =>
+  api.get<ReviewerUser[]>("/users");
+
+export const createUser = (data: { username: string; password: string }) =>
+  api.post<ReviewerUser>("/users", data);
+
+export const updateUser = (id: number, data: { is_active?: boolean; password?: string }) =>
+  api.patch<ReviewerUser>(`/users/${id}`, data);

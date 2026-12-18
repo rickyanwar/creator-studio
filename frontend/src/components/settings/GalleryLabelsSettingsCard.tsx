@@ -83,7 +83,7 @@ export function GalleryLabelsSettingsCard({
           value={settings?.gallery_new_labeler ?? "app"}
           onChange={(e) => update("gallery_new_labeler", e.target.value)}
         >
-          <option value="app">App (9Router)</option>
+          <option value="app">App (Router)</option>
           <option value="muse">Muse</option>
           <option value="agy">AGY first, Codex fallback</option>
         </select>

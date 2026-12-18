@@ -6,9 +6,10 @@ import bcrypt as _bcrypt
 from jose import jwt
 from sqlalchemy.orm import Session
 
+from app.api.deps import GalleryUser
 from app.config import get_settings
 from app.database import get_db
-from app.schemas.auth import LoginRequest, TokenResponse
+from app.schemas.auth import LoginRequest, MeResponse, TokenResponse
 
 router = APIRouter(prefix="/auth", tags=["auth"])
 settings = get_settings()
@@ -71,4 +72,13 @@ def login(request: Request, body: LoginRequest, db: Session = Depends(get_db)):
     except Exception as exc:
         logger.error("Failed to record success auth event: %s", exc)
 
-    return TokenResponse(access_token=_create_token(body.username, remember=body.remember))
+    return TokenResponse(
+        access_token=_create_token(body.username, remember=body.remember),
+        role=user.role,
+    )
+
+
+@router.get("/me", response_model=MeResponse)
+def get_me(current_user: GalleryUser):
+    """Return the authenticated user's username and DB role."""
+    return MeResponse(username=current_user.username, role=current_user.role)

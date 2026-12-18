@@ -563,7 +563,7 @@ export function IgTab({
                   {
                     id: "recreate_chatgpt",
                     title: "Recreate with ChatGPT edit",
-                    desc: "One ChatGPT image call cleans up/restyles the source image, then our template adds the text. Requires a cx/gpt-image model on 9Router.",
+                    desc: "One ChatGPT image call cleans up/restyles the source image, then our template adds the text. Requires a cx/gpt-image model on Router.",
                   },
                 ] as const;
 

@@ -155,7 +155,7 @@ def check_prompt_polish(db=None, now=None, notifier=None) -> None:
                     idea_id = p.split(":", 1)[1]
                     msg = f"Mode 8 could not polish video idea {idea_id} after 3 rounds. The idea is marked failed."
                 else:
-                    msg = "Mode 8 prompt polish is on. Configure ChatGPT CLI or 9Router Codex in Settings."
+                    msg = "Mode 8 prompt polish is on. Configure ChatGPT CLI or Router Codex in Settings."
 
                 ts = int(now_naive.timestamp())
                 _send_notification(

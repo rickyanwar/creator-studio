@@ -78,7 +78,8 @@ def test_recently_used_photos_go_last_and_oldest_use_first():
 def db():
     engine = create_engine("sqlite://")
     with engine.begin() as conn:  # the real table has an ARRAY column that SQLite cannot create
-        conn.execute(text("CREATE TABLE gallery_images (id INTEGER PRIMARY KEY, is_used BOOLEAN, last_used_at DATETIME)"))
+        conn.execute(text("CREATE TABLE gallery_images (id INTEGER PRIMARY KEY, is_used BOOLEAN, last_used_at DATETIME, "
+                          "is_favorite BOOLEAN DEFAULT 0, captured_at DATE, downloaded_at DATETIME, attributes JSON)"))
     F1Driver.__table__.create(engine)
     session = sessionmaker(bind=engine)()
     yield session

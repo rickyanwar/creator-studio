@@ -1523,3 +1523,49 @@ export type EnhanceOptions = {
   overlay_positions: string[];
   overlay_timings: string[];
 };
+
+// ── Auth, Users & Gallery Review ─────────────────────────────────────────────
+export type UserRole = "admin" | "gallery_editor";
+
+export interface AuthMe {
+  username: string;
+  role: UserRole;
+}
+
+export interface ReviewerUser {
+  id: number;
+  username: string;
+  role: UserRole | string;
+  is_active: boolean;
+  last_login_at: string | null;
+  created_at: string;
+}
+
+export interface GalleryPerson {
+  keyword: string;
+  niche: string | null;
+  count: number;
+}
+
+export interface GalleryImage {
+  id: number;
+  keyword: string;
+  extra_keywords: string[];
+  source_image_url: string;
+  public_url: string;
+  width: number;
+  height: number;
+  source_engine: string;
+  is_used: boolean;
+  is_favorite: boolean;
+  downloaded_at: string | null;
+  attributes: Record<string, any>;
+  labeled_at: string | null;
+  deleted_by?: string | null;
+  deleted_at?: string | null;
+}
+
+export interface GalleryImagePage {
+  total: number;
+  images: GalleryImage[];
+}

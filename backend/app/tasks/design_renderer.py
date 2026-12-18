@@ -1104,6 +1104,7 @@ def render_discussion(self, job_id: int):
         job.last_error = None
         if gallery_image:
             gallery_image.is_used = True
+            gallery_image.last_used_at = datetime.now(timezone.utc).replace(tzinfo=None)
         db.commit()
 
         logger.info("Discussion: job %d rendered → %s (%d bytes)", job_id, filename, len(png_bytes))
@@ -1221,7 +1222,9 @@ def render_pinterest(self, job_id: int):
             job.design_engine_note = None
             job.status = PublishJobStatus.pending_publish
             job.last_error = None
-            gallery_image.is_used = True
+            if gallery_image:
+                gallery_image.is_used = True
+                gallery_image.last_used_at = datetime.now(timezone.utc).replace(tzinfo=None)
             db.commit()
             logger.info(
                 "Pinterest: job %d posted directly (%s, template %d)",
@@ -1314,7 +1317,9 @@ def render_pinterest(self, job_id: int):
         job.design_engine_note = None
         job.status = PublishJobStatus.pending_publish
         job.last_error = None
-        gallery_image.is_used = True
+        if gallery_image:
+            gallery_image.is_used = True
+            gallery_image.last_used_at = datetime.now(timezone.utc).replace(tzinfo=None)
         db.commit()
 
         logger.info("Pinterest: job %d rendered → %s (%d bytes)", job_id, filename, len(png_bytes))

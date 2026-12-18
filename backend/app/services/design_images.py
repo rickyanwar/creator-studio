@@ -120,7 +120,7 @@ def _vision_chat(
 
     if vision_breaker.is_open():
         logger.info("vision paused by breaker (%s)", context)
-        raise vision_breaker.VisionPausedError("vision paused after repeated 9Router failures")
+        raise vision_breaker.VisionPausedError("vision paused after repeated Router failures")
 
     import time
     from openai import OpenAI  # type: ignore
@@ -130,7 +130,7 @@ def _vision_chat(
 
     cfg = get_nine_router_config()
     if not cfg.base_url:
-        raise RuntimeError("9Router base URL not configured")
+        raise RuntimeError("Router base URL not configured")
     # Explicit timeout — without it a hung (not erroring) model blocks on the
     # SDK's default for way too long, and that cost repeats per fallback model.
     # max_retries=0 (2026-09-02): the SDK's own default 2-retry-with-backoff
@@ -2990,6 +2990,7 @@ def _eligible_rows(base_query, limit: int = 8, allow_stale_reuse: bool = True):
 
     from sqlalchemy import func
     from app.models.gallery import GalleryImage
+    from app.services import photo_usage
 
     cooldown_days = random.randint(GALLERY_REUSE_COOLDOWN_MIN_DAYS, GALLERY_REUSE_COOLDOWN_MAX_DAYS)
     cutoff = datetime.utcnow() - timedelta(days=cooldown_days)
@@ -2997,7 +2998,11 @@ def _eligible_rows(base_query, limit: int = 8, allow_stale_reuse: bool = True):
         base_query.filter(
             (GalleryImage.last_used_at.is_(None)) | (GalleryImage.last_used_at < cutoff)
         )
-        .order_by(GalleryImage.captured_at.desc().nullslast(), func.random())
+        .order_by(
+            photo_usage.favorite_first_clause(),
+            GalleryImage.captured_at.desc().nullslast(),
+            func.random(),
+        )
         .limit(limit)
         .all()
     )

@@ -6,7 +6,7 @@ from fastapi import APIRouter, File, Form, HTTPException, Query, UploadFile
 from pydantic import BaseModel, Field, field_validator
 from enum import Enum
 
-from app.api.deps import CurrentUser, DB
+from app.api.deps import CurrentUser, DB, GalleryUser
 from app.config import get_settings
 
 router = APIRouter(prefix="/gallery", tags=["gallery"])
@@ -84,8 +84,8 @@ def _serialize_keyword(kw, image_count: int = 0):
     }
 
 
-def _serialize_image(img):
-    return {
+def _serialize_image(img, *, include_deleted: bool = False):
+    data = {
         "id": img.id,
         "keyword": img.keyword,
         "extra_keywords": img.extra_keywords or [],
@@ -96,10 +96,16 @@ def _serialize_image(img):
         "source_engine": img.source_engine,
         "license_info": img.license_info,
         "is_used": img.is_used,
+        "is_favorite": bool(getattr(img, "is_favorite", False)),
         "downloaded_at": img.downloaded_at.replace(tzinfo=timezone.utc).isoformat() if img.downloaded_at else None,
         "attributes": img.attributes or {},
         "labeled_at": img.labeled_at.replace(tzinfo=timezone.utc).isoformat() if img.labeled_at else None,
     }
+    if include_deleted:
+        data["deleted_at"] = img.deleted_at.replace(tzinfo=timezone.utc).isoformat() if img.deleted_at else None
+        data["deleted_by"] = img.deleted_by
+        data["file_available"] = True
+    return data
 
 
 # ── Keywords ─────────────────────────────────────────────────────────────────
@@ -126,7 +132,7 @@ def list_keywords(db: DB, _: CurrentUser, niche: Optional[str] = None):
 
 
 @router.get("/niches")
-def list_niches(db: DB, _: CurrentUser):
+def list_niches(db: DB, _: GalleryUser):
     """Distinct niches in use, for filter dropdowns / autocomplete."""
     from app.models.gallery import GalleryKeyword
 
@@ -138,6 +144,34 @@ def list_niches(db: DB, _: CurrentUser):
         .all()
     )
     return [r[0] for r in rows]
+
+
+@router.get("/people")
+def list_people(db: DB, _: GalleryUser, niche: Optional[str] = None):
+    """Active (non-deleted) image counts per keyword, ordered by keyword name."""
+    from sqlalchemy import func
+    from app.models.gallery import GalleryImage, GalleryKeyword
+
+    q = (
+        db.query(
+            GalleryImage.keyword.label("keyword"),
+            GalleryKeyword.niche.label("niche"),
+            func.count(GalleryImage.id).label("count"),
+        )
+        .outerjoin(GalleryKeyword, GalleryKeyword.keyword == GalleryImage.keyword)
+        .filter(GalleryImage.is_deleted == False)
+    )
+    if niche:
+        q = q.filter(GalleryKeyword.niche == niche)
+    rows = (
+        q.group_by(GalleryImage.keyword, GalleryKeyword.niche)
+        .order_by(GalleryImage.keyword.asc())
+        .all()
+    )
+    return [
+        {"keyword": row.keyword, "niche": row.niche, "count": int(row.count)}
+        for row in rows
+    ]
 
 
 @router.get("/fetch-stats")
@@ -416,18 +450,34 @@ def get_ai_filter_scan_status(task_id: str, _: CurrentUser):
 @router.get("/images")
 def list_images(
     db: DB,
-    _: CurrentUser,
+    user: GalleryUser,
     keyword: Optional[str] = None,
     niche: Optional[str] = None,
     search: Optional[str] = None,
     only_unused: bool = False,
+    favorite: Optional[bool] = None,
+    shot_type: Optional[str] = None,
+    deleted: bool = False,
     limit: int = Query(60, le=200),
     offset: int = Query(0, ge=0),
 ):
+    """List active or (admin-only) soft-deleted gallery images.
+
+    When deleted=true, pages through the rows deleted by a reviewer in SQL, checks
+    file_available per row on disk, and omits rows whose file is gone;
+    `total` remains the SQL count before per-row file filtering.
+    """
     from sqlalchemy import or_, cast, String
     from app.models.gallery import GalleryImage, GalleryKeyword
+    from app.models.users import User
 
-    q = db.query(GalleryImage).filter(GalleryImage.is_deleted == False)
+    if deleted and user.role != "admin":
+        raise HTTPException(status_code=403, detail="Admin access required")
+
+    q = db.query(GalleryImage).filter(GalleryImage.is_deleted == bool(deleted))
+    if deleted:
+        # Only reviewer deletions: admin, quality-gate and eviction rows would fill the pages with photos nobody can restore.
+        q = q.filter(GalleryImage.deleted_by.in_(db.query(User.username).filter(User.role == "gallery_editor")))
     if keyword:
         # Match the primary keyword or any extra tag — a photo with 2+ people
         # in frame is filed under one keyword but may be tagged with others.
@@ -447,8 +497,22 @@ def list_images(
         )
     if only_unused:
         q = q.filter(GalleryImage.is_used == False)
+    if favorite is not None:
+        q = q.filter(GalleryImage.is_favorite == favorite)
+    if shot_type:
+        q = q.filter(GalleryImage.attributes["shot_type"].astext == shot_type)
 
     total = q.count()
+    if deleted:
+        rows = (
+            q.order_by(GalleryImage.deleted_at.desc().nullslast(), GalleryImage.id.desc())
+            .offset(offset)
+            .limit(limit)
+            .all()
+        )
+        images = [img for img in rows if img.local_path and Path(img.local_path).is_file()]
+        return {"total": total, "images": [_serialize_image(i, include_deleted=True) for i in images]}
+
     images = q.order_by(GalleryImage.downloaded_at.desc()).offset(offset).limit(limit).all()
     return {"total": total, "images": [_serialize_image(i) for i in images]}
 
@@ -640,20 +704,52 @@ def proxy_image(url: str, _: CurrentUser):
     raise HTTPException(status_code=400, detail="Unsupported URL")
 
 
-@router.delete("/images/{image_id}")
-def delete_image(image_id: int, db: DB, _: CurrentUser):
-    """Soft delete: the file is removed from disk, but the row (and its
-    source_image_url) is kept and flagged so the same photo is never
-    re-downloaded by a future gallery run for this keyword."""
+class FavoriteBody(BaseModel):
+    is_favorite: bool
+
+
+@router.put("/images/{image_id}/favorite")
+def set_image_favorite(image_id: int, body: FavoriteBody, db: DB, user: GalleryUser):
+    """Mark or unmark an active gallery image as favorite."""
     from app.models.gallery import GalleryImage
 
     img = db.query(GalleryImage).filter_by(id=image_id, is_deleted=False).first()
     if not img:
         raise HTTPException(status_code=404, detail="Image not found")
 
-    Path(img.local_path).unlink(missing_ok=True)
+    if body.is_favorite:
+        img.is_favorite = True
+        img.favorited_at = datetime.now(timezone.utc).replace(tzinfo=None)
+        img.favorited_by = user.username
+    else:
+        img.is_favorite = False
+        img.favorited_at = None
+        img.favorited_by = None
+
+    db.commit()
+    return {"id": img.id, "is_favorite": bool(img.is_favorite)}
+
+
+@router.delete("/images/{image_id}")
+def delete_image(image_id: int, db: DB, user: GalleryUser):
+    """Soft delete: admin deletes remove the file from disk, while
+    gallery_editor deletes keep the file so an admin can restore it.
+    In both cases the row (and its source_image_url) is kept and flagged
+    so the same photo is never re-downloaded."""
+    from app.models.gallery import GalleryImage
+
+    img = db.query(GalleryImage).filter_by(id=image_id, is_deleted=False).first()
+    if not img:
+        raise HTTPException(status_code=404, detail="Image not found")
+
+    if user.role == "admin":
+        Path(img.local_path).unlink(missing_ok=True)
     img.is_deleted = True
     img.deleted_at = datetime.now(timezone.utc).replace(tzinfo=None)
+    img.deleted_by = user.username
+    img.is_favorite = False
+    img.favorited_at = None
+    img.favorited_by = None
     db.commit()
     return {"ok": True}
 
@@ -663,14 +759,16 @@ class BulkDeleteImagesBody(BaseModel):
 
 
 @router.post("/images/bulk-delete")
-def bulk_delete_images(body: BulkDeleteImagesBody, db: DB, _: CurrentUser):
+def bulk_delete_images(body: BulkDeleteImagesBody, db: DB, user: GalleryUser):
     """Soft-delete several images at once — same sequence as delete_image,
-    batched. Used to confirm the AI filter's reviewed candidate list (see
-    start_ai_filter_scan), but works for any id list."""
+    batched. Editors are capped at 100 ids per request and keep files on disk
+    for admin restore; admins remove files with no batch cap."""
     from app.models.gallery import GalleryImage
 
     if not body.image_ids:
         raise HTTPException(status_code=400, detail="image_ids is required")
+    if user.role != "admin" and len(body.image_ids) > 100:
+        raise HTTPException(status_code=400, detail="Maximum 100 image_ids per request")
 
     imgs = (
         db.query(GalleryImage)
@@ -679,8 +777,32 @@ def bulk_delete_images(body: BulkDeleteImagesBody, db: DB, _: CurrentUser):
     )
     now = datetime.now(timezone.utc).replace(tzinfo=None)
     for img in imgs:
-        Path(img.local_path).unlink(missing_ok=True)
+        if user.role == "admin":
+            Path(img.local_path).unlink(missing_ok=True)
         img.is_deleted = True
         img.deleted_at = now
+        img.deleted_by = user.username
+        img.is_favorite = False
+        img.favorited_at = None
+        img.favorited_by = None
     db.commit()
     return {"deleted": len(imgs)}
+
+
+@router.post("/images/{image_id}/restore")
+def restore_image(image_id: int, db: DB, _: CurrentUser):
+    """Restore a soft-deleted image when its local file is still on disk."""
+    from app.models.gallery import GalleryImage
+
+    img = db.query(GalleryImage).filter_by(id=image_id, is_deleted=True).first()
+    if not img:
+        raise HTTPException(status_code=404, detail="Image not found")
+
+    if not img.local_path or not Path(img.local_path).is_file():
+        raise HTTPException(status_code=409, detail="Image file is no longer on disk")
+
+    img.is_deleted = False
+    img.deleted_at = None
+    img.deleted_by = None
+    db.commit()
+    return {"ok": True}

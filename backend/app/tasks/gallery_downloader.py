@@ -338,7 +338,11 @@ def _evict_oldest_images(db, keyword: str, count: int) -> int:
 
     rows = (
         db.query(GalleryImage)
-        .filter(GalleryImage.keyword == keyword, GalleryImage.is_deleted == False)
+        .filter(
+            GalleryImage.keyword == keyword,
+            GalleryImage.is_deleted == False,
+            GalleryImage.is_favorite == False,
+        )
         .order_by(GalleryImage.captured_at.asc().nullsfirst(), GalleryImage.downloaded_at.asc())
         .limit(count)
         .all()

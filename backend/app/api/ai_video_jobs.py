@@ -41,8 +41,8 @@ class OverlayPreviewRequest(BaseModel):
 _preview_bearer = HTTPBearer()
 
 
-def _preview_auth(credentials: HTTPAuthorizationCredentials = Depends(_preview_bearer)):
-    return get_current_user(credentials)
+def _preview_auth(db: DB, credentials: HTTPAuthorizationCredentials = Depends(_preview_bearer)):
+    return get_current_user(credentials, db)
 
 
 @router.post("/fanpages/{fanpage_id}/overlay-preview")

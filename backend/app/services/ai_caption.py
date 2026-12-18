@@ -410,10 +410,10 @@ def _call_router(
             )
     choices = getattr(completion, "choices", None)
     if not choices:
-        raise RuntimeError("empty response from 9Router")
+        raise RuntimeError("empty response from Router")
     text = (choices[0].message.content or "").strip()
     if not text:
-        raise RuntimeError("empty response from 9Router")
+        raise RuntimeError("empty response from Router")
     return text
 
 

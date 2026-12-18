@@ -131,7 +131,7 @@ def probe(model: str) -> tuple[str, str]:
 
     cfg = _get_nine_router_config()
     if not cfg.enabled:
-        return "error", "9Router not configured"
+        return "error", "Router not configured"
 
     url = f"{cfg.base_url}/chat/completions"
     headers = {"Authorization": f"Bearer {cfg.api_key or 'sk-9router'}"}

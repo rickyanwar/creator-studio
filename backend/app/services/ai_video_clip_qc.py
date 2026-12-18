@@ -160,7 +160,7 @@ def _codex_vision_chat(
 
     cfg = get_nine_router_config()
     if not cfg.base_url:
-        raise RuntimeError("9Router base URL not configured")
+        raise RuntimeError("Router base URL not configured")
 
     try:
         db = SessionLocal()

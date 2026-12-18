@@ -10,6 +10,12 @@ class LoginRequest(BaseModel):
 class TokenResponse(BaseModel):
     access_token: str
     token_type: str = "bearer"
+    role: str
+
+
+class MeResponse(BaseModel):
+    username: str
+    role: str
 
 
 class TokenPayload(BaseModel):

@@ -235,7 +235,7 @@ export function AiImageEngineSettingsCard({
           AI Image Engine (ChatGPT / Codex)
         </h2>
         <p className="text-xs text-text2 mt-1">
-          ChatGPT (gpt serve) is the primary image engine; Codex (9Router) shares the load and
+          ChatGPT (gpt serve) is the primary image engine; Codex (Router) shares the load and
           is the fallback; the template is the last resort. Switch off = previous behaviour.
         </p>
       </div>
@@ -431,7 +431,7 @@ export function AiImageEngineSettingsCard({
       {/* Codex section */}
       <div className="pt-2 border-t border-line space-y-3">
         <h3 className="text-sm font-semibold text-text">
-          Codex (9Router cx/*)
+          Codex (Router cx/*)
         </h3>
         <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 gap-3">
           <ClampedNumberInput
@@ -574,7 +574,7 @@ export function AiImageEngineSettingsCard({
               <span className="text-text2 block text-[11px]">Codex 5 h usage</span>
               <span className="font-semibold text-text text-sm">
                 {statusData.codex_usage
-                  ? `${Math.round(statusData.codex_usage.window_pct ?? 0)}% (${statusData.codex_usage.source || "estimate"}${formatTime(statusData.codex_usage.resets_at) ? ` · reset ${formatTime(statusData.codex_usage.resets_at)}` : ""})`
+                  ? `${Math.round(statusData.codex_usage.window_pct ?? 0)}% (${statusData.codex_usage.source === "9router" ? "Router" : statusData.codex_usage.source || "estimate"}${formatTime(statusData.codex_usage.resets_at) ? ` · reset ${formatTime(statusData.codex_usage.resets_at)}` : ""})`
                   : "N/A"}
               </span>
             </div>

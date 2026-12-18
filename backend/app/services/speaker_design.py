@@ -157,7 +157,10 @@ def _rows(db, names: list[str]) -> list[GalleryImage]:
         conditions.extend(conds)
     return (db.query(GalleryImage)
             .filter(GalleryImage.is_deleted.is_(False), or_(*conditions), not_keyword_mismatch(), not_label_pending())
-            .order_by(func.coalesce(GalleryImage.captured_at, GalleryImage.downloaded_at).desc())
+            .order_by(
+                photo_usage.favorite_first_clause(),
+                func.coalesce(GalleryImage.captured_at, GalleryImage.downloaded_at).desc(),
+            )
             .limit(300).all())
 
 

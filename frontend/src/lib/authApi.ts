@@ -1,4 +1,5 @@
 import { api } from "./api";
+import type { UserRole } from "./types";
 
 export interface LoginRequest {
   username: string;
@@ -9,6 +10,7 @@ export interface LoginRequest {
 export interface TokenResponse {
   access_token: string;
   token_type?: string;
+  role: UserRole;
 }
 
 export const login = (

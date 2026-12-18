@@ -2,21 +2,54 @@
 
 import { useEffect } from "react";
 import { useRouter } from "next/navigation";
+import { Icon } from "@iconify/react";
 import Sidebar from "@/components/layout/Sidebar";
 import BottomTabBar from "@/components/layout/BottomTabBar";
 import TopAppBar from "@/components/layout/TopAppBar";
 import { SidebarProvider, useSidebar } from "@/contexts/SidebarContext";
 import { BrandFilterProvider } from "@/contexts/BrandFilterContext";
+import { useSession } from "@/lib/session";
 
 function DashboardLayoutInner({ children }: { children: React.ReactNode }) {
   const router = useRouter();
   const { collapsed } = useSidebar();
+  const { role, loading, error, retry } = useSession();
 
   useEffect(() => {
-    if (!localStorage.getItem("token")) {
+    if (loading || error) return;
+    if (!role) {
       router.replace("/login");
+    } else if (role === "gallery_editor") {
+      router.replace("/gallery-review");
     }
-  }, [router]);
+  }, [loading, error, role, router]);
+
+  if (error) {
+    return (
+      <div className="min-h-screen bg-default text-text flex items-center justify-center p-6">
+        <div className="card max-w-sm w-full text-center space-y-4">
+          <p className="text-sm font-semibold text-text">Could not verify session</p>
+          <p className="text-xs text-text2">{error}</p>
+          <div className="flex items-center justify-center gap-2">
+            <button type="button" onClick={retry} className="btn-primary text-xs">
+              Retry
+            </button>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  if (loading || role !== "admin") {
+    return (
+      <div className="min-h-screen bg-default text-text flex items-center justify-center p-6">
+        <div className="flex items-center gap-2 text-sm text-text2">
+          <Icon icon="svg-spinners:ring-resize" width={18} />
+          <span>Loading…</span>
+        </div>
+      </div>
+    );
+  }
 
   return (
     <div className="flex min-h-screen bg-default text-text">

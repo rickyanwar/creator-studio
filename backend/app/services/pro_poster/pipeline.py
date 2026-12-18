@@ -16,7 +16,7 @@ from sqlalchemy.orm import Session
 from app.config import get_settings
 from app.database import release_read_tx
 from app.models.settings import Settings
-from app.services import speaker_design
+from app.services import photo_usage, speaker_design
 from app.services.gptcli_client import GptcliError
 from app.services.local_layout import adapters as local_layout_adapters, service as local_layout_service
 from app.services.local_layout.echo import is_upload_echo
@@ -608,6 +608,22 @@ def compose_pro_poster(
         attempt_log=tuple(attempt_log),
     )
     if not dry_run and job and image:
+        if local_edit is None:
+            ref_paths = set(direction.refs or ())
+            checks = (
+                getattr(selection, "hero", None),
+                getattr(selection, "portrait", None),
+                getattr(selection, "face_ref", None),
+                *(getattr(selection, "context", ()) or ()),
+            )
+            used_candidates = [
+                chk.candidate
+                for chk in checks
+                if chk is not None
+                and getattr(chk, "candidate", None) is not None
+                and getattr(chk.candidate, "path_or_url", None) in ref_paths
+            ]
+            photo_usage.mark_used(db, used_candidates)
         _remember_poster(
             db, fanpage, job, article, image, engine=current_engine,
             qa_checked=qa_res is not None, layout=direction.layout,

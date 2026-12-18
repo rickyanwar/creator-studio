@@ -52,7 +52,7 @@ def classify_ig_image(image_bytes: bytes, niche: str = "general") -> Classificat
 
     cfg = get_nine_router_config()
     if not cfg.base_url:
-        raise RuntimeError("9Router base URL not configured — cannot classify IG images")
+        raise RuntimeError("Router base URL not configured — cannot classify IG images")
 
     from app.services.design_images import _vision_datauri, _vision_chat
 
@@ -211,7 +211,7 @@ def analyze_ig_post(image_bytes: bytes, caption: str, niche: str = "general", al
     from app.services.nine_router import get_nine_router_config
     cfg = get_nine_router_config()
     if not cfg.base_url:
-        raise RuntimeError("9Router base URL not configured")
+        raise RuntimeError("Router base URL not configured")
 
     from app.services.design_images import STRONG_VISION_MODELS, _vision_datauri, _vision_chat
 

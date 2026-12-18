@@ -233,7 +233,7 @@ export function NewsTab({
                 <div>
                   <p className="text-sm font-medium text-text">AI Editorial Gate</p>
                   <p className="text-xs text-text2 mt-0.5 max-w-md">
-                    Before copywriting, 9Router web-searches to fact-check each article and judges whether it&apos;s worth posting (likely engagement) — rejected articles get no post for this fanpage. Adds 2 AI calls per article.
+                    Before copywriting, Router web-searches to fact-check each article and judges whether it&apos;s worth posting (likely engagement) — rejected articles get no post for this fanpage. Adds 2 AI calls per article.
                   </p>
                 </div>
                 <button

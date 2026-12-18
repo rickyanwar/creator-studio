@@ -28,6 +28,7 @@ from typing import Literal
 from sqlalchemy import func, cast, String
 from app.models.gallery import GalleryKeyword, GalleryImage
 from app.models.f1_drivers import F1Driver
+from app.services import photo_usage
 from app.services.gallery_filters import not_keyword_mismatch, not_label_pending
 from app.services.ig_content_classifier import PostAnalysis, is_f1_niche
 from app.services.design_images import (
@@ -418,6 +419,7 @@ def _find_inset_pick(
             ilike_conds.append(GalleryImage.keyword.ilike(f"%{t}%"))
             ilike_conds.append(cast(GalleryImage.extra_keywords, String).ilike(f"%{t}%"))
         candidates = base_query.filter(sql_or(*ilike_conds)).order_by(
+            photo_usage.favorite_first_clause(),
             GalleryImage.captured_at.desc().nulls_last(),
             GalleryImage.downloaded_at.desc()
         ).limit(6).all()
@@ -722,6 +724,7 @@ def plan_photos(db, analysis: PostAnalysis, layout: str, niche: str, source_imag
                     
                 query_exact = base_query.filter(or_(*exact_conds))
                 candidates = query_exact.order_by(
+                    photo_usage.favorite_first_clause(),
                     GalleryImage.captured_at.desc().nulls_last(),
                     GalleryImage.downloaded_at.desc()
                 ).limit(6).all()
@@ -740,6 +743,7 @@ def plan_photos(db, analysis: PostAnalysis, layout: str, niche: str, source_imag
                         if ilike_conds:
                             query_ilike = base_query.filter(or_(*ilike_conds))
                             candidates = query_ilike.order_by(
+                                photo_usage.favorite_first_clause(),
                                 GalleryImage.captured_at.desc().nulls_last(),
                                 GalleryImage.downloaded_at.desc()
                             ).limit(6).all()
@@ -922,6 +926,7 @@ def plan_photos(db, analysis: PostAnalysis, layout: str, niche: str, source_imag
                     exact_conds.append(GalleryImage.extra_keywords.any(v))
                 
                 candidates = base_query.filter(or_(*exact_conds)).order_by(
+                    photo_usage.favorite_first_clause(),
                     GalleryImage.captured_at.desc().nulls_last(),
                     GalleryImage.downloaded_at.desc()
                 ).limit(6).all()
@@ -935,6 +940,7 @@ def plan_photos(db, analysis: PostAnalysis, layout: str, niche: str, source_imag
                             ilike_conds.append(cast(GalleryImage.extra_keywords, String).ilike(f"%{s}%"))
                         if ilike_conds:
                             candidates = base_query.filter(or_(*ilike_conds)).order_by(
+                                photo_usage.favorite_first_clause(),
                                 GalleryImage.captured_at.desc().nulls_last(),
                                 GalleryImage.downloaded_at.desc()
                             ).limit(6).all()

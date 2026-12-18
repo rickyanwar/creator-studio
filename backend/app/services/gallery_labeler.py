@@ -525,8 +525,8 @@ def label_image(path: str, provider: str = "router", keyword: str | None = None,
         except Exception as exc:
             msg = str(exc).lower()
             if any(term in msg for term in ("429", "rate limit", "quota", "timeout", "unavailable", "503", "502", "500")):
-                raise LabelerUnavailable(f"9Router unavailable: {exc}") from exc
-            raise LabelerError(f"9Router error: {exc}") from exc
+                raise LabelerUnavailable(f"Router unavailable: {exc}") from exc
+            raise LabelerError(f"Router error: {exc}") from exc
 
     elif provider == "external":
         cfg = get_settings()

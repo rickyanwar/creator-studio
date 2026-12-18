@@ -33,7 +33,7 @@ export function PromptPolishSettingsCard() {
       <div>
         <h2 className="text-base font-semibold text-text">Mode 8 prompt preparation</h2>
         <p className="text-xs text-text2 mt-1">
-          Uses ChatGPT CLI with high reasoning and 9Router Codex as a fallback. Prompts written directly by ChatGPT CLI go to Google Flow. A failed clip check can trigger a rewrite.
+          Uses ChatGPT CLI with high reasoning and Router Codex as a fallback. Prompts written directly by ChatGPT CLI go to Google Flow. A failed clip check can trigger a rewrite.
         </p>
       </div>
       {error ? (
@@ -46,7 +46,7 @@ export function PromptPolishSettingsCard() {
               <dd className="font-semibold text-text">{providerLabels[health.service.chatgpt ?? ""] ?? "—"}</dd>
             </div>
             <div>
-              <dt className="text-text2">9Router Codex</dt>
+              <dt className="text-text2">Router Codex</dt>
               <dd className="font-semibold text-text">{providerLabels[health.service.codex ?? ""] ?? "—"}</dd>
             </div>
             <div>

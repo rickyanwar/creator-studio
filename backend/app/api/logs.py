@@ -182,7 +182,7 @@ def get_logs(
                     "category": "ai",
                     "type": "ai_recovered",
                     "severity": "warning",
-                    "title": f"9Router degraded — {fanpage_name}",
+                    "title": f"Router degraded — {fanpage_name}",
                     "message": f"Primary model failed (tried: {ev.models_tried}), recovered via {ev.final_provider}. "
                                f"{ev.error_message or ''}".strip(),
                     "account": fanpage_name,

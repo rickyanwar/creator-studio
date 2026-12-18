@@ -119,7 +119,7 @@ def classify_facebook_photo(image_bytes: bytes, niche: str = "general", topic_fi
 
     cfg = get_nine_router_config()
     if not cfg.base_url:
-        raise RuntimeError("9Router base URL not configured — cannot classify Facebook photos")
+        raise RuntimeError("Router base URL not configured — cannot classify Facebook photos")
 
     from app.services.design_images import STRONG_VISION_MODELS, _vision_datauri, _vision_chat
 

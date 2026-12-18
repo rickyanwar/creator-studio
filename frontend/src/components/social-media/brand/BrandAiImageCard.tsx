@@ -104,7 +104,7 @@ export function BrandAiImageCard({
           </span>
           {quotaPct !== null && quotaPct !== undefined && (
             <span className="border-l border-divider-soft pl-3">
-              Codex 5 h quota: <b>{quotaPct}%</b> <span className="opacity-70">(from 9Router)</span>
+              Codex 5 h quota: <b>{quotaPct}%</b> <span className="opacity-70">(from Router)</span>
             </span>
           )}
         </div>
