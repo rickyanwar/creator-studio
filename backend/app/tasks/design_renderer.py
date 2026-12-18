@@ -393,7 +393,7 @@ def select_image_for_job(db, job, fanpage, article, exclude_marker: str | None =
     """
     from sqlalchemy import or_
     from app.models.gallery import GalleryImage
-    from app.services.gallery_filters import not_keyword_mismatch, not_label_pending
+    from app.services.gallery_filters import not_keyword_mismatch, not_label_pending, not_pinterest
     from app.services.design_images import (
         niche_keywords, source_news_main, fetch_topic_datauri,
         _eligible_rows, _mark_gallery_image_used,
@@ -452,7 +452,7 @@ def select_image_for_job(db, job, fanpage, article, exclude_marker: str | None =
             or_(GalleryImage.keyword.in_(matched), GalleryImage.extra_keywords.overlap(matched)),
             GalleryImage.is_deleted == False,
             not_keyword_mismatch(),
-            not_label_pending(),
+            not_label_pending(), not_pinterest(),
         )
         # Cooldown-fresh only here — a stale match isn't allowed to win over
         # the fresh Getty/Google search below just because it exists.
@@ -1135,6 +1135,69 @@ def render_discussion(self, job_id: int):
         db.close()
 
 
+def pinterest_queue(wants_restore) -> str:
+    """AI image edits go to the visual worker; plain photos and cards stay on the default queue."""
+    return "visual" if wants_restore else "celery"
+
+
+def _post_pinterest_photo(db, job, fanpage, gallery_image, reason: str) -> None:
+    """Post the (already-upscaled, see image_downloader._fetch_and_store) photo as it is: no crop, no overlay.
+
+    Brands can have Codex make the photo clearer first and get a long article as post text; when either does not
+    work out the post keeps the original photo or its short caption.
+    """
+    from app.models.publish_jobs import PublishJobStatus
+    from app.models.target_fanpages import PublishMode
+    from app.services.fb_share.group_jobs import is_group_only
+    from app.services.fanpage_caption import caption_settings
+    from app.services.photo_restore import restore_photo
+    from app.services.pinterest_article import article_language, with_hashtags_of, write_article
+
+    job_id, fanpage_id = job.id, fanpage.id
+    photo_path, photo_url, photo_id = gallery_image.local_path, gallery_image.public_url, gallery_image.id
+    title, description, caption = job.design_title or "", job.design_caption or "", getattr(job, "ai_generated_caption", None) or ""
+    wants_restore = bool(getattr(fanpage, "pinterest_ai_restore", False))
+    # A caption that is already long was written earlier (a retry) or by hand.
+    wants_article = bool(getattr(fanpage, "pinterest_long_article", False)) and len(caption) < _SHORT_PIN_CAPTION_MAX
+    niche = (getattr(fanpage, "mode2_gallery_niches", None) or [None])[0] or fanpage.name
+    language = (
+        article_language(caption_settings(fanpage).language, getattr(fanpage, "target_country", None)) if wants_article else ""
+    )
+    release_read_tx(db)
+
+    article = restored_path = engine_note = None
+    if wants_article:
+        article = write_article(
+            title=title, description=description, niche=niche, language=language, fanpage_id=fanpage_id,
+        )
+    if wants_restore:
+        restored_path, problem = restore_photo(
+            db, photo_path, fanpage_id=fanpage_id, out_dir=Path(settings.storage_base_path) / "designs",
+        )
+        engine_note = f"Original photo: {problem[:150]}" if problem else "Codex made the original photo clearer"
+
+    job.design_image_path = restored_path or photo_path
+    job.design_image_url = (
+        f"{settings.storage_base_url.rstrip('/')}/designs/{Path(restored_path).name}" if restored_path else photo_url
+    )
+    if article:
+        job.ai_generated_caption = with_hashtags_of(article, caption)
+    job.design_template_id = None
+    job.last_image_marker = f"gallery:{photo_id}"
+    job.design_engine = "codex" if restored_path else ("original" if wants_restore else "template")
+    job.design_engine_note = engine_note
+    job.status = PublishJobStatus.pending_publish
+    job.last_error = None
+    gallery_image.is_used = True
+    gallery_image.last_used_at = datetime.now(timezone.utc).replace(tzinfo=None)
+    db.commit()
+    logger.info("Pinterest: job %d posted directly (%s; photo: %s; article: %s)",
+                job_id, reason, engine_note or "as it is", "yes" if article else "no")
+    if fanpage.pinterest_publish_mode == PublishMode.auto or is_group_only(db, job_id):
+        from app.tasks.publisher import publish_job
+        publish_job.delay(job_id)
+
+
 @celery_app.task(name="app.tasks.design_renderer.render_pinterest", bind=True, max_retries=2)
 def render_pinterest(self, job_id: int):
     """Render a Mode 5 Pinterest card: the exact photo a consumed
@@ -1187,6 +1250,11 @@ def render_pinterest(self, job_id: int):
 
         image_bytes = Path(gallery_image.local_path).read_bytes()
 
+        # The brand can ask for every Pinterest photo to be posted without a template.
+        if getattr(fanpage, "pinterest_post_direct", False):
+            _post_pinterest_photo(db, job, fanpage, gallery_image, "brand posts photos directly")
+            return
+
         # No dedicated Mode 5 template setting — reuses the same Quote/News
         # pools Mode 2/3 already have, per the user's own call ("bisa
         # memilih template news atau quote, tergantung jenis kontennya").
@@ -1207,34 +1275,10 @@ def render_pinterest(self, job_id: int):
         # A photo that doesn't crop well onto this template (landscape, no
         # detected face — see photo_crops_well's docstring for why no
         # automatic fix was kept for that case) skips the template
-        # entirely and posts directly: the (already-upscaled, see
-        # image_downloader._fetch_and_store) source photo as its own post
-        # image, title/description as plain post text — no crop, no
-        # overlay. Per the user's own call for Mode 5: don't force a bad
-        # crop onto a photo that was never going to fit.
-        # The brand can also ask for every Pinterest photo to be posted this way.
-        post_direct = bool(getattr(fanpage, "pinterest_post_direct", False))
-        if post_direct or not photo_crops_well(image_bytes, template.canvas_width, template.canvas_height):
-            job.design_image_path = gallery_image.local_path
-            job.design_image_url = gallery_image.public_url
-            job.design_template_id = None
-            job.last_image_marker = f"gallery:{gallery_image.id}"
-            job.design_engine = "template"
-            job.design_engine_note = None
-            job.status = PublishJobStatus.pending_publish
-            job.last_error = None
-            if gallery_image:
-                gallery_image.is_used = True
-                gallery_image.last_used_at = datetime.now(timezone.utc).replace(tzinfo=None)
-            db.commit()
-            logger.info(
-                "Pinterest: job %d posted directly (%s, template %d)",
-                job_id, "brand posts photos directly" if post_direct else "photo doesn't crop well", template.id,
-            )
-            from app.services.fb_share.group_jobs import is_group_only
-            if fanpage.pinterest_publish_mode == PublishMode.auto or is_group_only(db, job.id):
-                from app.tasks.publisher import publish_job
-                publish_job.delay(job.id)
+        # entirely and posts directly. Per the user's own call for Mode 5:
+        # don't force a bad crop onto a photo that was never going to fit.
+        if not photo_crops_well(image_bytes, template.canvas_width, template.canvas_height):
+            _post_pinterest_photo(db, job, fanpage, gallery_image, "photo doesn't crop well")
             return
 
         image_src = f"data:image/jpeg;base64,{base64.b64encode(image_bytes).decode()}"
@@ -1868,6 +1912,9 @@ def _defer_job(db, job, exc) -> None:
     db.commit()
 
 
+# Longer Pinterest captions are articles already.
+_SHORT_PIN_CAPTION_MAX = 900
+
 _INTERRUPTED_RENDER_ERROR = "Recovered from a stuck 'rendering' state (likely an interrupted worker) — retried automatically."
 
 
@@ -2007,7 +2054,7 @@ def render_pending_designs():
         # discussion — no manual Designer-canvas path, render_pinterest
         # itself gates auto-*publish* on pinterest_publish_mode.
         pjobs = (
-            db.query(PublishJob.id)
+            db.query(PublishJob.id, TargetFanpage.pinterest_ai_restore)
             .join(TargetFanpage, TargetFanpage.id == PublishJob.fanpage_id)
             .filter(
                 PublishJob.status == PublishJobStatus.pending_design,
@@ -2017,8 +2064,8 @@ def render_pending_designs():
             .limit(10)
             .all()
         )
-        for (job_id,) in pjobs:
-            render_pinterest.delay(job_id)
+        for job_id, wants_restore in pjobs:
+            render_pinterest.apply_async(args=[job_id], queue=pinterest_queue(wants_restore))
 
         # Mode 6 Facebook-photo cards: same "always auto-render" reasoning as
         # Pinterest. _consume_one only dispatches the render itself when the

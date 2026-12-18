@@ -196,6 +196,11 @@ class TargetFanpage(Base):
     pinterest_allow_low_quality = Column(Boolean, default=False, nullable=False, server_default="false")
     # Post the Pinterest photo itself (title/description as post text), never on a card template.
     pinterest_post_direct = Column(Boolean, default=False, nullable=False, server_default="false")
+    # Only used with pinterest_post_direct: one Codex edit makes the photo clearer, and the post text is a long article.
+    pinterest_ai_restore = Column(Boolean, default=False, nullable=False, server_default="false")
+    pinterest_long_article = Column(Boolean, default=False, nullable=False, server_default="false")
+    # ChatGPT names what the photo shows; a second model has to agree.
+    pinterest_chatgpt_identify = Column(Boolean, default=False, nullable=False, server_default="false")
 
     # ── Mode 6: Facebook photo recreate ────────────
     # Clone another Facebook page's (not this fanpage's own) `/photos`

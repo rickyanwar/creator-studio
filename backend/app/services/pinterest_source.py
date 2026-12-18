@@ -199,6 +199,15 @@ def build_idea_from_candidate(db, fanpage, candidate, source_type: str):
     if not allow_low_quality and _is_low_quality_photo(image_bytes):
         return _reject("low quality pixel math")
 
+    # Pins are often landscape photos turned sideways to fill a phone screen.
+    from app.services.photo_orientation import make_upright
+    upright_size = make_upright(item.local_path)
+    if upright_size is None:
+        return _reject("cannot tell which way is up")
+    if upright_size != (item.width, item.height):
+        item.width, item.height = upright_size
+    image_bytes = Path(item.local_path).read_bytes()
+
     if vision_has_watermark(image_bytes):
         return _reject("watermark detected")
 
@@ -208,8 +217,14 @@ def build_idea_from_candidate(db, fanpage, candidate, source_type: str):
     # Content-sourcing persona for Pinterest (what to search/pick) is a mode-specific
     # setting, not a caption setting, so it stays per-mode (owner decision 2026-10-12).
     custom_prompt = fanpage.pinterest_custom_prompt or ""
-    if candidate.description:
-        result = vision_check_pin_description(image_bytes, candidate.description, niche, custom_prompt)
+    claim = candidate.description
+    if getattr(fanpage, "pinterest_chatgpt_identify", False):
+        from app.services.pinterest_identify import identify_twice
+        claim = identify_twice(image_bytes, niche, claim or "", fanpage.id)
+        if not claim:
+            return _reject("two models do not agree on what the photo shows")
+    if claim:
+        result = vision_check_pin_description(image_bytes, claim, niche, custom_prompt)
         ok, title, description = result["valid"], result["title"], result["description"]
     else:
         result = vision_identify_pin_subject(image_bytes, niche, custom_prompt)

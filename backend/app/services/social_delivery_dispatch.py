@@ -445,6 +445,15 @@ PLATFORM_ACCEPTED_MEDIA: dict[str, set[str]] = {
 _HASHTAG_RE = re.compile(r"#\w+")
 
 
+def _short_pinterest_caption(delivery) -> str | None:
+    """The one or two sentence text of a Pinterest post, for platforms where its article does not fit."""
+    job = delivery.publish_job
+    content_type = getattr(job, "content_type", None)
+    if getattr(content_type, "value", content_type) != "pinterest_content":
+        return None
+    return getattr(job, "design_caption", None)
+
+
 def truncate_caption_for_platform(
     caption: str, platform: str
 ) -> tuple[str, bool, str | None]:
@@ -599,6 +608,8 @@ def dispatch_repliz_delivery(
         return delivery
 
     caption, ok, err = truncate_caption_for_platform(caption, platform)
+    if not ok and (short_caption := _short_pinterest_caption(delivery)):
+        caption, ok, err = truncate_caption_for_platform(short_caption, platform)
     if not ok:
         delivery.state = "skipped"
         delivery.last_error = err

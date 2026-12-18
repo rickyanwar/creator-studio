@@ -54,7 +54,7 @@ LANE_OWNED_FIELDS = frozenset({
     # Pinterest
     "pinterest_enabled", "pinterest_publish_mode", "pinterest_daily_count",
     "pinterest_source_mode", "pinterest_custom_prompt", "pinterest_allow_low_quality",
-    "pinterest_post_direct",
+    "pinterest_post_direct", "pinterest_ai_restore", "pinterest_long_article", "pinterest_chatgpt_identify",
     # Facebook photo recreate
     "facebook_photo_enabled", "facebook_photo_publish_mode", "facebook_photo_daily_count",
     "facebook_photo_topic_filter", "qa_facebook_enabled",

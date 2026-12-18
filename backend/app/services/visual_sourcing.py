@@ -29,7 +29,7 @@ from sqlalchemy import func, cast, String
 from app.models.gallery import GalleryKeyword, GalleryImage
 from app.models.f1_drivers import F1Driver
 from app.services import photo_usage
-from app.services.gallery_filters import not_keyword_mismatch, not_label_pending
+from app.services.gallery_filters import not_keyword_mismatch, not_label_pending, not_pinterest
 from app.services.ig_content_classifier import PostAnalysis, is_f1_niche
 from app.services.design_images import (
     STRONG_VISION_MODELS,
@@ -413,7 +413,7 @@ def _find_inset_pick(
         GalleryImage.is_deleted == False,
         GalleryImage.label == label,
         not_keyword_mismatch(),
-        not_label_pending(),
+        not_label_pending(), not_pinterest(),
     )
     if exclude_ids:
         base_query = base_query.filter(GalleryImage.id.notin_(exclude_ids))
@@ -713,7 +713,7 @@ def plan_photos(db, analysis: PostAnalysis, layout: str, niche: str, source_imag
                     GalleryImage.label == label,
                     width_condition,
                     not_keyword_mismatch(),
-                    not_label_pending(),
+                    not_label_pending(), not_pinterest(),
                 )
                 if exclude_ids:
                     base_query = base_query.filter(GalleryImage.id.notin_(exclude_ids))
@@ -916,7 +916,7 @@ def plan_photos(db, analysis: PostAnalysis, layout: str, niche: str, source_imag
                     GalleryImage.is_deleted == False,
                     GalleryImage.label == w_labels.get('hero', 'face'),
                     not_keyword_mismatch(),
-                    not_label_pending(),
+                    not_label_pending(), not_pinterest(),
                 )
                 if exclude_ids:
                     base_query = base_query.filter(GalleryImage.id.notin_(exclude_ids))

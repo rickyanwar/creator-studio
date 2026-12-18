@@ -86,6 +86,8 @@ celery_app.conf.update(
         "app.tasks.yt_clip.analyze_video": {"queue": "video"},
         "app.tasks.yt_clip_render.render_youtube_clip": {"queue": "video"},
         "app.tasks.ai_video_finalize.finalize_ai_video": {"queue": "video"},
+        # Downloads pins and asks several vision models per photo: minutes, so not on the default queue.
+        "app.tasks.pinterest.generate_pinterest_content": {"queue": "gallery"},
         "app.tasks.ai_video_prepare.prepare_ai_video_ideas": {"queue": "gallery"},
         "app.tasks.ai_video_plan.top_up_ai_video_ideas": {"queue": "gallery"},
         "app.tasks.ai_video_brand_safe.rewrite_job_brand_safe": {"queue": "gallery"},

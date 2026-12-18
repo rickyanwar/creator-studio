@@ -129,6 +129,9 @@ export interface Fanpage {
   pinterest_hashtag_count: number;
   pinterest_allow_low_quality: boolean;
   pinterest_post_direct: boolean;
+  pinterest_ai_restore: boolean;
+  pinterest_long_article: boolean;
+  pinterest_chatgpt_identify: boolean;
   // ── Mode 6: Facebook photo recreate ──
   facebook_photo_enabled: boolean;
   facebook_photo_publish_mode: PublishMode;

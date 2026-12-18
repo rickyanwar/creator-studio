@@ -206,8 +206,10 @@ def _consume_one(db, fanpage) -> bool:
     )
 
     if fanpage.pinterest_publish_mode == PublishMode.auto:
-        from app.tasks.design_renderer import render_pinterest
-        render_pinterest.apply_async(args=[job.id], countdown=random.randint(5, 90))
+        from app.tasks.design_renderer import pinterest_queue, render_pinterest
+        render_pinterest.apply_async(
+            args=[job.id], countdown=random.randint(5, 90), queue=pinterest_queue(fanpage.pinterest_ai_restore),
+        )
 
     return True
 

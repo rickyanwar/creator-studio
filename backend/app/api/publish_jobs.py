@@ -260,6 +260,7 @@ def get_design_payload(job_id: int, db: DB, _: CurrentUser):
         from sqlalchemy import or_
         from app.services.design_images import niche_keywords
 
+        from app.services.gallery_filters import not_pinterest
         pool = niche_keywords(db, fanpage.mode2_gallery_niches)
         imgs = (
             db.query(GalleryImage)
@@ -268,6 +269,7 @@ def get_design_payload(job_id: int, db: DB, _: CurrentUser):
                 # tagged with a pool keyword as a secondary (extra) tag.
                 or_(GalleryImage.keyword.in_(pool), GalleryImage.extra_keywords.overlap(pool)),
                 GalleryImage.is_deleted == False,
+                not_pinterest(),
             )
             .order_by(GalleryImage.is_used.asc(), GalleryImage.downloaded_at.desc())
             .limit(24)

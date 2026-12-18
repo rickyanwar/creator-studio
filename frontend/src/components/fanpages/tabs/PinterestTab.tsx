@@ -168,6 +168,51 @@ export function PinterestTab({
               </span>
             </label>
 
+            <label className="flex items-start gap-3 rounded-lg border border-line p-3 cursor-pointer">
+              <input
+                type="checkbox"
+                className="mt-0.5 w-4 h-4 rounded accent-pri"
+                checked={Boolean(form.pinterest_ai_restore)} disabled={!form.pinterest_post_direct}
+                onChange={(e) => set("pinterest_ai_restore", e.target.checked)}
+              />
+              <span>
+                <span className="block text-sm font-medium text-text">Make photos clearer with AI</span>
+                <span className="block text-[11px] text-text2 mt-0.5">
+                  Codex cleans and sharpens the photo once and keeps its full frame and vintage look. Needs posting without a template.
+                </span>
+              </span>
+            </label>
+
+            <label className="flex items-start gap-3 rounded-lg border border-line p-3 cursor-pointer">
+              <input
+                type="checkbox"
+                className="mt-0.5 w-4 h-4 rounded accent-pri"
+                checked={Boolean(form.pinterest_long_article)} disabled={!form.pinterest_post_direct}
+                onChange={(e) => set("pinterest_long_article", e.target.checked)}
+              />
+              <span>
+                <span className="block text-sm font-medium text-text">Write a long article</span>
+                <span className="block text-[11px] text-text2 mt-0.5">
+                  The post text becomes a 350 to 450 word article for search, written from Wikipedia facts. Needs posting without a template.
+                </span>
+              </span>
+            </label>
+
+            <label className="flex items-start gap-3 rounded-lg border border-line p-3 cursor-pointer">
+              <input
+                type="checkbox"
+                className="mt-0.5 w-4 h-4 rounded accent-pri"
+                checked={Boolean(form.pinterest_chatgpt_identify)}
+                onChange={(e) => set("pinterest_chatgpt_identify", e.target.checked)}
+              />
+              <span>
+                <span className="block text-sm font-medium text-text">Ask ChatGPT what the photo shows</span>
+                <span className="block text-[11px] text-text2 mt-0.5">
+                  ChatGPT names the car, driver and season, and a second AI has to agree. Photos nobody can name are skipped.
+                </span>
+              </span>
+            </label>
+
             {/* Curated reference links */}
             <div className="border-t border-line pt-4 space-y-3">
               <div>

@@ -99,6 +99,9 @@ class FanpageBase(BaseModel):
     pinterest_hashtag_count: int = 5
     pinterest_allow_low_quality: bool = False
     pinterest_post_direct: bool = False
+    pinterest_ai_restore: bool = False
+    pinterest_long_article: bool = False
+    pinterest_chatgpt_identify: bool = False
 
     # ── Mode 6: Facebook photo recreate ──
     facebook_photo_enabled: bool = False

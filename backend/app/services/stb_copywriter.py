@@ -163,9 +163,11 @@ def generate_stb_copy(
     endpoint: StbCopywriterEndpoint,
     prompt: str,
     *,
+    image_url: str | None = None,
+    read_timeout_s: float = _READ_TIMEOUT_S,
     transport: httpx.BaseTransport | None = None,
 ) -> str:
-    """Send a single non-retrying chat completion request to the STB copywriter."""
+    """Send a single non-retrying chat completion request to the STB copywriter, with a photo (data URI) if given."""
     if not isinstance(endpoint, StbCopywriterEndpoint) or not endpoint.url:
         raise StbCopywriterUnavailable("invalid_url", "STB copywriter endpoint is invalid")
     _validate_httpx_url(endpoint.url, "STB copywriter endpoint URL is invalid")
@@ -176,7 +178,7 @@ def generate_stb_copy(
     if not isinstance(prompt, str) or not prompt.strip():
         raise ValueError("prompt must be a non-empty string")
 
-    timeout = httpx.Timeout(_READ_TIMEOUT_S, connect=_CONNECT_TIMEOUT_S, read=_READ_TIMEOUT_S)
+    timeout = httpx.Timeout(read_timeout_s, connect=_CONNECT_TIMEOUT_S, read=read_timeout_s)
     client_kwargs: dict = {
         "timeout": timeout,
         "follow_redirects": False,
@@ -186,9 +188,12 @@ def generate_stb_copy(
         client_kwargs["transport"] = transport
 
     headers = {"Authorization": f"Bearer {secret}"}
+    content: str | list[dict] = prompt
+    if image_url:
+        content = [{"type": "text", "text": prompt}, {"type": "image_url", "image_url": {"url": image_url}}]
     payload = {
         "model": STB_COPYWRITER_MODEL,
-        "messages": [{"role": "user", "content": prompt}],
+        "messages": [{"role": "user", "content": content}],
     }
 
     try:

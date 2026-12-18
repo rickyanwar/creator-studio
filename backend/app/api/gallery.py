@@ -11,6 +11,7 @@ from enum import Enum
 from app.api.deps import CurrentUser, DB, GalleryUser
 from app.config import get_settings
 from app.services.gallery_files import remove_files
+from app.services.gallery_filters import not_pinterest
 
 router = APIRouter(prefix="/gallery", tags=["gallery"])
 settings = get_settings()
@@ -163,7 +164,7 @@ def list_people(db: DB, _: GalleryUser, niche: Optional[str] = None):
             func.count(GalleryImage.id).label("count"),
         )
         .outerjoin(GalleryKeyword, GalleryKeyword.keyword == GalleryImage.keyword)
-        .filter(GalleryImage.is_deleted == False)
+        .filter(GalleryImage.is_deleted == False, not_pinterest())
     )
     if niche:
         q = q.filter(GalleryKeyword.niche == niche)
@@ -499,7 +500,7 @@ def list_images(
     if deleted and user.role != "admin":
         raise HTTPException(status_code=403, detail="Admin access required")
 
-    q = db.query(GalleryImage).filter(GalleryImage.is_deleted == bool(deleted))
+    q = db.query(GalleryImage).filter(GalleryImage.is_deleted == bool(deleted), not_pinterest())
     if deleted:
         # Only reviewer deletions: admin, quality-gate and eviction rows would fill the pages with photos nobody can restore.
         q = q.filter(GalleryImage.deleted_by.in_(db.query(User.username).filter(User.role == "gallery_editor")))

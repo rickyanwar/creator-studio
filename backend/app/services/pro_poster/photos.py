@@ -18,7 +18,7 @@ from typing import Any
 from sqlalchemy import String, cast, func, or_
 
 from app.models.gallery import GalleryImage
-from app.services.gallery_filters import not_keyword_mismatch, not_label_pending
+from app.services.gallery_filters import not_keyword_mismatch, not_label_pending, not_pinterest
 from app.services import design_images, photo_usage, speaker_design
 from app.services.pro_poster.brief import _SERIES_ALIASES, _normalize_series
 from app.services.pro_poster.types import (
@@ -205,7 +205,7 @@ def _query_person_rows(db, names: list[str]) -> list[GalleryImage]:
     try:
         return (
             db.query(GalleryImage)
-            .filter(GalleryImage.is_deleted.is_(False), or_(*conditions), not_keyword_mismatch(), not_label_pending())
+            .filter(GalleryImage.is_deleted.is_(False), or_(*conditions), not_keyword_mismatch(), not_label_pending(), not_pinterest())
             .order_by(
                 *photo_usage.pool_order(
                     func.coalesce(GalleryImage.captured_at, GalleryImage.downloaded_at).desc(),
@@ -217,7 +217,7 @@ def _query_person_rows(db, names: list[str]) -> list[GalleryImage]:
     except Exception as exc:
         logger.debug("_query_person_rows failed: %s", exc)
         try:
-            return db.query(GalleryImage).filter(GalleryImage.is_deleted.is_(False), not_keyword_mismatch(), not_label_pending()).all()
+            return db.query(GalleryImage).filter(GalleryImage.is_deleted.is_(False), not_keyword_mismatch(), not_label_pending(), not_pinterest()).all()
         except Exception:
             return []
 
@@ -245,7 +245,7 @@ def _query_context_rows(db, series: str) -> list[GalleryImage]:
         hasattr(db, "bind") and db.bind and getattr(db.bind, "dialect", None) and db.bind.dialect.name == "sqlite"
     )
     try:
-        query = db.query(GalleryImage).filter(GalleryImage.is_deleted.is_(False), not_keyword_mismatch(), not_label_pending())
+        query = db.query(GalleryImage).filter(GalleryImage.is_deleted.is_(False), not_keyword_mismatch(), not_label_pending(), not_pinterest())
         if series:
             series_list = _get_series_aliases(series)
             if is_sqlite:
@@ -266,7 +266,7 @@ def _query_context_rows(db, series: str) -> list[GalleryImage]:
     except Exception as exc:
         logger.debug("_query_context_rows failed: %s", exc)
         try:
-            return db.query(GalleryImage).filter(GalleryImage.is_deleted.is_(False), not_keyword_mismatch(), not_label_pending()).all()
+            return db.query(GalleryImage).filter(GalleryImage.is_deleted.is_(False), not_keyword_mismatch(), not_label_pending(), not_pinterest()).all()
         except Exception:
             return []
 

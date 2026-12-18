@@ -22,7 +22,7 @@ from sqlalchemy import String, cast, func, or_
 
 from app.database import release_read_tx
 from app.models.gallery import GalleryImage
-from app.services.gallery_filters import not_keyword_mismatch, not_label_pending
+from app.services.gallery_filters import not_keyword_mismatch, not_label_pending, not_pinterest
 from app.services import design_images, visual_engine
 from app.services.local_layout import adapters as local_layout_adapters, service as local_layout_service
 from app.services.local_layout.echo import is_upload_echo
@@ -156,7 +156,7 @@ def _rows(db, names: list[str]) -> list[GalleryImage]:
             conds.append(GalleryImage.extra_keywords.any(variant))
         conditions.extend(conds)
     return (db.query(GalleryImage)
-            .filter(GalleryImage.is_deleted.is_(False), or_(*conditions), not_keyword_mismatch(), not_label_pending())
+            .filter(GalleryImage.is_deleted.is_(False), or_(*conditions), not_keyword_mismatch(), not_label_pending(), not_pinterest())
             .order_by(
                 *photo_usage.pool_order(
                     func.coalesce(GalleryImage.captured_at, GalleryImage.downloaded_at).desc(),
