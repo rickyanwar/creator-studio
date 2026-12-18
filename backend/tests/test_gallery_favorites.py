@@ -689,6 +689,17 @@ def test_a_human_check_overrules_the_automatic_quality_labels(monkeypatch):
     assert usable(reviewed_at=now) is False  # no face found
 
 
+def test_checked_photos_go_before_the_pick_of_the_photo_plan(db_session):
+    """The plan only looks at upright photos, so a checked landscape photo must still win (job 28289)."""
+    from app.services.local_layout.types import SourcePhoto
+    now = datetime.now(timezone.utc).replace(tzinfo=None)
+    db_session.add_all([_make_gallery_row(1), _make_gallery_row(2, reviewed_at=now), _make_gallery_row(3), _make_gallery_row(4, is_favorite=True)])
+    db_session.commit()
+    photos = [SourcePhoto(f"/g/{i}.jpg", subject="x", gallery_image_id=i) for i in (1, 2, 3, 4)] + [SourcePhoto("/web.jpg", subject="x")]
+    assert [p.gallery_image_id for p in photo_usage.approved_photos_first(db_session, photos)] == [2, 4, 1, 3, None]
+    assert photo_usage.approved_photos_first(None, photos) == photos
+
+
 # ── Addendum c & d: usage recording across all card paths ─────────────────────
 
 

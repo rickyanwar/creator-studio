@@ -3,7 +3,7 @@ import io
 from types import SimpleNamespace
 
 import pytest
-from PIL import Image
+from PIL import Image, ImageDraw
 
 from app.services import source_inset
 from app.services.local_layout import adapters, engine, formats, roles
@@ -32,12 +32,38 @@ def test_only_a_plausible_circle_box_is_used(box, ok):
     assert (source_inset.valid_box(box) is not None) is ok
 
 
-def test_crop_trims_the_ring_and_saves(tmp_path, monkeypatch):
-    monkeypatch.setattr(source_inset, "_ask_box", lambda image, person: {"inset": True, "x0": 60 / 1080, "y0": 60 / 1350, "x1": 460 / 1080, "y1": 460 / 1350})
-    path = source_inset.crop_source_inset(_card(), "Jeremy Clarkson", tmp_path)
-    crop = Image.open(path)
-    assert crop.size == (320, 320)                      # 400 px box minus 10% on every side
-    assert crop.getpixel((160, 160))[0] > 150           # the photo inside, not the dark card
+def _circle_card(cx, cy, *, r=250, ring=(255, 255, 255)) -> bytes:
+    """Red circle photo with a green rim zone just inside a 10 px ring, on a dark card."""
+    img = Image.new("RGB", (1080, 1350), (20, 20, 20))
+    draw = ImageDraw.Draw(img)
+    for radius, colour in ((r, ring), (r - 10, (30, 170, 30)), (r - 40, (200, 30, 30))):
+        draw.ellipse((cx - radius, cy - radius, cx + radius, cy + radius), fill=colour)
+    out = io.BytesIO()
+    img.save(out, "JPEG", quality=95)
+    return out.getvalue()
+
+
+def _box_of(cx, cy, r=250, error=0.0):
+    """The box vision returns, `error` (share of the picture) too large; it ends at the picture edge."""
+    edges = ((cx - r) / 1080 - error, (cy - r) / 1350 - error, (cx + r) / 1080 + error, (cy + r) / 1350 + error)
+    return dict(zip(("x0", "y0", "x1", "y1"), (min(1.0, max(0.0, e)) for e in edges)), inset=True)
+
+
+@pytest.mark.parametrize("cx, cy, error", [(330, 330, 0.0), (330, 330, 0.015), (235, 380, 0.0), (850, 380, 0.0)])
+def test_the_whole_circle_photo_is_kept_without_its_ring(tmp_path, monkeypatch, cx, cy, error):
+    monkeypatch.setattr(source_inset, "_ask_box", lambda image, person: _box_of(cx, cy, error=error))
+    crop = Image.open(source_inset.crop_source_inset(_circle_card(cx, cy), "Max Verstappen", tmp_path))
+    side = crop.size[0]
+    assert crop.size == (side, side) and 455 <= side <= 482     # 480 px inside the ring
+    red, green, _ = crop.getpixel((side // 2, 8))
+    assert green > red                                          # the rim zone at the top is still there
+    assert all(min(crop.getpixel((side // 2, y))) < 150 for y in range(side))  # no white ring
+
+
+def test_a_circle_without_a_white_ring_is_trimmed_a_little(tmp_path, monkeypatch):
+    monkeypatch.setattr(source_inset, "_ask_box", lambda image, person: _box_of(330, 330))
+    crop = Image.open(source_inset.crop_source_inset(_circle_card(330, 330, ring=(200, 20, 20)), "X", tmp_path))
+    assert crop.size == (450, 450)
 
 
 def test_vision_error_means_no_crop(tmp_path, monkeypatch):

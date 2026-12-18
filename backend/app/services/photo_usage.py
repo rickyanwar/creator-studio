@@ -174,6 +174,28 @@ def keep_checked(rows: Iterable[Any], now: datetime | None = None) -> list[Any]:
     return [row for row, is_rest in zip(rows_list, is_rest_flags) if not is_rest]
 
 
+def approved_photos_first(db: Any, photos: Sequence[Any]) -> list[Any]:
+    """Photos a person checked or liked before the others, both in the caller's order.
+
+    The photo plan only looks at upright photos, so its pick must not shut out a checked landscape photo.
+    """
+    ids = {p.gallery_image_id for p in photos if isinstance(p.gallery_image_id, int) and not isinstance(p.gallery_image_id, bool)}
+    if len(photos) < 2 or not ids or not callable(getattr(db, "query", None)):
+        return list(photos)
+    try:
+        approved = {
+            row[0] for row in db.query(GalleryImage.id)
+            .filter(GalleryImage.id.in_(ids), or_(GalleryImage.is_favorite.is_(True), GalleryImage.reviewed_at.is_not(None)))
+            .all()
+        }
+    except SoftTimeLimitExceeded:
+        raise
+    except Exception as exc:
+        logger.warning("photo approval lookup failed: %s", exc)
+        return list(photos)
+    return sorted(photos, key=lambda photo: photo.gallery_image_id not in approved)
+
+
 def fresh_photos_first(db: Any, photos: Sequence[Any]) -> tuple[Any, ...]:
     """Keep the caller's quality order, moving photos used within RECENT_USE_DAYS to the end (oldest use first)."""
     ids = sorted({

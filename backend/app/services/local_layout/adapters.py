@@ -9,7 +9,7 @@ from typing import Any, Collection, Sequence
 from celery.exceptions import SoftTimeLimitExceeded
 
 from app.database import release_read_tx
-from app.services import design_images
+from app.services import design_images, photo_usage
 from app.services.local_layout import roles, service, vehicle_check
 from app.services.local_layout.formats import ImageFormat
 from app.services.local_layout.photo_sources import (
@@ -214,7 +214,7 @@ def _ig_people_photos(
         second = add_verified_portraits(
             db, decision.second, second, limit=IG_SECOND_EXTRA_PHOTOS, exclude_paths=plan_paths | main_paths, used_keys=used_keys,
         )
-    return main, second
+    return photo_usage.approved_photos_first(db, main), photo_usage.approved_photos_first(db, second)
 
 
 def with_source_inset(

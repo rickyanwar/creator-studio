@@ -18,8 +18,14 @@ _CACHE_KIND = "source_inset_box"
 # Measured on source cards: a circle covers 2-25% of the picture. Smaller is a badge, larger is the photo itself.
 MIN_AREA, MAX_AREA = 0.015, 0.30
 MAX_ASPECT = 1.6
-# Share of the box trimmed on every side so the white ring and its shadow stay out.
-RING_TRIM = 0.10
+# The ring is located in the pixels, so the whole circle photo is kept: trimming 10% per side cut the hair, the chin
+# and the crying hand of job 28289. Without a clear white ring (other colour, no ring) the edge is trimmed a little.
+RING_TRIM_UNKNOWN = 0.05
+RING_WHITE = 190          # darkest channel of a ring pixel
+RING_MIN_SHARE = 0.55     # visible part of the ring; the main person may stand in front of the rest
+RING_INNER_SHARE = 0.15   # below this share the ring has ended
+RING_MARGIN = 0.012       # soft edge of the ring, share of the diameter
+EDGE_TOUCH = 0.01         # a box this close to the picture edge may be cut off by it
 MIN_CROP_PX = 120
 
 _PROMPT = (
@@ -76,8 +82,71 @@ def valid_box(box: dict | None) -> tuple[float, float, float, float] | None:
     return x0, y0, x1, y1
 
 
+def _estimate_circle(box: tuple[float, float, float, float], width: int, height: int) -> tuple[float, float, float]:
+    """(cx, cy, radius) in pixels; a circle that runs out of the picture gets its full size back."""
+    x0, y0, x1, y1 = box[0] * width, box[1] * height, box[2] * width, box[3] * height
+    diameter = max(x1 - x0, y1 - y0)
+
+    def centre(low: float, high: float, size: int) -> float:
+        if high - low < diameter:
+            if low <= EDGE_TOUCH * size:
+                return high - diameter / 2
+            if high >= (1 - EDGE_TOUCH) * size:
+                return low + diameter / 2
+        return (low + high) / 2
+
+    return centre(x0, x1, width), centre(y0, y1, height), diameter / 2
+
+
+def _inner_circle(img, box: tuple[float, float, float, float]) -> tuple[float, float, float]:
+    """(cx, cy, radius) of the photo inside the ring."""
+    import numpy as np
+
+    height, width = img.shape[:2]
+    cx, cy, radius = _estimate_circle(box, width, height)
+    darkest = img.min(axis=2)
+    angles = np.linspace(0, 2 * np.pi, 180, endpoint=False)
+    cos, sin = np.cos(angles), np.sin(angles)
+
+    def white_share(x: float, y: float, r: float) -> float:
+        xs, ys = np.rint(x + r * cos).astype(int), np.rint(y + r * sin).astype(int)
+        seen = (xs >= 0) & (xs < width) & (ys >= 0) & (ys < height)
+        return float((darkest[ys[seen], xs[seen]] > RING_WHITE).mean()) if seen.sum() >= 90 else 0.0
+
+    def best_near(start: tuple[float, float, float], reach: float, steps: int) -> tuple[float, float, float]:
+        offsets = np.linspace(-reach, reach, steps) * radius
+        spots = [(start[0] + dx, start[1] + dy, start[2] + dr) for dr in offsets for dx in offsets for dy in offsets]
+        return max(spots, key=lambda spot: white_share(*spot))
+
+    ring = best_near(best_near((cx, cy, radius), 0.10, 11), 0.02, 9)
+    if white_share(*ring) < RING_MIN_SHARE:
+        return cx, cy, radius * (1 - 2 * RING_TRIM_UNKNOWN)
+    inner = ring[2]
+    while inner > 0.8 * ring[2] and white_share(ring[0], ring[1], inner) > RING_INNER_SHARE:
+        inner -= 1
+    return ring[0], ring[1], inner - RING_MARGIN * 2 * radius
+
+
+def _cut_circle(img, cx: float, cy: float, radius: float):
+    """Square around the circle; everything outside the circle becomes a soft blur of the photo itself."""
+    import cv2
+    import numpy as np
+
+    r = int(radius)
+    x0, y0, side = int(round(cx)) - r, int(round(cy)) - r, 2 * r
+    xs = np.clip(np.arange(x0, x0 + side), 0, img.shape[1] - 1)
+    ys = np.clip(np.arange(y0, y0 + side), 0, img.shape[0] - 1)
+    square = img[np.ix_(ys, xs)].astype(np.float32)
+    mask = np.zeros((side, side), np.float32)
+    cv2.circle(mask, (r, r), r, 1.0, -1)
+    sigma = max(2.0, 0.08 * side)
+    weight = cv2.GaussianBlur(mask, (0, 0), sigma)[..., None]
+    fill = cv2.GaussianBlur(square * mask[..., None], (0, 0), sigma) / np.maximum(weight, 1e-3)
+    return np.where(mask[..., None] > 0, square, fill).clip(0, 255).astype(np.uint8)
+
+
 def crop_source_inset(image: bytes, person: str | None, out_dir: Path) -> str | None:
-    """Path of a JPEG with the source's inset photo (ring trimmed), or None when there is no usable inset.
+    """Path of a JPEG with the whole circle photo of the source (without its ring), or None when there is no usable inset.
 
     Any error means no crop: the caller keeps its own fallback (fail closed).
     """
@@ -85,17 +154,15 @@ def crop_source_inset(image: bytes, person: str | None, out_dir: Path) -> str | 
         box = valid_box(_ask_box(image, person))
         if box is None:
             return None
+        import numpy as np
         from PIL import Image
 
-        img = Image.open(io.BytesIO(image)).convert("RGB")
-        W, H = img.size
-        x0, y0, x1, y1 = box[0] * W, box[1] * H, box[2] * W, box[3] * H
-        dx, dy = (x1 - x0) * RING_TRIM, (y1 - y0) * RING_TRIM
-        crop = img.crop((int(x0 + dx), int(y0 + dy), int(x1 - dx), int(y1 - dy)))
+        img = np.asarray(Image.open(io.BytesIO(image)).convert("RGB"))
+        crop = Image.fromarray(_cut_circle(img, *_inner_circle(img, box)))
         if min(crop.size) < MIN_CROP_PX:
             return None
         out_dir.mkdir(parents=True, exist_ok=True)
-        name = hashlib.sha256(image).hexdigest()[:16] + "_" + hashlib.sha256((person or "").encode()).hexdigest()[:8]
+        name = "c2_" + hashlib.sha256(image).hexdigest()[:16] + "_" + hashlib.sha256((person or "").encode()).hexdigest()[:8]
         path = out_dir / f"{name}.jpg"
         crop.save(path, "JPEG", quality=95)
         return str(path)

@@ -32,6 +32,7 @@ from app.services import photo_usage
 from app.services.gallery_filters import not_keyword_mismatch, not_label_pending
 from app.services.ig_content_classifier import PostAnalysis, is_f1_niche
 from app.services.design_images import (
+    STRONG_VISION_MODELS,
     fetch_subject_datauri,
     _vision_datauri,
     _vision_chat,
@@ -40,6 +41,8 @@ from app.services.design_images import (
 )
 
 logger = logging.getLogger(__name__)
+
+PICK_MAX_TOKENS = 3000  # strong models reason before they answer, and that counts
 
 @dataclass(frozen=True)
 class PhotoPick:
@@ -147,6 +150,14 @@ def _is_person_subject(db, analysis: PostAnalysis | None, subject: str) -> bool:
             pass
 
     return False
+
+def _strong_vision(content: list, context: str) -> str:
+    """Choosing the photo decides the whole card, so agy's strongest model answers first.
+
+    No Codex Sol here (owner 2026-12-19: use it sparingly); the normal vision chain is the fallback.
+    """
+    return _vision_chat(content, max_tokens=PICK_MAX_TOKENS, context=context, preferred_models=STRONG_VISION_MODELS[:1])
+
 
 def wanted_labels(analysis: PostAnalysis, layout: str, db=None, niche: str = "f1") -> dict[str, str]:
     labels = {}
@@ -447,7 +458,7 @@ def _find_inset_pick(
             except Exception:
                 pass
         try:
-            raw = _vision_chat(content, context="vision_pick")
+            raw = _strong_vision(content, "vision_pick")
             idx, shows_hero, matches_context = parse_inset_pick(raw, len(candidates))
         except Exception:
             idx, shows_hero, matches_context = 0, True, False
@@ -536,7 +547,7 @@ def _find_inset_pick(
                         )},
                         {"type": "image_url", "image_url": {"url": uri}}
                     ]
-                    raw_check = _vision_chat(check_content, context="vision_pick")
+                    raw_check = _strong_vision(check_content, "vision_pick")
                     try:
                         parsed_jina = json.loads(re.search(r'\{.*?\}', raw_check, re.DOTALL).group())
                         shows_hero = bool(parsed_jina.get('shows_hero_person', True))
@@ -659,7 +670,7 @@ def plan_photos(db, analysis: PostAnalysis, layout: str, niche: str, source_imag
                         {"type": "text", "text": prompt},
                         {"type": "image_url", "image_url": {"url": uri}}
                     ]
-                    raw_bbox = _vision_chat(content, context="crop")
+                    raw_bbox = _strong_vision(content, "crop")
                     bbox = parse_bbox(raw_bbox)
                     
                     area = (bbox['x1'] - bbox['x0']) * (bbox['y1'] - bbox['y0'])
@@ -756,7 +767,7 @@ def plan_photos(db, analysis: PostAnalysis, layout: str, niche: str, source_imag
                         except Exception:
                             pass
                     try:
-                        raw_idx = _vision_chat(content, context="vision_pick")
+                        raw_idx = _strong_vision(content, "vision_pick")
                         idx = parse_index(raw_idx, len(candidates))
                     except Exception:
                         idx = 0
@@ -953,7 +964,7 @@ def plan_photos(db, analysis: PostAnalysis, layout: str, niche: str, source_imag
                             pass
                             
                     try:
-                        raw_idx = _vision_chat(content, context="vision_pick")
+                        raw_idx = _strong_vision(content, "vision_pick")
                         idx, same_person, diff_pose = parse_whatif_alt_pick(raw_idx, len(candidates))
                     except Exception:
                         idx, same_person, diff_pose = 0, True, True
