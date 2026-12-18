@@ -555,3 +555,17 @@ def test_next_post_comes_from_the_delivery_ledger(db_session, client, monkeypatc
     brands = {b["fanpage_id"]: b for b in client.get("/dashboard/stats").json()["brands_today"]}
     assert brands[phone_fp.id]["next_post"].startswith("2026-10-31T18:15")
     assert brands[mixed_fp.id]["next_post"].startswith("2026-10-31T16:00")
+
+
+def test_deleted_jobs_are_not_counted_as_waiting_review(db_session, client):
+    """Eight deleted AI videos kept "Waiting review" at 8 while the queue was empty (2026-12-19)."""
+    fp = TargetFanpage(repliz_account_id="acct-deleted", name="Deleted Brand", timezone="UTC", is_active=True)
+    db_session.add(fp)
+    db_session.flush()
+    db_session.add_all([
+        PublishJob(fanpage_id=fp.id, status=PublishJobStatus.pending_review, is_deleted=is_deleted)
+        for is_deleted in (False, True, True)
+    ])
+    db_session.commit()
+
+    assert client.get("/dashboard/stats").json()["pending_review"] == 1

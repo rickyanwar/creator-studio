@@ -179,6 +179,7 @@ def get_dashboard_stats(db: DB, _: CurrentUser):
     # Pending review
     pending_review = (
         db.query(PublishJob).filter(PublishJob.status == PublishJobStatus.pending_review,
+                                   PublishJob.is_deleted.is_(False),
                                    PublishJob.id.notin_(group_publish_job_ids()),
                                    PublishJob.fanpage_id.notin_(lane_fanpage_ids())).count()
     )
