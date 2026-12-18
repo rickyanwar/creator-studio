@@ -1,11 +1,14 @@
 """Tests for Flickr gallery source integration in image_downloader.py."""
-from datetime import date, datetime, timezone, timedelta
+from datetime import date, datetime, time as dtime, timezone, timedelta
 from unittest.mock import MagicMock, patch, call
 
 import pytest
 
 from app.services.image_downloader import (
+    FLICKR_FALLBACK_WINDOWS,
     _collect_urls_flickr,
+    _dedup_key,
+    flickr_fallback_window,
     flickr_taken_window,
     download_images,
     DownloadedImage,
@@ -196,3 +199,155 @@ def test_flickr_disabled_setting():
         mock_fetch.assert_not_called()
     assert urls == []
     assert captured == {}
+
+
+# ---------------------------------------------------------------------------
+# 7. Flickr fallback windows
+# ---------------------------------------------------------------------------
+
+def test_flickr_fallback_window_borders():
+    now = datetime(2026, 10, 31, 3, 0, tzinfo=timezone.utc)  # 2026-10-31 10:00 WIB
+    normal_min, normal_max, _ = flickr_taken_window(now)
+
+    expected_bounds = [
+        (7, 2, date(2026, 10, 24), date(2026, 10, 29)),
+        (30, 8, date(2026, 10, 1), date(2026, 10, 23)),
+        (90, 31, date(2026, 8, 2), date(2026, 9, 30)),
+    ]
+    assert FLICKR_FALLBACK_WINDOWS == ((7, 2), (30, 8), (90, 31))
+
+    prev_min = normal_min
+    for days_start, days_end, exp_start, exp_end in expected_bounds:
+        min_ts, max_ts, start_date = flickr_fallback_window(days_start, days_end, now)
+        assert start_date == exp_start
+        assert min_ts == int(datetime.combine(exp_start, dtime.min, tzinfo=_WIB).timestamp())
+        assert max_ts == int(datetime.combine(exp_end, dtime.max, tzinfo=_WIB).timestamp())
+        assert max_ts < prev_min
+        prev_min = min_ts
+
+
+def test_collect_flickr_normal_window_has_photos_no_fallback():
+    now = datetime(2026, 10, 31, 3, 0, tzinfo=timezone.utc)
+    normal_min, _, normal_start = flickr_taken_window(now)
+    fallback_mins = {str(flickr_fallback_window(s, e, now)[0]) for s, e in FLICKR_FALLBACK_WINDOWS}
+
+    page1_md = "![p1](https://live.staticflickr.com/65535/10000000001_abcdef1234_m.jpg)\n"
+
+    def side_effect(url, **kwargs):
+        if f"min_taken_date={normal_min}" in url and "page=1" in url:
+            return page1_md
+        return ""
+
+    with patch("app.services.image_downloader._9router_fetch_markdown", side_effect=side_effect) as mock_fetch:
+        urls, captured = _collect_urls_flickr("charles leclerc", 1, frozenset(), now=now)
+
+    assert urls == ["https://live.staticflickr.com/65535/10000000001_abcdef1234_b.jpg"]
+    assert captured[_dedup_key(urls[0])] == normal_start
+    called_urls = [c[0][0] for c in mock_fetch.call_args_list]
+    assert all(f"min_taken_date={normal_min}" in u for u in called_urls)
+    assert not any(any(f"min_taken_date={m}" in u for m in fallback_mins) for u in called_urls)
+
+
+def test_collect_flickr_fallback_to_7d_when_normal_empty():
+    now = datetime(2026, 10, 31, 3, 0, tzinfo=timezone.utc)
+    w7_min, _, w7_start = flickr_fallback_window(7, 2, now)
+    w30_min, _, _ = flickr_fallback_window(30, 8, now)
+    w90_min, _, _ = flickr_fallback_window(90, 31, now)
+
+    w7_md = "![p1](https://live.staticflickr.com/65535/20000000002_1122334455_m.jpg)\n"
+
+    def side_effect(url, **kwargs):
+        if f"min_taken_date={w7_min}" in url:
+            return w7_md
+        return ""
+
+    with patch("app.services.image_downloader._9router_fetch_markdown", side_effect=side_effect) as mock_fetch:
+        urls, captured = _collect_urls_flickr("charles leclerc", 1, frozenset(), now=now)
+
+    expected_b = "https://live.staticflickr.com/65535/20000000002_1122334455_b.jpg"
+    assert urls == [expected_b]
+    assert captured[_dedup_key(expected_b)] == w7_start
+    assert mock_fetch.call_count == 2
+    called_urls = [c[0][0] for c in mock_fetch.call_args_list]
+    assert not any(f"min_taken_date={w30_min}" in u or f"min_taken_date={w90_min}" in u for u in called_urls)
+
+
+def test_collect_flickr_skips_window_when_all_urls_in_skip_urls():
+    now = datetime(2026, 10, 31, 3, 0, tzinfo=timezone.utc)
+    normal_min, _, _ = flickr_taken_window(now)
+    w7_min, _, _ = flickr_fallback_window(7, 2, now)
+    w30_min, _, w30_start = flickr_fallback_window(30, 8, now)
+    w90_min, _, _ = flickr_fallback_window(90, 31, now)
+
+    skip_urls = {
+        "https://live.staticflickr.com/65535/10000000001_aaaaaaaaaa_b.jpg",
+        "https://live.staticflickr.com/65535/20000000002_bbbbbbbbbb_b.jpg",
+    }
+
+    def side_effect(url, **kwargs):
+        if f"min_taken_date={normal_min}" in url:
+            return "![n](https://live.staticflickr.com/65535/10000000001_aaaaaaaaaa_m.jpg)\n"
+        if f"min_taken_date={w7_min}" in url:
+            return "![w7](https://live.staticflickr.com/65535/20000000002_bbbbbbbbbb_m.jpg)\n"
+        if f"min_taken_date={w30_min}" in url:
+            return "![w30](https://live.staticflickr.com/65535/30000000003_cccccccccc_m.jpg)\n"
+        return ""
+
+    with patch("app.services.image_downloader._9router_fetch_markdown", side_effect=side_effect) as mock_fetch:
+        urls, captured = _collect_urls_flickr("charles leclerc", 1, skip_urls, now=now)
+
+    expected_b = "https://live.staticflickr.com/65535/30000000003_cccccccccc_b.jpg"
+    assert urls == [expected_b]
+    assert captured[_dedup_key(expected_b)] == w30_start
+    called_urls = [c[0][0] for c in mock_fetch.call_args_list]
+    assert not any(f"min_taken_date={w90_min}" in u for u in called_urls)
+
+
+def test_collect_flickr_all_windows_empty():
+    now = datetime(2026, 10, 31, 3, 0, tzinfo=timezone.utc)
+
+    with patch("app.services.image_downloader._9router_fetch_markdown", return_value="") as mock_fetch:
+        urls, captured = _collect_urls_flickr("nobody", 10, frozenset(), now=now)
+
+    assert urls == []
+    assert captured == {}
+    assert 2 <= mock_fetch.call_count <= 4
+
+
+def test_collect_flickr_fetch_error_in_normal_window_skips_fallbacks():
+    now = datetime(2026, 10, 31, 3, 0, tzinfo=timezone.utc)
+
+    with patch("app.services.image_downloader._9router_fetch_markdown", side_effect=RuntimeError("boom")) as mock_fetch:
+        urls, captured = _collect_urls_flickr("charles leclerc", 10, frozenset(), now=now)
+
+    assert urls == []
+    assert captured == {}
+    assert mock_fetch.call_count == 1
+
+
+def test_collect_flickr_goes_on_after_a_single_stray_hit():
+    now = datetime(2026, 10, 31, 3, 0, tzinfo=timezone.utc)
+    normal_min, _, normal_start = flickr_taken_window(now)
+    w7_min, _, w7_start = flickr_fallback_window(7, 2, now)
+
+    def side_effect(url, **kwargs):
+        if f"min_taken_date={normal_min}" in url and "page=1" in url:
+            return "![jet](https://live.staticflickr.com/65535/10000000001_aaaaaaaaaa_m.jpg)\n"
+        if f"min_taken_date={w7_min}" in url:
+            return "".join(f"![p](https://live.staticflickr.com/65535/2000000000{i}_bbbbbbbbbb_m.jpg)\n" for i in range(5))
+        return ""
+
+    with patch("app.services.image_downloader._9router_fetch_markdown", side_effect=side_effect) as mock_fetch:
+        urls, captured = _collect_urls_flickr("marc marquez", 10, frozenset(), now=now)
+
+    assert len(urls) == 6
+    assert captured[_dedup_key(urls[0])] == normal_start
+    assert {captured[_dedup_key(u)] for u in urls[1:]} == {w7_start}
+    assert sum(f"min_taken_date={w7_min}" in c[0][0] for c in mock_fetch.call_args_list) == 1
+
+
+def test_collect_flickr_without_fallback_keeps_to_yesterday_and_today():
+    now = datetime(2026, 10, 31, 3, 0, tzinfo=timezone.utc)
+    with patch("app.services.image_downloader._9router_fetch_markdown", return_value="") as mock_fetch:
+        assert _collect_urls_flickr("lewis hamilton", 10, frozenset(), now=now, allow_fallback=False) == ([], {})
+    assert mock_fetch.call_count == 1

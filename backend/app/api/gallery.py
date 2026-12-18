@@ -217,6 +217,26 @@ def get_fetch_stats(db: DB, _: CurrentUser, days: int = Query(14, le=90)):
     return {"days": sorted(days_map.values(), key=lambda d: d["date"], reverse=True)}
 
 
+@router.get("/source-status")
+def get_source_status(db: DB, _: CurrentUser):
+    """Report Getty block state and the latest downloaded 9router (Getty) photo timestamp."""
+    from sqlalchemy import func
+    from app.models.gallery import GalleryImage
+    from app.services.image_downloader import getty_block
+
+    block = getty_block()
+    last_dt = (
+        db.query(func.max(GalleryImage.downloaded_at))
+        .filter(GalleryImage.source_engine == "9router")
+        .scalar()
+    )
+    return {
+        "getty_blocked": block is not None,
+        "getty_blocked_since": block.get("since") if block else None,
+        "last_getty_photo_at": last_dt.replace(tzinfo=timezone.utc).isoformat() if last_dt else None,
+    }
+
+
 @router.post("/keywords")
 def create_keyword(body: KeywordBody, db: DB, _: CurrentUser):
     from app.models.gallery import GalleryKeyword

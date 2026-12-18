@@ -27,6 +27,7 @@ import {
   updateGalleryImageKeywords,
   updateGalleryImageLabels,
   setGalleryImageFavorite,
+  getGallerySourceStatus,
   getSettings,
   updateSettings,
 } from "@/lib/api";
@@ -98,7 +99,9 @@ export default function GalleryPage() {
     setPauseToggling(true);
     try {
       await updateSettings({ gallery_scraping_paused: !appSettings.gallery_scraping_paused });
-      mutateSettings();
+      await mutateSettings();
+    } catch {
+      notify("Could not change the photo search. Please try again.", "error");
     } finally {
       setPauseToggling(false);
     }
@@ -112,6 +115,15 @@ export default function GalleryPage() {
   const { data: people = [], mutate: mutatePeople } = useSWR<GalleryPerson[]>(
     "gallery-people",
     () => listGalleryPeople().then((r) => r.data)
+  );
+
+  const { data: sourceStatus } = useSWR(
+    "gallery-source-status",
+    () =>
+      getGallerySourceStatus()
+        .then((r) => r.data)
+        .catch(() => null),
+    { revalidateOnFocus: false, revalidateOnReconnect: false, shouldRetryOnError: false }
   );
 
   const [filterKeyword, setFilterKeyword] = useState<string>("");
@@ -926,8 +938,15 @@ export default function GalleryPage() {
   const paused = Boolean(appSettings?.gallery_scraping_paused);
   const feeds = `${total.toLocaleString()} photos for News, Discussion, FB recreate and the Instagram two-photo layout.`;
   const subtitle = paused
-    ? `${feeds} Scraping is paused for all niches.`
+    ? `${feeds} The automatic photo search is off.`
     : `${feeds} New ones arrive from keyword searches every day.`;
+  const gettyBlockedSinceRaw =
+    sourceStatus?.last_getty_photo_at || sourceStatus?.getty_blocked_since || null;
+  const gettyBlockedSinceDate = gettyBlockedSinceRaw ? new Date(gettyBlockedSinceRaw) : null;
+  const gettyBlockedSinceLabel =
+    gettyBlockedSinceDate && !Number.isNaN(gettyBlockedSinceDate.getTime())
+      ? format(gettyBlockedSinceDate, "MMM d, yyyy")
+      : null;
 
   return (
     <div className="space-y-5 max-w-[1240px] pb-24">
@@ -942,24 +961,40 @@ export default function GalleryPage() {
           <div className="flex flex-wrap items-center gap-2">
             <input ref={fileInputRef} type="file" accept="image/*" className="hidden" onChange={handleUpload} />
 
-          {/* Pause / Resume scraping */}
-          <button
-            type="button"
-            onClick={toggleScrapingPause}
-            disabled={pauseToggling}
-            title={
-              paused
-                ? "Resume scheduled gallery scraping"
-                : "Pause scheduled gallery scraping for all niches (manual downloads still work)"
-            }
-            className={`h-10 px-3 rounded-[10px] text-sm font-medium border transition-colors ${
-              paused
-                ? "border-line bg-surface text-text hover:bg-surface2"
-                : "border-bad/60 bg-surface text-bad hover:bg-bad-soft"
-            }`}
-          >
-            {pauseToggling ? "Updating…" : paused ? "Resume scraping" : "Pause scraping"}
-          </button>
+          {/* Photo search on/off */}
+          <div className="h-10 pl-3 pr-2 rounded-[10px] border border-line bg-surface flex items-center gap-2.5">
+            <span id="photo-search-label" className="text-sm font-medium text-text whitespace-nowrap">
+              Search new photos
+            </span>
+            <button
+              type="button"
+              role="switch"
+              aria-checked={!paused}
+              aria-labelledby="photo-search-label"
+              onClick={toggleScrapingPause}
+              disabled={pauseToggling || !appSettings}
+              title={
+                paused
+                  ? "Turn on the automatic photo search"
+                  : "Turn off the automatic photo search (manual downloads still work)"
+              }
+              className="h-8 px-1 flex items-center gap-2 rounded-lg disabled:opacity-60 disabled:cursor-not-allowed cursor-pointer focus-visible:outline focus-visible:outline-2 focus-visible:outline-pri"
+            >
+              <span
+                aria-hidden="true"
+                className={`relative w-10 h-6 rounded-full transition-colors ${paused ? "bg-text2" : "bg-pri"}`}
+              >
+                <span
+                  className={`absolute top-0.5 left-0.5 w-5 h-5 rounded-full bg-white shadow transition-transform ${
+                    paused ? "" : "translate-x-4"
+                  }`}
+                />
+              </span>
+              <span aria-hidden="true" className={`w-7 text-xs font-bold text-left ${paused ? "text-text2" : "text-pri-text"}`}>
+                {paused ? "OFF" : "ON"}
+              </span>
+            </button>
+          </div>
 
           {/* Keywords panel toggle */}
           <button
@@ -1033,6 +1068,21 @@ export default function GalleryPage() {
           </p>
         </div>
       </div>
+
+      {!paused && sourceStatus?.getty_blocked && (
+        <p
+          role="status"
+          className="rounded-[10px] bg-warn-soft text-warn px-3.5 py-2 text-xs font-medium flex items-center gap-2"
+        >
+          <Icon icon="solar:info-circle-bold-duotone" width={16} className="shrink-0" />
+          <span>
+            {gettyBlockedSinceLabel
+              ? `Getty blocks automatic downloads since ${gettyBlockedSinceLabel}. `
+              : "Getty blocks automatic downloads. "}
+            New photos come from Flickr, Pinterest and Facebook, or paste your own.
+          </span>
+        </p>
+      )}
 
       {/* ── View Switcher: Active photos / Deleted by reviewers ── */}
       <div className="flex flex-wrap items-center justify-between gap-2">
@@ -1532,20 +1582,20 @@ export default function GalleryPage() {
             </label>
           </div>
 
-          {/* Auto-download status */}
+          {/* Photo search status */}
           <div className="flex flex-col gap-1.5 pt-3 border-t border-line text-[13px]">
             <div className="flex items-center justify-between gap-2">
-              <span className="text-text font-medium">Auto-download</span>
+              <span className="text-text font-medium">Photo search</span>
               <span
                 className={`px-2 py-0.5 rounded-full text-xs font-semibold ${
                   paused ? "bg-warn-soft text-warn" : "bg-pri-soft text-pri-text"
                 }`}
               >
-                {paused ? "Paused" : "Running"}
+                {paused ? "Off" : "On"}
               </span>
             </div>
             <span className="text-xs text-text2 leading-relaxed">
-              Pause scraping stops the scheduled keyword downloads for every niche. Add photos and manual downloads still work.
+              Off stops the automatic search for new photos in every niche. Pasting, uploading and manual downloads still work.
             </span>
           </div>
         </aside>

@@ -1,9 +1,13 @@
 """Gallery image downloader — collects candidate image URLs via Getty + Flickr.
 
 Sources fetched per keyword (in the same download_images call):
-  - Flickr (first, up to half of max_num): taken-date window yesterday..today WIB,
+  - Flickr (first, up to half of max_num, or full max_num when Getty is paused):
+    taken-date window yesterday..today WIB, falling back through older
+    windows (`FLICKR_FALLBACK_WINDOWS`, 1 page each) when too few new URLs are found,
     via Flickr search page rendered as markdown by 9Router/jina-reader.
   - Getty (remainder): editorial search via 9Router/jina-reader, newest-first.
+    Bot-check pages pause Getty for 6 h (`SourceBlocked`) while keeping block
+    metadata in Redis for 14 days.
 
 Both sources use `_fetch_and_store` for dedup, min-size validation, and
 vision-gating (rejects crowd/stage/logo-only shots, screenshots, unusably
@@ -15,13 +19,14 @@ Note: search-result previews are often watermarked/licensed thumbnails capped at
 
 import hashlib
 import io
+import json
 import logging
 import re
 import uuid
 from dataclasses import dataclass
 from datetime import date, datetime, time as dtime, timedelta, timezone
 from pathlib import Path
-from urllib.parse import quote
+from urllib.parse import quote, urlparse
 
 import httpx
 from PIL import Image, ImageOps
@@ -87,12 +92,16 @@ def download_images(
     allow_topup: bool = True,
     search_hint: str | None = None,
     vision_gate: bool = True,
+    flickr_fallback: bool = True,
 ) -> list[DownloadedImage]:
     """Collect image URLs for a keyword and download the ones that pass dedup
     (skip_urls) and min-size validation.
 
     Sources (same call, Flickr first):
-      - Flickr: taken yesterday..today WIB, up to half of max_num.
+      - Flickr: taken yesterday..today WIB (with fallback to older windows up
+        to 90 days back while too few new URLs are found; `flickr_fallback=False`
+        turns the older windows off), up to half of max_num
+        (or full max_num when Getty is paused).
       - Getty (9router): remainder of max_num.
 
     `allow_topup=False` skips the "{keyword} press" top-up phrase even if the
@@ -103,9 +112,11 @@ def download_images(
     the default True."""
     results: list[DownloadedImage] = []
 
-    flickr_max = (max_num + 1) // 2
+    flickr_max = max_num if getty_paused() else (max_num + 1) // 2
     try:
-        f_urls, f_dates = _collect_urls_flickr(keyword, flickr_max * 2, skip_urls)
+        f_urls, f_dates = _collect_urls_flickr(
+            keyword, flickr_max * 2, skip_urls, allow_fallback=flickr_fallback,
+        )
         if f_urls:
             results += _fetch_and_store(
                 f_urls, dest_dir, flickr_max, min_size, skip_urls,
@@ -225,6 +236,108 @@ def _log_fetch_event(
         logger.debug("Gallery: fetch-event logging failed (non-fatal)", exc_info=True)
 
 
+class SourceBlocked(RuntimeError):
+    """Raised when an upstream photo source serves an anti-bot challenge page."""
+
+
+GETTY_BLOCK_KEY = "gallery:source_blocked:getty"
+GETTY_PAUSE_KEY = "gallery:source_paused:getty"
+GETTY_BLOCK_PAUSE_SECONDS = 6 * 3600
+_GETTY_BLOCK_TTL_SECONDS = 14 * 24 * 3600
+
+
+def _is_getty_url(url: str) -> bool:
+    host = (urlparse(url).hostname or "").lower().rstrip(".")
+    return host == "gettyimages.com" or host.endswith(".gettyimages.com")
+
+
+def _is_bot_check_page(text: str) -> bool:
+    if not text or len(text) >= 3000:
+        return False
+    lower = text.lower()
+    if "performing security verification" in lower:
+        return True
+    return any(line.strip().startswith("title: just a moment") for line in lower.splitlines())
+
+
+def _redis():
+    try:
+        import redis
+
+        url = get_settings().redis_url
+        if not isinstance(url, str) or not url:
+            return None
+        return redis.from_url(
+            url,
+            decode_responses=True,
+            socket_connect_timeout=2,
+            socket_timeout=2,
+        )
+    except Exception as exc:
+        logger.debug("Gallery: Redis unavailable (%s)", exc)
+        return None
+
+
+def getty_block() -> dict | None:
+    """Return stored Getty block metadata {"since": iso, "last_seen": iso} or None."""
+    r = _redis()
+    if r is None:
+        return None
+    try:
+        raw = r.get(GETTY_BLOCK_KEY)
+        if not raw:
+            return None
+        data = json.loads(raw)
+        return data if isinstance(data, dict) else None
+    except Exception as exc:
+        logger.debug("Gallery: failed to read Getty block state (%s)", exc)
+        return None
+
+
+def getty_paused() -> bool:
+    """Return True while Getty fetches are temporarily paused after a bot check."""
+    r = _redis()
+    if r is None:
+        return False
+    try:
+        return bool(r.exists(GETTY_PAUSE_KEY))
+    except Exception as exc:
+        logger.debug("Gallery: failed to check Getty pause key (%s)", exc)
+        return False
+
+
+def _mark_getty_blocked() -> None:
+    r = _redis()
+    if r is None:
+        return
+    now_iso = datetime.now(timezone.utc).isoformat()
+    try:
+        since = now_iso
+        raw = r.get(GETTY_BLOCK_KEY)
+        if raw:
+            try:
+                existing = json.loads(raw)
+                if isinstance(existing, dict) and existing.get("since"):
+                    since = existing["since"]
+            except Exception:
+                pass
+        payload = json.dumps({"since": since, "last_seen": now_iso})
+        r.set(GETTY_BLOCK_KEY, payload, ex=_GETTY_BLOCK_TTL_SECONDS)
+        r.set(GETTY_PAUSE_KEY, "1", ex=GETTY_BLOCK_PAUSE_SECONDS)
+    except Exception as exc:
+        logger.debug("Gallery: failed to mark Getty blocked (%s)", exc)
+
+
+def _clear_getty_block() -> None:
+    r = _redis()
+    if r is None:
+        return
+    try:
+        r.delete(GETTY_BLOCK_KEY, GETTY_PAUSE_KEY)
+    except Exception as exc:
+        logger.debug("Gallery: failed to clear Getty block state (%s)", exc)
+
+
 def _9router_fetch_markdown(
     search_url: str, context: str = "unknown", keyword: str | None = None, niche: str | None = None,
 ) -> str:
@@ -245,6 +358,10 @@ def _9router_fetch(
     import time
 
     from app.services.nine_router import get_nine_router_config
+
+    is_getty = _is_getty_url(search_url)
+    if is_getty and getty_paused():
+        raise SourceBlocked("Getty is paused: it answers with a bot check page")
 
     settings = get_settings()
     cfg = get_nine_router_config()
@@ -271,7 +388,18 @@ def _9router_fetch(
         data = resp.json()
         if isinstance(data, dict) and data.get("error"):
             raise RuntimeError(f"Router web-fetch error: {data['error']}")
-        return (data.get("content") or {}).get("text", "") if isinstance(data, dict) else ""
+        text = (data.get("content") or {}).get("text", "") if isinstance(data, dict) else ""
+        if is_getty:
+            if _is_bot_check_page(text):
+                _mark_getty_blocked()
+                logger.warning(
+                    "Gallery: Getty returned a bot check page; pausing Getty fetches for %dh",
+                    GETTY_BLOCK_PAUSE_SECONDS // 3600,
+                )
+                raise SourceBlocked("Getty answered with a bot check page")
+            if getty_block():
+                _clear_getty_block()
+        return text
     except Exception as exc:
         error_message = str(exc)[:512]
         raise
@@ -429,6 +557,12 @@ _FLICKR_IMG_RE = re.compile(
 # WIB = UTC+7 (Waktu Indonesia Barat); used to define the taken-date window.
 _WIB = timezone(timedelta(hours=7))
 
+# Older non-overlapping taken-date windows (days back start, days back end,
+# inclusive in WIB) tried in order while fewer than FLICKR_MIN_NEW_URLS are found.
+FLICKR_FALLBACK_WINDOWS: tuple[tuple[int, int], ...] = ((7, 2), (30, 8), (90, 31))
+# One stray hit (a private jet for "max verstappen") must not end the search.
+FLICKR_MIN_NEW_URLS = 4
+
 
 def flickr_taken_window(now: datetime | None = None) -> tuple[int, int, date]:
     """Return (min_ts, max_ts, window_start_date) for the Flickr taken-date
@@ -441,35 +575,47 @@ def flickr_taken_window(now: datetime | None = None) -> tuple[int, int, date]:
     return int(start.timestamp()), int(end.timestamp()), today - timedelta(days=1)
 
 
+def flickr_fallback_window(
+    days_start: int,
+    days_end: int,
+    now: datetime | None = None,
+) -> tuple[int, int, date]:
+    """Return (min_ts, max_ts, window_start_date) for an older Flickr
+    taken-date window from (today - days_start) 00:00 WIB through
+    (today - days_end) 23:59:59.999999 WIB."""
+    today = (now or datetime.now(timezone.utc)).astimezone(_WIB).date()
+    start_date = today - timedelta(days=days_start)
+    end_date = today - timedelta(days=days_end)
+    start = datetime.combine(start_date, dtime.min, tzinfo=_WIB)
+    end = datetime.combine(end_date, dtime.max, tzinfo=_WIB)
+    return int(start.timestamp()), int(end.timestamp()), start_date
+
+
 def flickr_large_url(server: str, photo_id: str, secret: str) -> str:
     """Return the 1024-px Flickr CDN URL for a photo (size suffix _b)."""
     return f"https://live.staticflickr.com/{server}/{photo_id}_{secret}_b.jpg"
 
 
-def _collect_urls_flickr(
+def _collect_flickr_window(
     keyword: str,
     max_num: int,
     skip_urls: set[str] | frozenset[str],
-    now: datetime | None = None,
-) -> tuple[list[str], dict[str, date]]:
-    """Collect Flickr photo URLs for *keyword* within yesterday..today WIB.
-
-    Returns (urls, captured_dates) — all urls are _b (1024 px) variants.
-    captured_dates maps each url's dedup key to the window start date (Flickr
-    search results carry no per-photo date, so the window start is used).
-    Returns ([], {}) immediately when gallery_flickr_enabled is False."""
-    settings = get_settings()
-    if not settings.gallery_flickr_enabled:
-        return [], {}
-
-    min_ts, max_ts, start_date = flickr_taken_window(now)
+    window: tuple[int, int, date],
+    max_pages: int,
+    urls: list[str],
+    captured: dict[str, date],
+    collected_keys: set[str],
+    settings,
+) -> tuple[int, bool]:
+    """Collect Flickr photo URLs for one taken-date window up to `max_pages`.
+    Mutates `urls`, `captured`, and `collected_keys` in place.
+    Returns (pages_attempted, had_fetch_error)."""
+    min_ts, max_ts, start_date = window
     encoded = quote(keyword)
+    pages_attempted = 0
 
-    urls: list[str] = []
-    captured: dict[str, date] = {}
-    collected_keys: set[str] = set()
-
-    for page in range(1, settings.gallery_flickr_max_pages + 1):
+    for page in range(1, max_pages + 1):
+        pages_attempted = page
         url = settings.gallery_flickr_search_url_template.format(
             query=encoded, min_ts=min_ts, max_ts=max_ts, page=page,
         )
@@ -477,7 +623,7 @@ def _collect_urls_flickr(
             markdown = _9router_fetch_markdown(url, context="gallery", keyword=keyword)
         except Exception as exc:
             logger.warning("Gallery: Flickr fetch failed for %r page %d (%s)", keyword, page, exc)
-            break
+            return pages_attempted, True
 
         page_matches = list(_FLICKR_IMG_RE.finditer(markdown))
         if not page_matches:
@@ -498,9 +644,57 @@ def _collect_urls_flickr(
         if len(urls) >= max_num:
             break
 
+    return pages_attempted, False
+
+
+def _collect_urls_flickr(
+    keyword: str,
+    max_num: int,
+    skip_urls: set[str] | frozenset[str],
+    now: datetime | None = None,
+    allow_fallback: bool = True,
+) -> tuple[list[str], dict[str, date]]:
+    """Collect Flickr photo URLs for *keyword* within yesterday..today WIB,
+    falling back through `FLICKR_FALLBACK_WINDOWS` (1 page each) while fewer
+    than `FLICKR_MIN_NEW_URLS` new URLs are found (`allow_fallback=False`
+    keeps to yesterday..today).
+
+    Returns (urls, captured_dates) — all urls are _b (1024 px) variants.
+    captured_dates maps each url's dedup key to the start date of the window
+    the photo was found in (the real shot date is unknown; using the older
+    bound never makes a photo look newer than it is).
+    Returns ([], {}) immediately when gallery_flickr_enabled is False."""
+    settings = get_settings()
+    if not settings.gallery_flickr_enabled:
+        return [], {}
+
+    urls: list[str] = []
+    captured: dict[str, date] = {}
+    collected_keys: set[str] = set()
+
+    window = flickr_taken_window(now)
+    start_date = window[2]
+    total_pages, had_error = _collect_flickr_window(
+        keyword, max_num, skip_urls, window, settings.gallery_flickr_max_pages,
+        urls, captured, collected_keys, settings,
+    )
+
+    wanted = min(FLICKR_MIN_NEW_URLS, max_num)
+    if allow_fallback and len(urls) < wanted and not had_error:
+        for days_start, days_end in FLICKR_FALLBACK_WINDOWS:
+            window = flickr_fallback_window(days_start, days_end, now)
+            w_pages, had_error = _collect_flickr_window(
+                keyword, max_num, skip_urls, window, 1,
+                urls, captured, collected_keys, settings,
+            )
+            total_pages += w_pages
+            start_date = window[2]
+            if len(urls) >= wanted or had_error:
+                break
+
     logger.info(
-        "Gallery: Flickr %r — %d new url(s) from %d page(s)",
-        keyword, len(urls), min(page, settings.gallery_flickr_max_pages),
+        "Gallery: Flickr %r — %d new url(s) from %d page(s) (window start %s)",
+        keyword, len(urls), total_pages, start_date,
     )
     return urls, captured
 

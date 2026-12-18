@@ -252,6 +252,12 @@ export const updateGalleryImageKeywords = (id: number, extra_keywords: string[])
   api.patch(`/gallery/images/${id}/keywords`, { extra_keywords });
 export const updateGalleryImageLabels = (id: number, data: Record<string, unknown>, relabel = false) =>
   api.patch(`/gallery/images/${id}/labels`, data, { params: relabel ? { relabel: true } : undefined });
+export const getGallerySourceStatus = () =>
+  api.get<{
+    getty_blocked: boolean;
+    getty_blocked_since: string | null;
+    last_getty_photo_at: string | null;
+  }>("/gallery/source-status");
 
 // ── Fanpage Mode 2 (news content) ────────────────────────────────────────────
 export const addFanpageNewsSource = (fanpageId: number, newsSourceId: number) =>

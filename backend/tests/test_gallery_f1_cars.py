@@ -508,3 +508,25 @@ def test_path_gallery_downloader_keeps_deleted_row_and_removes_file(db_session, 
     assert row.deleted_by is None
     assert row.label_error == "blocked: F1 car photo"
     assert img_file.exists() is False
+
+
+@pytest.mark.parametrize(
+    ("niche", "block", "expected"),
+    [("F1", True, False), ("F1", False, True), ("MotoGP", True, True)],
+)
+def test_download_keyword_skips_old_flickr_photos_only_for_blocked_f1(db_session, monkeypatch, niche, block, expected):
+    from app.services import image_downloader
+    from app.tasks import gallery_downloader
+
+    seen = {}
+    monkeypatch.setattr(gallery_downloader, "SessionLocal", lambda: db_session)
+    monkeypatch.setattr(image_downloader, "download_images", lambda **kwargs: seen.update(kwargs) or [])
+    monkeypatch.setattr(db_session, "close", lambda: None)
+    db_session.query(Settings).delete()
+    kw = GalleryKeyword(keyword=f"driver {niche} {block}", niche=niche)
+    db_session.add_all([Settings(id=1, gallery_block_f1_cars=block), kw])
+    db_session.commit()
+
+    gallery_downloader.download_keyword.run(kw.id)
+
+    assert seen["flickr_fallback"] is expected

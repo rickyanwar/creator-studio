@@ -527,6 +527,8 @@ def download_keyword(self, keyword_id: int, max_num: int | None = None, allow_to
                 allow_topup=allow_topup,
                 search_hint=NICHE_SEARCH_HINT.get(kw.niche or "", kw.niche or None),
                 vision_gate=not pending_mode,
+                # Older Flickr photos of F1 drivers are nearly all cars, which the block would delete again.
+                flickr_fallback=not (kw.niche == "F1" and s is not None and s.gallery_block_f1_cars),
             )
         except Exception as exc:
             kw.last_download_error = str(exc)[:512]
