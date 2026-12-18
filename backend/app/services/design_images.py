@@ -2999,14 +2999,17 @@ def _eligible_rows(base_query, limit: int = 8, allow_stale_reuse: bool = True):
             (GalleryImage.last_used_at.is_(None)) | (GalleryImage.last_used_at < cutoff)
         )
         .order_by(
-            photo_usage.favorite_first_clause(),
-            GalleryImage.captured_at.desc().nullslast(),
-            func.random(),
+            *photo_usage.pool_order(
+                GalleryImage.captured_at.desc().nullslast(),
+                func.random(),
+            )
         )
         .limit(limit)
         .all()
     )
-    if rows or not allow_stale_reuse:
+    if rows:
+        return photo_usage.keep_checked(rows)
+    if not allow_stale_reuse:
         return rows
     # Cooldown pool exhausted (e.g. a niche with very few photos) — reuse the
     # one used longest ago rather than refuse to produce an image at all.

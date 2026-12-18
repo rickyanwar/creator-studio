@@ -181,7 +181,7 @@ def test_migration_0069_single_head_and_settings_api(client, db_session):
     cfg = Config(str(backend_dir / "alembic.ini"))
     cfg.set_main_option("script_location", str(backend_dir / "alembic"))
     script = ScriptDirectory.from_config(cfg)
-    assert script.get_heads() == ["c80000000069"]
+    assert len(script.get_heads()) == 1
 
     migration_path = backend_dir / "alembic/versions/c80000000069_gallery_block_f1_cars.py"
     spec = importlib.util.spec_from_file_location("gallery_block_f1_cars_migration", migration_path)

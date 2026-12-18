@@ -15,6 +15,7 @@ logger = logging.getLogger(__name__)
 
 RECENT_USE_DAYS = 7
 FAVORITE_MAX_AGE_DAYS = 365
+MIN_CHECKED_POOL = 3
 
 
 def _utcnow() -> datetime:
@@ -39,24 +40,10 @@ def recent_use(row: Any, now: datetime | None = None) -> datetime:
     return used if used >= ref_now - timedelta(days=RECENT_USE_DAYS) else datetime.min
 
 
-def is_preferred(row: Any, now: datetime | None = None) -> bool:
-    """True when a favorite photo is non-archival, recent enough, and not from an earlier season."""
-    if getattr(row, "is_favorite", False) is not True:
-        return False
-    ref_now = _as_naive_utc(now) if now is not None else _utcnow()
+def _is_fresh_non_archival(row: Any, ref_now: datetime) -> bool:
     attrs = getattr(row, "attributes", None)
-    if isinstance(attrs, dict):
-        if attrs.get("archival_photo") is True:
-            return False
-        event = attrs.get("event")
-        if isinstance(event, dict):
-            raw_year = event.get("year")
-            if raw_year is not None and not isinstance(raw_year, bool):
-                try:
-                    if int(raw_year) < ref_now.year - 1:
-                        return False
-                except (TypeError, ValueError):
-                    pass
+    if isinstance(attrs, dict) and attrs.get("archival_photo") is True:
+        return False
     photo_date = getattr(row, "captured_at", None)
     if photo_date is None:
         photo_date = getattr(row, "downloaded_at", None)
@@ -66,11 +53,42 @@ def is_preferred(row: Any, now: datetime | None = None) -> bool:
     return when >= ref_now - timedelta(days=FAVORITE_MAX_AGE_DAYS)
 
 
-def favorite_first_clause(now: datetime | None = None):
-    """SQL ORDER BY clause:
-    0 = eligible favorite not used within RECENT_USE_DAYS
-    1 = any other photo not used within RECENT_USE_DAYS
-    2 = any photo used within RECENT_USE_DAYS
+def is_preferred(row: Any, now: datetime | None = None) -> bool:
+    """True when a favorite photo is non-archival, recent enough, and not from an earlier season."""
+    if getattr(row, "is_favorite", False) is not True:
+        return False
+    ref_now = _as_naive_utc(now) if now is not None else _utcnow()
+    attrs = getattr(row, "attributes", None)
+    if isinstance(attrs, dict):
+        event = attrs.get("event")
+        if isinstance(event, dict):
+            raw_year = event.get("year")
+            if raw_year is not None and not isinstance(raw_year, bool):
+                try:
+                    if int(raw_year) < ref_now.year - 1:
+                        return False
+                except (TypeError, ValueError):
+                    pass
+    return _is_fresh_non_archival(row, ref_now)
+
+
+def is_checked(row: Any, now: datetime | None = None) -> bool:
+    """True when a human reviewed the photo and it is non-archival and within FAVORITE_MAX_AGE_DAYS."""
+    if not isinstance(getattr(row, "reviewed_at", None), datetime):
+        return False
+    ref_now = _as_naive_utc(now) if now is not None else _utcnow()
+    return _is_fresh_non_archival(row, ref_now)
+
+
+def pool_order(*order_cols: Any, now: datetime | None = None) -> tuple[Any, ...]:
+    """SQL ORDER BY expressions for one query (Postgres and SQLite):
+    1. Non-recent before recent (last_used_at IS NULL or older than RECENT_USE_DAYS)
+    2. Window rank within (recent, favorite), placing checked non-favorites before unchecked
+       and ordering each partition by `order_cols`
+    3. Preferred favorites before others, so favorites and others alternate (F, O, F, O ...)
+
+    The SQL ignores `attributes.archival_photo` (and `attributes.event.year`); Python helpers
+    enforce them when building final candidate pools.
     """
     ref_now = _as_naive_utc(now) if now is not None else _utcnow()
     fav_cutoff = ref_now - timedelta(days=FAVORITE_MAX_AGE_DAYS)
@@ -79,34 +97,80 @@ def favorite_first_clause(now: datetime | None = None):
         GalleryImage.last_used_at.is_(None),
         GalleryImage.last_used_at < recent_cutoff,
     )
-    return case(
-        (
-            and_(
-                GalleryImage.is_favorite.is_(True),
-                func.coalesce(GalleryImage.captured_at, GalleryImage.downloaded_at) >= fav_cutoff,
-                not_recent,
-            ),
-            0,
-        ),
-        (not_recent, 1),
-        else_=2,
+    fresh_date = func.coalesce(GalleryImage.captured_at, GalleryImage.downloaded_at) >= fav_cutoff
+    recent_bucket = case((not_recent, 0), else_=1)
+    fav_bucket = case(
+        (and_(not_recent, GalleryImage.is_favorite.is_(True), fresh_date), 0),
+        else_=1,
     )
+    checked_last = case(
+        (and_(GalleryImage.reviewed_at.is_not(None), fresh_date), 0),
+        else_=1,
+    )
+    rank_in_group = func.row_number().over(
+        partition_by=[recent_bucket, fav_bucket],
+        order_by=[checked_last, *order_cols],
+    )
+    return (recent_bucket, rank_in_group, fav_bucket)
 
 
-def fresh_first(rows: Iterable[Any]) -> list[Any]:
-    """Stable order: unused preferred favorites first, then other unused photos, then recent uses oldest-first."""
-    now = _utcnow()
+def fresh_first(rows: Iterable[Any], now: datetime | None = None) -> list[Any]:
+    """Alternate preferred favorites with other unused photos (checked before rest), then recent uses oldest-first."""
+    ref_now = _as_naive_utc(now) if now is not None else _utcnow()
+    fav: list[Any] = []
+    checked: list[Any] = []
+    rest: list[Any] = []
+    recent: list[tuple[datetime, Any]] = []
 
-    def _key(row: Any) -> tuple[datetime, int]:
-        used = recent_use(row, now)
-        pref = 0 if (used == datetime.min and is_preferred(row, now)) else 1
-        return (used, pref)
+    for row in rows:
+        used = recent_use(row, ref_now)
+        if used != datetime.min:
+            recent.append((used, row))
+        elif is_preferred(row, ref_now):
+            fav.append(row)
+        elif is_checked(row, ref_now):
+            checked.append(row)
+        else:
+            rest.append(row)
 
-    return sorted(rows, key=_key)
+    others = [*checked, *rest]
+    mixed: list[Any] = []
+    for fav_row, other_row in zip(fav, others):
+        mixed.append(fav_row)
+        mixed.append(other_row)
+    if len(fav) > len(others):
+        mixed.extend(fav[len(others):])
+    elif len(others) > len(fav):
+        mixed.extend(others[len(fav):])
+
+    recent.sort(key=lambda item: item[0])
+    mixed.extend(row for _, row in recent)
+    return mixed
+
+
+def keep_checked(rows: Iterable[Any], now: datetime | None = None) -> list[Any]:
+    """Drop non-recent unchecked/non-favorite (REST) rows when at least MIN_CHECKED_POOL CHECKED rows exist."""
+    ref_now = _as_naive_utc(now) if now is not None else _utcnow()
+    rows_list = list(rows)
+
+    checked_count = 0
+    is_rest_flags: list[bool] = []
+    for row in rows_list:
+        if recent_use(row, ref_now) != datetime.min or is_preferred(row, ref_now):
+            is_rest_flags.append(False)
+        elif is_checked(row, ref_now):
+            checked_count += 1
+            is_rest_flags.append(False)
+        else:
+            is_rest_flags.append(True)
+
+    if checked_count < MIN_CHECKED_POOL:
+        return rows_list
+    return [row for row, is_rest in zip(rows_list, is_rest_flags) if not is_rest]
 
 
 def fresh_photos_first(db: Any, photos: Sequence[Any]) -> tuple[Any, ...]:
-    """`fresh_first` for SourcePhoto objects. A photo without a gallery id counts as fresh."""
+    """Keep the caller's quality order, moving photos used within RECENT_USE_DAYS to the end (oldest use first)."""
     ids = sorted({
         p.gallery_image_id for p in photos
         if isinstance(p.gallery_image_id, int) and not isinstance(p.gallery_image_id, bool)
@@ -118,10 +182,6 @@ def fresh_photos_first(db: Any, photos: Sequence[Any]) -> tuple[Any, ...]:
             db.query(
                 GalleryImage.id,
                 GalleryImage.last_used_at,
-                GalleryImage.is_favorite,
-                GalleryImage.captured_at,
-                GalleryImage.downloaded_at,
-                GalleryImage.attributes,
             )
             .filter(GalleryImage.id.in_(ids))
             .all()
@@ -135,24 +195,12 @@ def fresh_photos_first(db: Any, photos: Sequence[Any]) -> tuple[Any, ...]:
     for r in rows:
         if hasattr(r, "id"):
             by_id[r.id] = r
-        elif isinstance(r, (tuple, list)) and len(r) >= 6:
-            by_id[r[0]] = SimpleNamespace(
-                id=r[0],
-                last_used_at=r[1],
-                is_favorite=r[2],
-                captured_at=r[3],
-                downloaded_at=r[4],
-                attributes=r[5],
-            )
         elif isinstance(r, (tuple, list)) and len(r) >= 2:
-            by_id[r[0]] = SimpleNamespace(id=r[0], last_used_at=r[1], is_favorite=False)
+            by_id[r[0]] = SimpleNamespace(id=r[0], last_used_at=r[1])
     now = _utcnow()
 
-    def _key(photo: Any) -> tuple[datetime, int]:
-        row = by_id.get(photo.gallery_image_id)
-        used = recent_use(row, now)
-        pref = 0 if (used == datetime.min and is_preferred(row, now)) else 1
-        return (used, pref)
+    def _key(photo: Any) -> datetime:
+        return recent_use(by_id.get(photo.gallery_image_id), now)
 
     return tuple(sorted(photos, key=_key))
 

@@ -99,6 +99,7 @@ def _serialize_image(img, *, include_deleted: bool = False):
         "license_info": img.license_info,
         "is_used": img.is_used,
         "is_favorite": bool(getattr(img, "is_favorite", False)),
+        "is_reviewed": getattr(img, "reviewed_at", None) is not None,
         "downloaded_at": img.downloaded_at.replace(tzinfo=timezone.utc).isoformat() if img.downloaded_at else None,
         "attributes": img.attributes or {},
         "labeled_at": img.labeled_at.replace(tzinfo=timezone.utc).isoformat() if img.labeled_at else None,
@@ -458,6 +459,7 @@ def list_images(
     search: Optional[str] = None,
     only_unused: bool = False,
     favorite: Optional[bool] = None,
+    reviewed: Optional[bool] = None,
     shot_type: Optional[str] = None,
     deleted: bool = False,
     limit: int = Query(60, le=200),
@@ -501,6 +503,10 @@ def list_images(
         q = q.filter(GalleryImage.is_used == False)
     if favorite is not None:
         q = q.filter(GalleryImage.is_favorite == favorite)
+    if reviewed is True:
+        q = q.filter(GalleryImage.reviewed_at.is_not(None))
+    elif reviewed is False:
+        q = q.filter(GalleryImage.reviewed_at.is_(None))
     if shot_type:
         q = q.filter(GalleryImage.attributes["shot_type"].astext == shot_type)
 
@@ -697,6 +703,7 @@ def upload_image(
             + [f"event.{field}" for field in ("session", "event_name", "year") if owner_hints.get(field)]
         )
 
+    now = datetime.now(timezone.utc).replace(tzinfo=None)
     image = GalleryImage(
         keyword=keyword,
         source_image_url=item.source_url,
@@ -706,6 +713,8 @@ def upload_image(
         height=item.height,
         source_engine="manual",
         license_info="manual-upload",
+        reviewed_at=now,
+        reviewed_by=user.username,
         attributes=attributes,
     )
     db.add(image)
@@ -763,6 +772,56 @@ class FavoriteBody(BaseModel):
     is_favorite: bool
 
 
+class BulkFavoriteImagesBody(BaseModel):
+    image_ids: list[int]
+    is_favorite: bool
+
+
+class BulkReviewImagesBody(BaseModel):
+    image_ids: list[int]
+    is_reviewed: bool
+
+
+def _apply_review(img, is_reviewed: bool, username: str, now: datetime) -> None:
+    if is_reviewed:
+        if img.reviewed_at is not None:
+            return
+        img.reviewed_at = now
+        img.reviewed_by = username
+    else:
+        img.reviewed_at = None
+        img.reviewed_by = None
+
+
+def _apply_favorite(img, is_favorite: bool, username: str, now: datetime) -> None:
+    if is_favorite:
+        if not img.is_favorite:
+            img.is_favorite = True
+            img.favorited_at = now
+            img.favorited_by = username
+        _apply_review(img, True, username, now)
+    else:
+        img.is_favorite = False
+        img.favorited_at = None
+        img.favorited_by = None
+
+
+def _load_bulk_active_images(db, image_ids: list[int], user):
+    from app.models.gallery import GalleryImage
+
+    if not image_ids:
+        raise HTTPException(status_code=400, detail="image_ids is required")
+    max_ids = 500 if user.role == "admin" else 100
+    if len(image_ids) > max_ids:
+        raise HTTPException(status_code=400, detail=f"Maximum {max_ids} image_ids per request")
+
+    return (
+        db.query(GalleryImage)
+        .filter(GalleryImage.id.in_(image_ids), GalleryImage.is_deleted == False)
+        .all()
+    )
+
+
 @router.put("/images/{image_id}/favorite")
 def set_image_favorite(image_id: int, body: FavoriteBody, db: DB, user: GalleryUser):
     """Mark or unmark an active gallery image as favorite."""
@@ -772,17 +831,32 @@ def set_image_favorite(image_id: int, body: FavoriteBody, db: DB, user: GalleryU
     if not img:
         raise HTTPException(status_code=404, detail="Image not found")
 
-    if body.is_favorite:
-        img.is_favorite = True
-        img.favorited_at = datetime.now(timezone.utc).replace(tzinfo=None)
-        img.favorited_by = user.username
-    else:
-        img.is_favorite = False
-        img.favorited_at = None
-        img.favorited_by = None
-
+    now = datetime.now(timezone.utc).replace(tzinfo=None)
+    _apply_favorite(img, body.is_favorite, user.username, now)
     db.commit()
     return {"id": img.id, "is_favorite": bool(img.is_favorite)}
+
+
+@router.post("/images/bulk-favorite")
+def bulk_favorite_images(body: BulkFavoriteImagesBody, db: DB, user: GalleryUser):
+    """Mark or unmark several active gallery images as favorite in one commit."""
+    imgs = _load_bulk_active_images(db, body.image_ids, user)
+    now = datetime.now(timezone.utc).replace(tzinfo=None)
+    for img in imgs:
+        _apply_favorite(img, body.is_favorite, user.username, now)
+    db.commit()
+    return {"updated": len(imgs), "ids": [img.id for img in imgs]}
+
+
+@router.post("/images/bulk-review")
+def bulk_review_images(body: BulkReviewImagesBody, db: DB, user: GalleryUser):
+    """Mark or unmark several active gallery images as checked in one commit."""
+    imgs = _load_bulk_active_images(db, body.image_ids, user)
+    now = datetime.now(timezone.utc).replace(tzinfo=None)
+    for img in imgs:
+        _apply_review(img, body.is_reviewed, user.username, now)
+    db.commit()
+    return {"updated": len(imgs), "ids": [img.id for img in imgs]}
 
 
 @router.delete("/images/{image_id}")

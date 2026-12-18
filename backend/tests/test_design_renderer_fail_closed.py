@@ -83,7 +83,9 @@ def test_redesign_card_empty_title_fails(mock_post):
     decision = RadarStoryDecision(id=1, publish_job_id=1, story_id=1, fanpage_id=1)
     db = MagicMock()
 
-    with patch("app.services.redesign_pipeline.analyze_ig_post") as mock_analyze:
+    # One gallery photo of the driver is available: the missing title is what must fail the card.
+    with patch("app.services.visual_sourcing._gallery_pool", return_value=MagicMock()), \
+            patch("app.services.redesign_pipeline.analyze_ig_post") as mock_analyze:
         mock_analysis = MagicMock()
         mock_analysis.type = "quote"
         mock_analysis.moment_summary = "  "

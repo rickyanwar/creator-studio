@@ -207,8 +207,9 @@ def _query_person_rows(db, names: list[str]) -> list[GalleryImage]:
             db.query(GalleryImage)
             .filter(GalleryImage.is_deleted.is_(False), or_(*conditions), not_keyword_mismatch(), not_label_pending())
             .order_by(
-                photo_usage.favorite_first_clause(),
-                func.coalesce(GalleryImage.captured_at, GalleryImage.downloaded_at).desc(),
+                *photo_usage.pool_order(
+                    func.coalesce(GalleryImage.captured_at, GalleryImage.downloaded_at).desc(),
+                )
             )
             .limit(100)
             .all()
@@ -255,8 +256,9 @@ def _query_context_rows(db, series: str) -> list[GalleryImage]:
                 query = query.filter(or_(*conditions))
         return (
             query.order_by(
-                photo_usage.favorite_first_clause(),
-                func.coalesce(GalleryImage.captured_at, GalleryImage.downloaded_at).desc(),
+                *photo_usage.pool_order(
+                    func.coalesce(GalleryImage.captured_at, GalleryImage.downloaded_at).desc(),
+                )
             )
             .limit(100)
             .all()
@@ -357,17 +359,15 @@ def gather_candidates(
             key=lambda r: _as_naive_utc(getattr(r, "captured_at", None) or getattr(r, "downloaded_at", None)),
             reverse=True,
         )
-        more_hero_rows = photo_usage.fresh_first(more_hero_rows)
+        # Drop unusable rows first: three checked track shots must not hide the usable portraits.
+        more_hero_rows = [r for r in more_hero_rows if _is_usable_row(r) and _matches_person(r, names)]
+        more_hero_rows = photo_usage.keep_checked(photo_usage.fresh_first(more_hero_rows))
 
         for row in more_hero_rows:
             if len([c for c in candidates if c.role == "hero" and c.source == "gallery"]) >= 12:
                 break
             gid = getattr(row, "id", None)
             if gid is not None and gid in seen_ids:
-                continue
-            if not _is_usable_row(row):
-                continue
-            if not _matches_person(row, names):
                 continue
             if gid is not None:
                 seen_ids.add(gid)

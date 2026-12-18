@@ -5,7 +5,16 @@ import { Icon } from "@iconify/react";
 
 export type ToastData = { message: string; type?: "success" | "error" };
 
-export default function Toast({ toast, onClose }: { toast: ToastData | null; onClose: () => void }) {
+export default function Toast({
+  toast,
+  onClose,
+  raised = false,
+}: {
+  toast: ToastData | null;
+  onClose: () => void;
+  /** Lift the message above an action bar at the bottom of the page. */
+  raised?: boolean;
+}) {
   useEffect(() => {
     if (!toast) return;
     const t = setTimeout(onClose, 4000);
@@ -16,7 +25,7 @@ export default function Toast({ toast, onClose }: { toast: ToastData | null; onC
   const isError = toast.type === "error";
 
   return (
-    <div className="fixed bottom-6 right-6 z-[60] max-w-sm">
+    <div className={`fixed right-6 z-[60] max-w-sm ${raised ? "bottom-44 lg:bottom-28" : "bottom-6"}`}>
       <div
         className={`flex items-start gap-2.5 rounded-lg shadow-lg px-4 py-3 text-sm ${
           // Fixed dark surface (not the theme-reactive `ink`/text-primary token,

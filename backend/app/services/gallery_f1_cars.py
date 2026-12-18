@@ -130,7 +130,12 @@ def reject_f1_car(db, img, settings_row) -> bool:
         return False
     if getattr(img, "source_engine", None) not in DOWNLOADER_ENGINES:
         return False
-    if getattr(img, "is_favorite", False) or getattr(img, "is_used", False) or getattr(img, "last_used_at", None) is not None:
+    if (
+        getattr(img, "is_favorite", False)
+        or isinstance(getattr(img, "reviewed_at", None), datetime)
+        or getattr(img, "is_used", False)
+        or getattr(img, "last_used_at", None) is not None
+    ):
         return False
 
     attrs = getattr(img, "attributes", None)

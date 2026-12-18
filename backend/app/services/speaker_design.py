@@ -158,8 +158,9 @@ def _rows(db, names: list[str]) -> list[GalleryImage]:
     return (db.query(GalleryImage)
             .filter(GalleryImage.is_deleted.is_(False), or_(*conditions), not_keyword_mismatch(), not_label_pending())
             .order_by(
-                photo_usage.favorite_first_clause(),
-                func.coalesce(GalleryImage.captured_at, GalleryImage.downloaded_at).desc(),
+                *photo_usage.pool_order(
+                    func.coalesce(GalleryImage.captured_at, GalleryImage.downloaded_at).desc(),
+                )
             )
             .limit(300).all())
 
@@ -372,24 +373,50 @@ def _holds_prop(row: GalleryImage) -> bool:
 
 def pick_speaker_photos(db, name: str, mood: str = "any", limit: int = 2) -> list[GalleryImage]:
     names = get_name_variants(name)
+    ordered = photo_usage.fresh_first(_rows(db, names))
+    kept = photo_usage.keep_checked(ordered)
+    kept_ids = {id(row) for row in kept}
+    removed = [row for row in ordered if id(row) not in kept_ids]
+
+    def _is_candidate(row: GalleryImage) -> bool:
+        attrs = row.attributes or {}
+        shot = attrs.get("shot_type") if isinstance(attrs, dict) else None
+        return (row.label == "face" or shot in ("face_closeup", "portrait", "half_body")) and _usable_face(row, names)
+
     candidates = []
     # Walk on until enough usable portraits are found: the newest 15 rows of a driver are often all
     # track, helmet or group shots (Lewis Hamilton, job 28263: 0 of 15, 23 of 100 usable).
-    for row in photo_usage.fresh_first(_rows(db, names)):
+    for row in kept:
         if len(candidates) >= SPEAKER_CANDIDATES:
             break
-        attrs = row.attributes or {}
-        shot = attrs.get("shot_type") if isinstance(attrs, dict) else None
-        if (row.label == "face" or shot in ("face_closeup", "portrait", "half_body")) and _usable_face(row, names):
+        if _is_candidate(row):
             candidates.append(row)
-    # Sort: (no prop in hand, expression rank, half-body first, newest); photos of the last days' cards go last
+    if len(candidates) < limit:
+        for row in removed:
+            if len(candidates) >= limit:
+                break
+            if _is_candidate(row):
+                candidates.append(row)
+
+    now = photo_usage._utcnow()
+
+    # Sort: recently used last; then (no prop in hand, expression rank, half-body first); then preferred favorite; then newest
     def _sort_key(r):
+        used = photo_usage.recent_use(r, now)
         expr_rank = _expression_rank(r, mood)
         half_body = 1 if _is_half_body_source(r) else 0
+        pref = 0 if photo_usage.is_preferred(r, now) else 1
         when = _as_naive_utc(getattr(r, "downloaded_at", None) or getattr(r, "captured_at", None))
-        return (not _holds_prop(r), expr_rank, half_body, when)
+        return (
+            used,
+            _holds_prop(r),
+            -expr_rank,
+            -half_body,
+            pref,
+            -(when - datetime.min).total_seconds(),
+        )
 
-    return photo_usage.fresh_first(sorted(candidates, key=_sort_key, reverse=True))[:limit]
+    return sorted(candidates, key=_sort_key)[:limit]
 
 
 def pick_moment_photos(db, names: list[str], around: datetime, *, article_text: str = "", speaker: str | None = None) -> list[GalleryImage]:

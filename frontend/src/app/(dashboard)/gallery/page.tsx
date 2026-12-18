@@ -15,6 +15,8 @@ import {
   startAIFilterScan,
   getAIFilterScanStatus,
   bulkDeleteGalleryImages,
+  bulkSetGalleryImagesFavorite,
+  bulkSetGalleryImagesReviewed,
   bulkImportGalleryKeywords,
   listGalleryImages,
   listGalleryPeople,
@@ -29,13 +31,16 @@ import {
   updateSettings,
 } from "@/lib/api";
 import { usePasteImage } from "@/lib/usePasteImage";
+import { BULK_DELETE_MAX_IDS, chunkIds } from "@/lib/galleryReview";
 import type { GalleryImage, GalleryImagePage, GalleryPerson } from "@/lib/types";
 import ConfirmDialog from "@/components/ui/ConfirmDialog";
 import PromptDialog from "@/components/ui/PromptDialog";
 import Toast, { type ToastData } from "@/components/ui/Toast";
+import { CheckedBadge } from "@/components/gallery/CheckedBadge";
 import { FavoriteButton } from "@/components/gallery/FavoriteButton";
 import { DeletedByReviewersView } from "@/components/gallery/DeletedByReviewersView";
 import { PasteImageDialog } from "@/components/gallery/PasteImageDialog";
+import { SelectionBar } from "@/components/gallery/SelectionBar";
 
 type Keyword = {
   id: number;
@@ -119,6 +124,7 @@ export default function GalleryPage() {
   const [labelShotFilter, setLabelShotFilter] = useState<string>("any");
   const [hideArchival, setHideArchival] = useState<boolean>(false);
   const [favoritesOnly, setFavoritesOnly] = useState<boolean>(false);
+  const [reviewStatus, setReviewStatus] = useState<"" | "unreviewed" | "reviewed">("");
   const [viewMode, setViewMode] = useState<"active" | "deleted">("active");
 
   // Add photos menu dropdown
@@ -146,14 +152,23 @@ export default function GalleryPage() {
   } = useSWRInfinite<GalleryImagePage>(
     (index, prev: GalleryImagePage | null) => {
       if (prev && prev.images.length < PAGE_SIZE) return null;
-      return ["gallery-images", filterKeyword, filterNiche, imageSearchDebounced, favoritesOnly, index] as const;
+      return [
+        "gallery-images",
+        filterKeyword,
+        filterNiche,
+        imageSearchDebounced,
+        favoritesOnly,
+        reviewStatus,
+        index,
+      ] as const;
     },
-    ([, kw, nc, s, fav, index]) =>
+    ([, kw, nc, s, fav, rev, index]) =>
       listGalleryImages({
         keyword: (kw as string) || undefined,
         niche: (nc as string) || undefined,
         search: (s as string) || undefined,
         favorite: fav ? true : undefined,
+        reviewed: rev === "reviewed" ? true : rev === "unreviewed" ? false : undefined,
         limit: PAGE_SIZE,
         offset: (index as number) * PAGE_SIZE,
       }).then((r) => r.data as GalleryImagePage),
@@ -166,10 +181,10 @@ export default function GalleryPage() {
   const reachedEnd = !!lastPage && lastPage.images.length < PAGE_SIZE;
   const loadingMore = isValidating;
 
-  // Reset to first page whenever the keyword/niche/search/favorites filter changes
+  // Reset to first page whenever the keyword/niche/search/favorites/status filter changes
   useEffect(() => {
     setSize(1);
-  }, [filterKeyword, filterNiche, imageSearchDebounced, favoritesOnly, setSize]);
+  }, [filterKeyword, filterNiche, imageSearchDebounced, favoritesOnly, reviewStatus, setSize]);
 
   // Client-side filtering by attributes (people count, shot, archival)
   const images = rawImages.filter((img) => {
@@ -322,6 +337,19 @@ export default function GalleryPage() {
 
   const [tagTarget, setTagTarget] = useState<GalleryImage | null>(null);
   const [tagInput, setTagInput] = useState("");
+
+  // Select mode & bulk actions (declared before anyDialogOpen)
+  const [selectMode, setSelectMode] = useState(false);
+  const [selectedIds, setSelectedIds] = useState<Set<number>>(new Set());
+  const [confirmBulkDeleteOpen, setConfirmBulkDeleteOpen] = useState(false);
+  const [bulkBusy, setBulkBusy] = useState(false);
+  const lastClickedIdRef = useRef<number | null>(null);
+
+  const exitSelectMode = useCallback(() => {
+    setSelectMode(false);
+    setSelectedIds(new Set());
+    lastClickedIdRef.current = null;
+  }, []);
 
   function setField(field: string, value: unknown) {
     setForm((f) => ({ ...f, [field]: value }));
@@ -537,6 +565,7 @@ export default function GalleryPage() {
     filterReview !== null ||
     confirmDeleteKeyword !== null ||
     confirmDeleteImage !== null ||
+    confirmBulkDeleteOpen ||
     tagTarget !== null;
 
   usePasteImage({
@@ -544,6 +573,32 @@ export default function GalleryPage() {
     onImage: (file) => setPendingUploadFile(file),
     onNotImage: () => notify("That is a link. Right-click the photo and choose Copy image.", "error"),
   });
+
+  useEffect(() => {
+    exitSelectMode();
+  }, [
+    filterKeyword,
+    filterNiche,
+    imageSearch,
+    labelPeopleFilter,
+    labelShotFilter,
+    hideArchival,
+    favoritesOnly,
+    reviewStatus,
+    viewMode,
+    exitSelectMode,
+  ]);
+
+  useEffect(() => {
+    if (!selectMode || anyDialogOpen) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        exitSelectMode();
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [selectMode, anyDialogOpen, exitSelectMode]);
 
   function handleDeleteImage(img: GalleryImage) {
     setConfirmDeleteImage(img);
@@ -565,13 +620,17 @@ export default function GalleryPage() {
   }
 
   async function handleToggleFavorite(img: GalleryImage) {
-    const nextFav = !img.is_favorite;
+    const prevFav = img.is_favorite;
+    const prevReviewed = img.is_reviewed;
+    const nextFav = !prevFav;
     await mutateImages(
       (current) =>
         current?.map((page) => ({
           ...page,
           images: page.images.map((item) =>
-            item.id === img.id ? { ...item, is_favorite: nextFav } : item
+            item.id === img.id
+              ? { ...item, is_favorite: nextFav, ...(nextFav ? { is_reviewed: true } : {}) }
+              : item
           ),
         })),
       false
@@ -584,12 +643,185 @@ export default function GalleryPage() {
           current?.map((page) => ({
             ...page,
             images: page.images.map((item) =>
-              item.id === img.id ? { ...item, is_favorite: !nextFav } : item
+              item.id === img.id ? { ...item, is_favorite: prevFav, is_reviewed: prevReviewed } : item
             ),
           })),
         false
       );
       notify("Could not update favorite. Please try again.", "error");
+    }
+  }
+
+  function handlePhotoSelect(id: number, shiftKey: boolean) {
+    if (bulkBusy) return;
+    if (!selectMode) {
+      setSelectMode(true);
+      setSelectedIds(new Set([id]));
+      lastClickedIdRef.current = id;
+      return;
+    }
+
+    if (shiftKey && lastClickedIdRef.current !== null) {
+      const lastIdx = images.findIndex((item) => item.id === lastClickedIdRef.current);
+      const currIdx = images.findIndex((item) => item.id === id);
+      if (lastIdx !== -1 && currIdx !== -1) {
+        const start = Math.min(lastIdx, currIdx);
+        const end = Math.max(lastIdx, currIdx);
+        setSelectedIds((prev) => {
+          const next = new Set(prev);
+          for (let i = start; i <= end; i += 1) {
+            next.add(images[i].id);
+          }
+          return next;
+        });
+        lastClickedIdRef.current = id;
+        return;
+      }
+    }
+
+    setSelectedIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+    lastClickedIdRef.current = id;
+  }
+
+  async function runBulkImageUpdate(options: {
+    request: (chunk: number[]) => Promise<{ data?: { ids?: number[] } }>;
+    patch: Partial<GalleryImage>;
+    removesFromGrid: boolean;
+    successMessage: (appliedCount: number) => string;
+  }) {
+    const ids = Array.from(selectedIds);
+    if (ids.length === 0) return;
+
+    setBulkBusy(true);
+    const chunks = chunkIds(ids, BULK_DELETE_MAX_IDS);
+    let appliedCount = 0;
+    let processedInputCount = 0;
+
+    try {
+      for (const chunk of chunks) {
+        const res = await options.request(chunk);
+        const returnedIds = res.data?.ids ?? [];
+        const returnedSet = new Set(returnedIds);
+        appliedCount += returnedSet.size;
+        processedInputCount += chunk.length;
+
+        await mutateImages(
+          (current) =>
+            current?.map((page, pageIdx) => ({
+              ...page,
+              total:
+                pageIdx === 0 && options.removesFromGrid
+                  ? Math.max(0, page.total - returnedSet.size)
+                  : page.total,
+              images: options.removesFromGrid
+                ? page.images.filter((item) => !returnedSet.has(item.id))
+                : page.images.map((item) =>
+                    returnedSet.has(item.id) ? { ...item, ...options.patch } : item
+                  ),
+            })),
+          false
+        );
+
+        setSelectedIds((prev) => {
+          const next = new Set(prev);
+          for (const id of chunk) next.delete(id);
+          return next;
+        });
+      }
+
+      lastClickedIdRef.current = null;
+      notify(options.successMessage(appliedCount), "success");
+    } catch (err: unknown) {
+      const status = (err as { response?: { status?: number } })?.response?.status;
+      if (status !== 401) {
+        const failedCount = ids.length - processedInputCount;
+        notify(
+          `Could not update ${failedCount} ${failedCount === 1 ? "photo" : "photos"}. Please try again.`,
+          "error"
+        );
+      }
+    } finally {
+      // Photos left the filtered list: reload so the page offsets match the server again.
+      if (options.removesFromGrid && appliedCount > 0) void mutateImages();
+      setBulkBusy(false);
+    }
+  }
+
+  function handleBulkFavorite(isFavorite: boolean) {
+    return runBulkImageUpdate({
+      request: (chunk) => bulkSetGalleryImagesFavorite(chunk, isFavorite),
+      patch: isFavorite ? { is_favorite: true, is_reviewed: true } : { is_favorite: false },
+      removesFromGrid:
+        (favoritesOnly && !isFavorite) || (reviewStatus === "unreviewed" && isFavorite),
+      successMessage: (appliedCount) =>
+        isFavorite
+          ? `${appliedCount} ${appliedCount === 1 ? "photo" : "photos"} marked as favorite.`
+          : `${appliedCount} ${appliedCount === 1 ? "photo" : "photos"} removed from favorites.`,
+    });
+  }
+
+  function handleBulkReview(isReviewed: boolean) {
+    return runBulkImageUpdate({
+      request: (chunk) => bulkSetGalleryImagesReviewed(chunk, isReviewed),
+      patch: { is_reviewed: isReviewed },
+      removesFromGrid:
+        (reviewStatus === "unreviewed" && isReviewed) ||
+        (reviewStatus === "reviewed" && !isReviewed),
+      successMessage: (appliedCount) =>
+        isReviewed
+          ? `${appliedCount} ${appliedCount === 1 ? "photo" : "photos"} marked as checked.`
+          : `Check removed from ${appliedCount} ${appliedCount === 1 ? "photo" : "photos"}.`,
+    });
+  }
+
+  async function handleConfirmBulkDelete() {
+    const ids = Array.from(selectedIds);
+    if (ids.length === 0) {
+      setConfirmBulkDeleteOpen(false);
+      return;
+    }
+
+    setBulkBusy(true);
+    const chunks = chunkIds(ids, BULK_DELETE_MAX_IDS);
+    let totalDeleted = 0;
+    let anySucceeded = false;
+
+    try {
+      for (const chunk of chunks) {
+        const res = await bulkDeleteGalleryImages(chunk);
+        anySucceeded = true;
+        totalDeleted += res.data?.deleted ?? chunk.length;
+
+        setSelectedIds((prev) => {
+          const next = new Set(prev);
+          for (const id of chunk) next.delete(id);
+          return next;
+        });
+      }
+
+      setConfirmBulkDeleteOpen(false);
+      exitSelectMode();
+      notify(
+        `Deleted ${totalDeleted} ${totalDeleted === 1 ? "photo" : "photos"}.`,
+        "success"
+      );
+    } catch (err: unknown) {
+      const status = (err as { response?: { status?: number } })?.response?.status;
+      setConfirmBulkDeleteOpen(false);
+      if (status !== 401) {
+        notify("Bulk delete failed for remaining photos. Please try again.", "error");
+      }
+    } finally {
+      if (anySucceeded) {
+        void mutateImages();
+        void mutateKeywords();
+      }
+      setBulkBusy(false);
     }
   }
 
@@ -803,37 +1035,65 @@ export default function GalleryPage() {
       </div>
 
       {/* ── View Switcher: Active photos / Deleted by reviewers ── */}
-      <div
-        role="tablist"
-        aria-label="Gallery view"
-        className="inline-flex items-center gap-1 p-1 rounded-xl bg-surface2 border border-line"
-      >
-        <button
-          type="button"
-          role="tab"
-          aria-selected={viewMode === "active"}
-          onClick={() => setViewMode("active")}
-          className={`h-8 px-3 rounded-lg text-xs font-semibold transition-colors cursor-pointer ${
-            viewMode === "active"
-              ? "bg-surface text-text shadow-sm"
-              : "text-text2 hover:text-text"
-          }`}
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div
+          role="tablist"
+          aria-label="Gallery view"
+          className="inline-flex items-center gap-1 p-1 rounded-xl bg-surface2 border border-line"
         >
-          Active photos
-        </button>
-        <button
-          type="button"
-          role="tab"
-          aria-selected={viewMode === "deleted"}
-          onClick={() => setViewMode("deleted")}
-          className={`h-8 px-3 rounded-lg text-xs font-semibold transition-colors cursor-pointer ${
-            viewMode === "deleted"
-              ? "bg-surface text-text shadow-sm"
-              : "text-text2 hover:text-text"
-          }`}
-        >
-          Deleted by reviewers
-        </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={viewMode === "active"}
+            onClick={() => setViewMode("active")}
+            className={`h-8 px-3 rounded-lg text-xs font-semibold transition-colors cursor-pointer ${
+              viewMode === "active"
+                ? "bg-surface text-text shadow-sm"
+                : "text-text2 hover:text-text"
+            }`}
+          >
+            Active photos
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={viewMode === "deleted"}
+            onClick={() => setViewMode("deleted")}
+            className={`h-8 px-3 rounded-lg text-xs font-semibold transition-colors cursor-pointer ${
+              viewMode === "deleted"
+                ? "bg-surface text-text shadow-sm"
+                : "text-text2 hover:text-text"
+            }`}
+          >
+            Deleted by reviewers
+          </button>
+        </div>
+
+        {viewMode === "active" && (
+          <button
+            type="button"
+            disabled={bulkBusy}
+            onClick={() => {
+              if (selectMode) {
+                exitSelectMode();
+              } else {
+                setSelectMode(true);
+              }
+            }}
+            aria-pressed={selectMode}
+            className={`min-h-[44px] sm:min-h-[38px] px-3.5 rounded-xl border text-xs font-semibold inline-flex items-center gap-1.5 transition-colors cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed ${
+              selectMode
+                ? "bg-pri text-pri-fg border-pri"
+                : "bg-surface border-line text-text hover:bg-surface2"
+            }`}
+          >
+            <Icon
+              icon={selectMode ? "solar:close-circle-bold" : "solar:checklist-minimalistic-bold"}
+              width={16}
+            />
+            <span>{selectMode ? "Cancel" : "Select"}</span>
+          </button>
+        )}
       </div>
 
       {/* ── 2. Collapsible Keywords Panel ── */}
@@ -1216,6 +1476,19 @@ export default function GalleryPage() {
           <div className="flex flex-col gap-2.5">
             <span className="text-xs font-semibold tracking-wider uppercase text-text2">Labels</span>
             <label className="flex flex-col gap-1 text-[13px] text-text">
+              Status
+              <select
+                aria-label="Filter by status"
+                value={reviewStatus}
+                onChange={(e) => setReviewStatus(e.target.value as "" | "unreviewed" | "reviewed")}
+                className="h-9 px-2 rounded-[9px] border border-line bg-surface text-text text-xs"
+              >
+                <option value="">All photos</option>
+                <option value="unreviewed">Not checked yet</option>
+                <option value="reviewed">Checked</option>
+              </select>
+            </label>
+            <label className="flex flex-col gap-1 text-[13px] text-text">
               People in photo
               <select
                 value={labelPeopleFilter}
@@ -1292,6 +1565,7 @@ export default function GalleryPage() {
             <>
               <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-3 lg:grid-cols-4 xl:grid-cols-5 gap-3">
                 {images.map((img, idx) => {
+                  const isSelected = selectedIds.has(img.id);
                   const attrs = img.attributes || {};
                   const labelsList: string[] = [];
                   if (attrs.people && attrs.people.length > 0) {
@@ -1302,49 +1576,101 @@ export default function GalleryPage() {
                   if (attrs.shot_type) labelsList.push(attrs.shot_type);
 
                   return (
-                    <div key={img.id} className="flex flex-col gap-1.5 group">
-                      <div className="relative aspect-[4/3] rounded-[10px] overflow-hidden bg-surface2 border border-line">
-                        {/* Favorite heart button */}
-                        <FavoriteButton
-                          isFavorite={Boolean(img.is_favorite)}
-                          onToggle={() => void handleToggleFavorite(img)}
-                          labelContext={img.keyword}
-                          size="compact"
-                          className={`absolute top-2 left-2 z-10 shadow-sm ${
-                            img.is_favorite
-                              ? "bg-white/90 text-bad opacity-100"
-                              : "bg-black/60 text-white opacity-0 group-hover:opacity-100 focus-visible:opacity-100 hover:bg-black/80 hover:text-bad"
+                    <div key={img.id} className={`flex flex-col gap-1.5 group ${selectMode ? "select-none" : ""}`}>
+                      <div
+                        className={`relative aspect-[4/3] rounded-[10px] overflow-hidden bg-surface2 border transition-all ${
+                          selectMode && isSelected
+                            ? "border-pri ring-2 ring-pri"
+                            : "border-line"
+                        }`}
+                      >
+                        {/* Top-left selection checkbox */}
+                        <button
+                          type="button"
+                          role="checkbox"
+                          disabled={bulkBusy}
+                          aria-checked={isSelected}
+                          aria-label={`Select ${img.keyword} photo`}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            handlePhotoSelect(img.id, e.shiftKey);
+                          }}
+                          className={`absolute top-0 left-0 z-20 w-11 h-11 flex items-center justify-center cursor-pointer transition-opacity focus:outline-none focus-visible:[&>span]:ring-2 focus-visible:[&>span]:ring-pri focus-visible:[&>span]:ring-offset-1 disabled:cursor-not-allowed ${
+                            selectMode
+                              ? "opacity-100"
+                              : "opacity-0 group-hover:opacity-100 focus-visible:opacity-100"
                           }`}
-                        />
-
-                        {/* Used badge */}
-                        {img.is_used && (
-                          <span className="absolute right-2 top-2 px-1.5 py-0.5 rounded-md bg-black/70 text-white text-[11px] font-semibold z-10">
-                            Used
+                        >
+                          <span
+                            aria-hidden="true"
+                            className={`w-7 h-7 rounded-full border-2 flex items-center justify-center shadow-sm transition-colors ${
+                              isSelected
+                                ? "bg-pri border-pri text-pri-fg"
+                                : "bg-black/45 border-white text-transparent"
+                            }`}
+                          >
+                            <Icon icon="solar:check-read-linear" width={16} />
                           </span>
+                        </button>
+
+                        {/* Favorite heart button */}
+                        {!selectMode && (
+                          <FavoriteButton
+                            isFavorite={Boolean(img.is_favorite)}
+                            onToggle={() => void handleToggleFavorite(img)}
+                            labelContext={img.keyword}
+                            size="compact"
+                            className={`absolute bottom-2 left-2 z-10 shadow-sm ${
+                              img.is_favorite
+                                ? "bg-white/90 text-bad opacity-100"
+                                : "bg-black/60 text-white opacity-0 group-hover:opacity-100 focus-visible:opacity-100 hover:bg-black/80 hover:text-bad"
+                            }`}
+                          />
+                        )}
+
+                        {/* Checked & Used badges */}
+                        {(img.is_reviewed || img.is_used) && (
+                          <div className="absolute right-2 top-2 z-10 flex items-center gap-1 pointer-events-none">
+                            {img.is_reviewed && <CheckedBadge />}
+                            {img.is_used && (
+                              <span className="px-1.5 py-0.5 rounded-md bg-black/70 text-white text-[11px] font-semibold">
+                                Used
+                              </span>
+                            )}
+                          </div>
                         )}
 
                         {/* eslint-disable-next-line @next/next/no-img-element */}
                         <img
                           src={img.public_url}
                           alt={img.keyword}
-                          className="w-full h-full object-cover cursor-zoom-in"
+                          className={`w-full h-full object-cover ${
+                            selectMode ? "cursor-pointer" : "cursor-zoom-in"
+                          }`}
                           loading="lazy"
-                          onClick={() => setLightboxIdx(idx)}
+                          onClick={(e) => {
+                            if (selectMode) {
+                              handlePhotoSelect(img.id, e.shiftKey);
+                            } else {
+                              setLightboxIdx(idx);
+                            }
+                          }}
                         />
 
                         {/* Hover delete button */}
-                        <button
-                          type="button"
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            handleDeleteImage(img);
-                          }}
-                          title="Delete image"
-                          className="absolute bottom-2 right-2 p-1.5 rounded-lg bg-black/60 text-white opacity-0 group-hover:opacity-100 hover:bg-bad transition-all z-10"
-                        >
-                          <Icon icon="solar:trash-bin-trash-bold" width={14} />
-                        </button>
+                        {!selectMode && (
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              handleDeleteImage(img);
+                            }}
+                            title="Delete image"
+                            className="absolute bottom-2 right-2 p-1.5 rounded-lg bg-black/60 text-white opacity-0 group-hover:opacity-100 hover:bg-bad transition-all z-10"
+                          >
+                            <Icon icon="solar:trash-bin-trash-bold" width={14} />
+                          </button>
+                        )}
                       </div>
 
                       <div className="px-0.5">
@@ -1921,6 +2247,46 @@ export default function GalleryPage() {
         onCancel={() => setConfirmDeleteImage(null)}
       />
 
+      <ConfirmDialog
+        open={confirmBulkDeleteOpen}
+        title={`Delete ${selectedIds.size} ${selectedIds.size === 1 ? "photo" : "photos"}?`}
+        message="The photos are removed from the gallery and their files are deleted from disk. This cannot be undone."
+        confirmLabel={`Delete ${selectedIds.size}`}
+        danger
+        loading={bulkBusy}
+        onConfirm={() => void handleConfirmBulkDelete()}
+        onCancel={() => !bulkBusy && setConfirmBulkDeleteOpen(false)}
+      />
+
+      {viewMode === "active" && selectMode && (() => {
+        const selectedImages = images.filter((img) => selectedIds.has(img.id));
+        const allChecked =
+          selectedImages.length > 0 && selectedImages.every((img) => Boolean(img.is_reviewed));
+        const allFavorite =
+          selectedImages.length > 0 && selectedImages.every((img) => Boolean(img.is_favorite));
+        return (
+          <SelectionBar
+            count={selectedIds.size}
+            totalLoaded={images.length}
+            busy={bulkBusy}
+            allChecked={allChecked}
+            allFavorite={allFavorite}
+            onToggleAll={() =>
+              setSelectedIds(
+                images.length > 0 && selectedIds.size === images.length
+                  ? new Set()
+                  : new Set(images.map((i) => i.id))
+              )
+            }
+            onToggleChecked={() => void handleBulkReview(!allChecked)}
+            onToggleFavorite={() => void handleBulkFavorite(!allFavorite)}
+            onDelete={() => setConfirmBulkDeleteOpen(true)}
+            onCancel={exitSelectMode}
+            className="sticky bottom-[72px] lg:bottom-4 rounded-[14px] border shadow-lg"
+          />
+        );
+      })()}
+
       <PasteImageDialog
         file={pendingUploadFile}
         people={people}
@@ -1941,7 +2307,7 @@ export default function GalleryPage() {
         onCancel={() => setTagTarget(null)}
       />
 
-      <Toast toast={toast} onClose={() => setToast(null)} />
+      <Toast toast={toast} onClose={() => setToast(null)} raised={viewMode === "active" && selectMode} />
     </div>
   );
 }

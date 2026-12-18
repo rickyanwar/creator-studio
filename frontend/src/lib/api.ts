@@ -198,6 +198,16 @@ export const listGalleryPeople = (niche?: string) =>
   api.get<GalleryPerson[]>("/gallery/people", { params: niche ? { niche } : undefined });
 export const bulkDeleteGalleryImages = (imageIds: number[]) =>
   api.post<{ deleted: number }>("/gallery/images/bulk-delete", { image_ids: imageIds });
+export const bulkSetGalleryImagesFavorite = (imageIds: number[], isFavorite: boolean) =>
+  api.post<{ updated: number; ids: number[] }>("/gallery/images/bulk-favorite", {
+    image_ids: imageIds,
+    is_favorite: isFavorite,
+  });
+export const bulkSetGalleryImagesReviewed = (imageIds: number[], isReviewed: boolean) =>
+  api.post<{ updated: number; ids: number[] }>("/gallery/images/bulk-review", {
+    image_ids: imageIds,
+    is_reviewed: isReviewed,
+  });
 export const bulkImportGalleryKeywords = (items: Record<string, unknown>[]) =>
   api.post("/gallery/keywords/bulk-import", items);
 export const listGalleryImages = (params: {
@@ -206,6 +216,7 @@ export const listGalleryImages = (params: {
   search?: string;
   only_unused?: boolean;
   favorite?: boolean;
+  reviewed?: boolean;
   shot_type?: string;
   deleted?: boolean;
   limit?: number;

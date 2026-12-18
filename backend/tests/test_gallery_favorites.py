@@ -15,6 +15,7 @@ from sqlalchemy.orm import sessionmaker
 from app.models.gallery import GalleryImage
 from app.services import design_images, photo_usage, speaker_design
 from app.services.pro_poster import photos as pro_photos
+from app.services.pro_poster.types import EventContext, PosterBrief, Subject
 from app.tasks import gallery_downloader
 
 
@@ -60,6 +61,8 @@ def _make_gallery_row(
     is_deleted: bool = False,
     extra_keywords: list[str] | None = None,
     local_path: str | None = None,
+    reviewed_at: datetime | None = None,
+    reviewed_by: str | None = None,
 ) -> GalleryImage:
     now = datetime.now(timezone.utc).replace(tzinfo=None)
     return GalleryImage(
@@ -79,6 +82,8 @@ def _make_gallery_row(
         is_used=last_used_at is not None,
         is_deleted=is_deleted,
         is_favorite=is_favorite,
+        reviewed_at=reviewed_at,
+        reviewed_by=reviewed_by,
         attributes=attributes,
     )
 
@@ -138,6 +143,43 @@ def test_is_preferred_rules():
     ) is True
 
 
+def test_is_checked_rules():
+    now = datetime(2026, 12, 18, 12, 0, 0)
+    assert photo_usage.MIN_CHECKED_POOL == 3
+
+    # Checked, non-archival, within 365 days -> True (even when event.year is older)
+    assert photo_usage.is_checked(
+        SimpleNamespace(
+            reviewed_at=now - timedelta(days=1),
+            captured_at=date(2026, 11, 1),
+            downloaded_at=now,
+            attributes={"archival_photo": False, "event": {"year": 2020}},
+        ),
+        now=now,
+    ) is True
+
+    # Fallback to downloaded_at when captured_at is None
+    assert photo_usage.is_checked(
+        SimpleNamespace(reviewed_at=now, captured_at=None, downloaded_at=now - timedelta(days=10), attributes=None),
+        now=now,
+    ) is True
+
+    # Missing, None, or MagicMock reviewed_at -> False
+    assert photo_usage.is_checked(SimpleNamespace(captured_at=date(2026, 11, 1), downloaded_at=now), now=now) is False
+    assert photo_usage.is_checked(SimpleNamespace(reviewed_at=None, captured_at=date(2026, 11, 1), downloaded_at=now), now=now) is False
+    assert photo_usage.is_checked(MagicMock(), now=now) is False
+
+    # Archival or older than 365 days -> False
+    assert photo_usage.is_checked(
+        SimpleNamespace(reviewed_at=now, captured_at=date(2026, 11, 1), downloaded_at=now, attributes={"archival_photo": True}),
+        now=now,
+    ) is False
+    assert photo_usage.is_checked(
+        SimpleNamespace(reviewed_at=now, captured_at=date(2024, 12, 1), downloaded_at=now, attributes=None),
+        now=now,
+    ) is False
+
+
 def test_fresh_first_ordering_and_cooldown_rules():
     now = datetime.now(timezone.utc).replace(tzinfo=None)
     unused_plain_a = SimpleNamespace(id="plain_a", is_favorite=False, last_used_at=None, captured_at=date.today(), attributes=None)
@@ -162,10 +204,8 @@ def test_fresh_first_ordering_and_cooldown_rules():
         used_8d_fav,
     ])
     ids = [r.id for r in ordered]
-    # Unused / >7d preferred favorites lead (keeping their relative order)
-    assert ids[:2] == ["fresh_fav", "used_8d_fav"]
-    # Unused non-favorites + non-preferred (archival/old) favorites come next, keeping relative order
-    assert ids[2:6] == ["plain_a", "archival_fav", "old_fav", "plain_b"]
+    # Unused / >7d preferred favorites alternate with other unused photos (keeping relative order within each group)
+    assert ids[:6] == ["fresh_fav", "plain_a", "used_8d_fav", "archival_fav", "old_fav", "plain_b"]
     # Recently used (<7d) come last, oldest use first, and favorite gives no advantage on equal timestamps
     assert ids[6:] == ["used_5d_plain", "used_3d_plain", "used_3d_fav"]
 
@@ -200,13 +240,193 @@ def test_fresh_photos_first_single_query_and_rules(db_session):
     p5 = SimpleNamespace(path="/tmp/5.jpg", gallery_image_id=5)
 
     res = photo_usage.fresh_photos_first(db_session, [p3, p1, story_photo, p5, p2, p4])
-    assert [p.gallery_image_id for p in res] == [2, 4, 1, None, 5, 3]
+    # Quality order is preserved; only recently used p3 moves to the end (favorites do not jump ahead)
+    assert [p.gallery_image_id for p in res] == [1, None, 5, 2, 4, 3]
 
 
-# ── SQL favorite_first_clause & callers ───────────────────────────────────────
+def test_fresh_photos_first_does_not_move_favorite_forward_and_orders_recent_oldest_first(db_session):
+    now = datetime.now(timezone.utc).replace(tzinfo=None)
+    today = date.today()
+    db_session.add_all([
+        _make_gallery_row(1, is_favorite=False, captured_at=today, last_used_at=None),
+        _make_gallery_row(2, is_favorite=True, captured_at=today, last_used_at=None, reviewed_at=now),
+        _make_gallery_row(3, is_favorite=True, captured_at=today, last_used_at=now - timedelta(days=2)),
+        _make_gallery_row(4, is_favorite=False, captured_at=today, last_used_at=now - timedelta(days=5), reviewed_at=now),
+    ])
+    db_session.commit()
+
+    p1 = SimpleNamespace(path="/tmp/1.jpg", gallery_image_id=1)
+    p2 = SimpleNamespace(path="/tmp/2.jpg", gallery_image_id=2)
+    p3 = SimpleNamespace(path="/tmp/3.jpg", gallery_image_id=3)
+    p4 = SimpleNamespace(path="/tmp/4.jpg", gallery_image_id=4)
+
+    res = photo_usage.fresh_photos_first(db_session, [p3, p1, p4, p2])
+    assert [p.gallery_image_id for p in res] == [1, 2, 4, 3]
 
 
-def test_sql_favorite_first_clause_100_plus_recent_favorites_do_not_hide_unused(db_session):
+def test_fresh_first_alternating_checked_and_edge_cases():
+    now = datetime(2026, 12, 18, 12, 0, 0)
+    today = now.date()
+
+    favs = [
+        SimpleNamespace(id=f"f{i}", is_favorite=True, reviewed_at=now, last_used_at=None, captured_at=today, attributes=None)
+        for i in range(20)
+    ]
+    checked = [
+        SimpleNamespace(id=f"c{i}", is_favorite=False, reviewed_at=now, last_used_at=None, captured_at=today, attributes=None)
+        for i in range(20)
+    ]
+    rest = [
+        SimpleNamespace(id=f"r{i}", is_favorite=False, reviewed_at=None, last_used_at=None, captured_at=today, attributes=None)
+        for i in range(20)
+    ]
+
+    # 20 fav + 20 checked + 20 rest -> first 8 are 4 fav + 4 checked alternating
+    ordered = photo_usage.fresh_first([*rest, *checked, *favs], now=now)
+    assert [r.id for r in ordered[:8]] == ["f0", "c0", "f1", "c1", "f2", "c2", "f3", "c3"]
+    assert all(r.id.startswith("c") for r in ordered[39:40])
+    assert [r.id for r in ordered[40:]] == [f"r{i}" for i in range(20)]
+
+    # 20 fav + 20 unchecked -> 4 + 4 alternating
+    ordered_unchecked = photo_usage.fresh_first([*rest, *favs], now=now)
+    assert [r.id for r in ordered_unchecked[:8]] == ["f0", "r0", "f1", "r1", "f2", "r2", "f3", "r3"]
+
+    # Only favorites -> all favorites in order
+    assert [r.id for r in photo_usage.fresh_first(favs, now=now)[:8]] == [f"f{i}" for i in range(8)]
+
+    # Recent ones only when nothing else is left, oldest use first
+    recents = [
+        SimpleNamespace(id="rec_1d", is_favorite=True, reviewed_at=now, last_used_at=now - timedelta(days=1), captured_at=today, attributes=None),
+        SimpleNamespace(id="rec_5d", is_favorite=False, reviewed_at=None, last_used_at=now - timedelta(days=5), captured_at=today, attributes=None),
+        SimpleNamespace(id="rec_3d", is_favorite=False, reviewed_at=now, last_used_at=now - timedelta(days=3), captured_at=today, attributes=None),
+    ]
+    assert [r.id for r in photo_usage.fresh_first(recents, now=now)] == ["rec_5d", "rec_3d", "rec_1d"]
+
+    # Checked photo used 3 days ago loses to unchecked unused one
+    checked_3d = SimpleNamespace(id="c_3d", is_favorite=False, reviewed_at=now, last_used_at=now - timedelta(days=3), captured_at=today, attributes=None)
+    unchecked_unused = SimpleNamespace(id="u_0", is_favorite=False, reviewed_at=None, last_used_at=None, captured_at=today, attributes=None)
+    assert [r.id for r in photo_usage.fresh_first([checked_3d, unchecked_unused], now=now)] == ["u_0", "c_3d"]
+
+    # Checked 2 years old or archival counts as REST (loses to fresh checked)
+    old_checked = SimpleNamespace(id="c_old", is_favorite=False, reviewed_at=now, last_used_at=None, captured_at=today - timedelta(days=730), attributes=None)
+    arch_checked = SimpleNamespace(id="c_arch", is_favorite=False, reviewed_at=now, last_used_at=None, captured_at=today, attributes={"archival_photo": True})
+    fresh_checked = SimpleNamespace(id="c_ok", is_favorite=False, reviewed_at=now, last_used_at=None, captured_at=today, attributes=None)
+    assert [r.id for r in photo_usage.fresh_first([old_checked, arch_checked, fresh_checked], now=now)] == ["c_ok", "c_old", "c_arch"]
+
+    # No favorites and no checked -> incoming order preserved
+    assert [r.id for r in photo_usage.fresh_first(rest, now=now)] == [f"r{i}" for i in range(20)]
+
+
+def test_keep_checked_rules():
+    now = datetime(2026, 12, 18, 12, 0, 0)
+    today = now.date()
+
+    c1 = SimpleNamespace(id="c1", is_favorite=False, reviewed_at=now, last_used_at=None, captured_at=today, attributes=None)
+    c2 = SimpleNamespace(id="c2", is_favorite=False, reviewed_at=now, last_used_at=None, captured_at=today, attributes=None)
+    c3 = SimpleNamespace(id="c3", is_favorite=False, reviewed_at=now, last_used_at=None, captured_at=today, attributes=None)
+    f1 = SimpleNamespace(id="f1", is_favorite=True, reviewed_at=now, last_used_at=None, captured_at=today, attributes=None)
+    r1 = SimpleNamespace(id="r1", is_favorite=False, reviewed_at=None, last_used_at=None, captured_at=today, attributes=None)
+    old_c = SimpleNamespace(id="old_c", is_favorite=False, reviewed_at=now, last_used_at=None, captured_at=today - timedelta(days=730), attributes=None)
+    arch_c = SimpleNamespace(id="arch_c", is_favorite=False, reviewed_at=now, last_used_at=None, captured_at=today, attributes={"archival_photo": True})
+    recent_c = SimpleNamespace(id="recent_c", is_favorite=False, reviewed_at=now, last_used_at=now - timedelta(days=3), captured_at=today, attributes=None)
+
+    # 2 CHECKED photos (plus fav, old_c, arch_c, recent_c) -> returns unchanged
+    under_threshold = [f1, c1, c2, r1, old_c, arch_c, recent_c]
+    assert [r.id for r in photo_usage.keep_checked(under_threshold, now=now)] == [r.id for r in under_threshold]
+
+    # 3 CHECKED photos -> drops REST (r1, old_c, arch_c), keeps FAV, CHECKED, RECENT in order
+    at_threshold = [f1, c1, r1, c2, old_c, c3, arch_c, recent_c]
+    assert [r.id for r in photo_usage.keep_checked(at_threshold, now=now)] == ["f1", "c1", "c2", "c3", "recent_c"]
+
+
+def test_pool_order_on_sqlite_cases(db_session):
+    now = datetime(2026, 12, 18, 12, 0, 0)
+    today = now.date()
+
+    def _run_pool(kw: str, limit: int = 8):
+        return (
+            db_session.query(GalleryImage)
+            .filter(GalleryImage.keyword == kw, GalleryImage.is_deleted == False)
+            .order_by(*photo_usage.pool_order(GalleryImage.captured_at.desc().nullslast(), now=now))
+            .limit(limit)
+            .all()
+        )
+
+    # Case 1: 20 favorites + 20 checked + 20 others -> limit 8 gives 4 favorites + 4 checked, alternating
+    idx = 1
+    for d in range(20):
+        db_session.add(_make_gallery_row(idx, keyword="kw_all", is_favorite=True, reviewed_at=now, captured_at=today - timedelta(days=d)))
+        idx += 1
+        db_session.add(_make_gallery_row(idx, keyword="kw_all", is_favorite=False, reviewed_at=now, captured_at=today - timedelta(days=d)))
+        idx += 1
+        db_session.add(_make_gallery_row(idx, keyword="kw_all", is_favorite=False, reviewed_at=None, captured_at=today - timedelta(days=d)))
+        idx += 1
+    db_session.commit()
+
+    top8 = _run_pool("kw_all", 8)
+    assert len(top8) == 8
+    assert [r.is_favorite for r in top8] == [True, False, True, False, True, False, True, False]
+    assert all(r.reviewed_at is not None for r in top8 if not r.is_favorite)
+
+    # Case 2: 20 favorites + 20 unchecked -> 4 + 4 alternating
+    for d in range(20):
+        db_session.add(_make_gallery_row(idx, keyword="kw_fav_rest", is_favorite=True, reviewed_at=now, captured_at=today - timedelta(days=d)))
+        idx += 1
+        db_session.add(_make_gallery_row(idx, keyword="kw_fav_rest", is_favorite=False, reviewed_at=None, captured_at=today - timedelta(days=d)))
+        idx += 1
+    db_session.commit()
+
+    top8_fr = _run_pool("kw_fav_rest", 8)
+    assert [r.is_favorite for r in top8_fr] == [True, False, True, False, True, False, True, False]
+
+    # Case 3: only favorites -> 8 favorites
+    for d in range(20):
+        db_session.add(_make_gallery_row(idx, keyword="kw_fav_only", is_favorite=True, reviewed_at=now, captured_at=today - timedelta(days=d)))
+        idx += 1
+    db_session.commit()
+
+    top8_fo = _run_pool("kw_fav_only", 8)
+    assert len(top8_fo) == 8
+    assert all(r.is_favorite for r in top8_fo)
+
+    # Case 4: recent ones only when nothing else is left
+    for d in range(5):
+        db_session.add(_make_gallery_row(idx, keyword="kw_recent", is_favorite=True, reviewed_at=now, captured_at=today, last_used_at=now - timedelta(days=2)))
+        idx += 1
+    db_session.commit()
+    assert len(_run_pool("kw_recent", 8)) == 5
+
+    # Checked photo used 3 days ago loses to unchecked unused one; checked 2yo counts as REST
+    old_checked = _make_gallery_row(idx, keyword="kw_edge", is_favorite=False, reviewed_at=now, captured_at=today - timedelta(days=730))
+    idx += 1
+    checked_3d = _make_gallery_row(idx, keyword="kw_edge", is_favorite=False, reviewed_at=now, captured_at=today, last_used_at=now - timedelta(days=3))
+    idx += 1
+    unchecked_fresh = _make_gallery_row(idx, keyword="kw_edge", is_favorite=False, reviewed_at=None, captured_at=today - timedelta(days=5))
+    idx += 1
+    checked_fresh = _make_gallery_row(idx, keyword="kw_edge", is_favorite=False, reviewed_at=now, captured_at=today - timedelta(days=10))
+    idx += 1
+    db_session.add_all([old_checked, checked_3d, unchecked_fresh, checked_fresh])
+    db_session.commit()
+    assert [r.id for r in _run_pool("kw_edge", 8)] == [
+        checked_fresh.id,
+        unchecked_fresh.id,
+        old_checked.id,
+        checked_3d.id,
+    ]
+
+    # No favorites and no checked -> newest first
+    r_old = _make_gallery_row(idx, keyword="kw_plain", captured_at=today - timedelta(days=10))
+    r_new = _make_gallery_row(idx + 1, keyword="kw_plain", captured_at=today - timedelta(days=1))
+    r_none = _make_gallery_row(idx + 2, keyword="kw_plain", captured_at=None)
+    db_session.add_all([r_old, r_new, r_none])
+    db_session.commit()
+    assert [r.id for r in _run_pool("kw_plain", 8)] == [r_new.id, r_old.id, r_none.id]
+
+
+# ── SQL pool_order & callers ───────────────────────────────────────
+
+
+def test_sql_pool_order_100_plus_recent_favorites_do_not_hide_unused(db_session):
     now = datetime.now(timezone.utc).replace(tzinfo=None)
     today = date.today()
 
@@ -241,7 +461,7 @@ def test_sql_favorite_first_clause_100_plus_recent_favorites_do_not_hide_unused(
     top5 = (
         db_session.query(GalleryImage)
         .filter(GalleryImage.keyword == "max verstappen")
-        .order_by(photo_usage.favorite_first_clause(), GalleryImage.captured_at.desc())
+        .order_by(*photo_usage.pool_order(GalleryImage.captured_at.desc()))
         .limit(5)
         .all()
     )
@@ -321,6 +541,113 @@ def test_evict_oldest_images_never_evicts_favorite(db_session):
     assert rows[1].is_deleted is False  # favorite spared even though oldest
     assert rows[2].is_deleted is True
     assert rows[3].is_deleted is True
+
+
+def test_evict_oldest_images_never_evicts_checked(db_session):
+    now = datetime.now(timezone.utc).replace(tzinfo=None)
+    today = date.today()
+    db_session.add_all([
+        _make_gallery_row(1, keyword="oscar piastri", is_favorite=False, reviewed_at=now, captured_at=today - timedelta(days=500)),
+        _make_gallery_row(2, keyword="oscar piastri", is_favorite=False, reviewed_at=None, captured_at=today - timedelta(days=100)),
+        _make_gallery_row(3, keyword="oscar piastri", is_favorite=False, reviewed_at=None, captured_at=today - timedelta(days=10)),
+    ])
+    db_session.commit()
+
+    evicted = gallery_downloader._evict_oldest_images(db_session, "oscar piastri", count=2)
+    assert evicted == 2
+
+    rows = {r.id: r for r in db_session.query(GalleryImage).all()}
+    assert rows[1].is_deleted is False  # checked spared even though oldest
+    assert rows[2].is_deleted is True
+    assert rows[3].is_deleted is True
+
+
+def test_reject_f1_car_never_removes_checked(db_session, tmp_path):
+    from app.models.pinterest_content_ideas import PinterestContentIdea
+    from app.models.publish_jobs import PublishJob
+    from app.services.gallery_f1_cars import reject_f1_car
+
+    bind = db_session.get_bind()
+    PinterestContentIdea.__table__.create(bind=bind)
+    PublishJob.__table__.create(bind=bind)
+
+    now = datetime.now(timezone.utc).replace(tzinfo=None)
+    checked_file = tmp_path / "f1_checked.jpg"
+    unchecked_file = tmp_path / "f1_unchecked.jpg"
+    checked_file.write_bytes(b"img")
+    unchecked_file.write_bytes(b"img")
+
+    checked_car = _make_gallery_row(
+        1,
+        keyword="lando norris",
+        label="action",
+        local_path=str(checked_file),
+        reviewed_at=now,
+        attributes={"shot_type": "car_on_track", "event": {"series": "Formula 1"}},
+    )
+    unchecked_car = _make_gallery_row(
+        2,
+        keyword="lando norris",
+        label="action",
+        local_path=str(unchecked_file),
+        reviewed_at=None,
+        attributes={"shot_type": "car_on_track", "event": {"series": "Formula 1"}},
+    )
+    db_session.add_all([checked_car, unchecked_car])
+    db_session.commit()
+
+    settings_row = SimpleNamespace(gallery_block_f1_cars=True)
+    assert reject_f1_car(db_session, checked_car, settings_row) is False
+    assert checked_car.is_deleted is False
+    assert checked_file.is_file() is True
+
+    assert reject_f1_car(db_session, unchecked_car, settings_row) is True
+    assert unchecked_car.is_deleted is True
+
+
+def test_pick_speaker_photos_quality_beats_favorite_and_fallback_to_removed(db_session, monkeypatch):
+    now = datetime.now(timezone.utc).replace(tzinfo=None)
+    today = date.today()
+    monkeypatch.setattr(speaker_design, "_usable_face", lambda row, names: True)
+    monkeypatch.setattr(speaker_design, "_is_half_body_source", lambda row: False)
+
+    # 1. Non-favorite with better expression beats favorite; equal quality favors favorite
+    db_session.add_all([
+        _make_gallery_row(
+            1, keyword="george russell", is_favorite=True, reviewed_at=now,
+            captured_at=today, downloaded_at=now,
+            attributes={"expression": "surprised"},
+        ),
+        _make_gallery_row(
+            2, keyword="george russell", is_favorite=False, reviewed_at=now,
+            captured_at=today - timedelta(days=5), downloaded_at=now - timedelta(days=5),
+            attributes={"expression": "serious"},
+        ),
+        _make_gallery_row(
+            3, keyword="george russell", is_favorite=True, reviewed_at=now,
+            captured_at=today - timedelta(days=10), downloaded_at=now - timedelta(days=10),
+            attributes={"expression": "serious"},
+        ),
+    ])
+    db_session.commit()
+
+    picks = speaker_design.pick_speaker_photos(db_session, "George Russell", mood="serious", limit=3)
+    # 2 and 3 both have serious expression (rank 2); 3 wins tie-break because favorite; both beat 1 (surprised)
+    assert [p.id for p in picks] == [3, 2, 1]
+
+    # 2. When keep_checked removes REST and checked pool has fewer than `limit` usable candidates,
+    # pick_speaker_photos continues with the photos keep_checked removed.
+    db_session.add_all([
+        _make_gallery_row(10, keyword="carlos sainz", is_favorite=False, reviewed_at=now, captured_at=today, attributes={"sunglasses": True}),
+        _make_gallery_row(11, keyword="carlos sainz", is_favorite=False, reviewed_at=now, captured_at=today, attributes={"sunglasses": True}),
+        _make_gallery_row(12, keyword="carlos sainz", is_favorite=False, reviewed_at=now, captured_at=today, attributes={"sunglasses": False}),
+        _make_gallery_row(13, keyword="carlos sainz", is_favorite=False, reviewed_at=None, captured_at=today, attributes={"sunglasses": False}),
+    ])
+    db_session.commit()
+    monkeypatch.setattr(speaker_design, "_usable_face", lambda row, names: not (row.attributes or {}).get("sunglasses"))
+
+    sainz_picks = speaker_design.pick_speaker_photos(db_session, "Carlos Sainz", mood="any", limit=2)
+    assert {p.id for p in sainz_picks} == {12, 13}
 
 
 # ── Addendum c & d: usage recording across all card paths ─────────────────────
@@ -635,3 +962,28 @@ def test_user_facing_router_wording(monkeypatch):
     monkeypatch.setattr(design_images, "_vision_chat", lambda *a, **kw: (_ for _ in ()).throw(RuntimeError("rate limit")))
     with pytest.raises(gallery_labeler.LabelerUnavailable, match="^Router unavailable:"):
         gallery_labeler.label_image(str(tmp_img), provider="router")
+
+
+def test_poster_heroes_skip_unusable_checked_photos_before_limiting_to_checked(db_session):
+    """Three checked but blurry photos must not hide the usable unchecked portraits."""
+    now = datetime.now(timezone.utc).replace(tzinfo=None)
+    today = date.today()
+    for i in range(1, 4):
+        db_session.add(_make_gallery_row(
+            i, keyword="marc marquez", captured_at=today, reviewed_at=now,
+            attributes={"quality": {"blurry": True}},
+        ))
+    db_session.add(_make_gallery_row(10, keyword="marc marquez", captured_at=today))
+    db_session.commit()
+
+    brief = PosterBrief(
+        job_id=1,
+        subjects=(Subject(name="Marc Marquez"),),
+        event=EventContext(series="MotoGP"),
+        story_type="other",
+        mood="neutral",
+        badge_label="MOTOGP NEWS",
+    )
+    heroes = [c for c in pro_photos.gather_candidates(db_session, brief) if c.role == "hero"]
+
+    assert [c.gallery_image_id for c in heroes] == [10]

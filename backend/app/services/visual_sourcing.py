@@ -351,6 +351,16 @@ def is_same_person(a: str, b: str) -> bool:
     return _names_are_same_person(a, b)
 
 
+def _gallery_pool(query, limit: int = 6):
+    rows = query.order_by(
+        *photo_usage.pool_order(
+            GalleryImage.captured_at.desc().nulls_last(),
+            GalleryImage.downloaded_at.desc(),
+        )
+    ).limit(limit).all()
+    return photo_usage.keep_checked(rows)
+
+
 def _find_inset_pick(
 
     *,
@@ -418,11 +428,7 @@ def _find_inset_pick(
         for t in context_terms[:4]:
             ilike_conds.append(GalleryImage.keyword.ilike(f"%{t}%"))
             ilike_conds.append(cast(GalleryImage.extra_keywords, String).ilike(f"%{t}%"))
-        candidates = base_query.filter(sql_or(*ilike_conds)).order_by(
-            photo_usage.favorite_first_clause(),
-            GalleryImage.captured_at.desc().nulls_last(),
-            GalleryImage.downloaded_at.desc()
-        ).limit(6).all()
+        candidates = _gallery_pool(base_query.filter(sql_or(*ilike_conds)))
     else:
         candidates = []
 
@@ -723,11 +729,7 @@ def plan_photos(db, analysis: PostAnalysis, layout: str, niche: str, source_imag
                     exact_conds.append(GalleryImage.extra_keywords.any(v))
                     
                 query_exact = base_query.filter(or_(*exact_conds))
-                candidates = query_exact.order_by(
-                    photo_usage.favorite_first_clause(),
-                    GalleryImage.captured_at.desc().nulls_last(),
-                    GalleryImage.downloaded_at.desc()
-                ).limit(6).all()
+                candidates = _gallery_pool(query_exact)
                 
                 # 2. Surname ILIKE match attempt if exact fails
                 is_person = _is_person_subject(db, analysis, subject)
@@ -742,11 +744,7 @@ def plan_photos(db, analysis: PostAnalysis, layout: str, niche: str, source_imag
                         
                         if ilike_conds:
                             query_ilike = base_query.filter(or_(*ilike_conds))
-                            candidates = query_ilike.order_by(
-                                photo_usage.favorite_first_clause(),
-                                GalleryImage.captured_at.desc().nulls_last(),
-                                GalleryImage.downloaded_at.desc()
-                            ).limit(6).all()
+                            candidates = _gallery_pool(query_ilike)
 
                 if candidates:
                     content = [{"type": "text", "text": build_pick_prompt(len(candidates), analysis.moment_summary, analysis.secondary, layout, role)}]
@@ -925,11 +923,7 @@ def plan_photos(db, analysis: PostAnalysis, layout: str, niche: str, source_imag
                     exact_conds.append(func.lower(GalleryImage.keyword) == v.lower())
                     exact_conds.append(GalleryImage.extra_keywords.any(v))
                 
-                candidates = base_query.filter(or_(*exact_conds)).order_by(
-                    photo_usage.favorite_first_clause(),
-                    GalleryImage.captured_at.desc().nulls_last(),
-                    GalleryImage.downloaded_at.desc()
-                ).limit(6).all()
+                candidates = _gallery_pool(base_query.filter(or_(*exact_conds)))
                 
                 if not candidates:
                     surnames = [v.strip().split()[-1].lower() for v in variants if v.strip() and len(v.strip().split()[-1]) >= 3]
@@ -939,11 +933,7 @@ def plan_photos(db, analysis: PostAnalysis, layout: str, niche: str, source_imag
                             ilike_conds.append(GalleryImage.keyword.ilike(f"%{s}%"))
                             ilike_conds.append(cast(GalleryImage.extra_keywords, String).ilike(f"%{s}%"))
                         if ilike_conds:
-                            candidates = base_query.filter(or_(*ilike_conds)).order_by(
-                                photo_usage.favorite_first_clause(),
-                                GalleryImage.captured_at.desc().nulls_last(),
-                                GalleryImage.downloaded_at.desc()
-                            ).limit(6).all()
+                            candidates = _gallery_pool(base_query.filter(or_(*ilike_conds)))
                 
                 if candidates:
                     content = [{"type": "text", "text": build_whatif_alt_pick_prompt(len(candidates), hero_subj)}]

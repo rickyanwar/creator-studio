@@ -1559,6 +1559,7 @@ export interface GalleryImage {
   source_engine: string;
   is_used: boolean;
   is_favorite: boolean;
+  is_reviewed?: boolean;
   downloaded_at: string | null;
   attributes: Record<string, any>;
   labeled_at: string | null;

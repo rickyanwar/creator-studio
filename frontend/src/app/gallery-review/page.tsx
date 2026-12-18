@@ -5,6 +5,8 @@ import { useRouter } from "next/navigation";
 import { Icon } from "@iconify/react";
 import {
   bulkDeleteGalleryImages,
+  bulkSetGalleryImagesFavorite,
+  bulkSetGalleryImagesReviewed,
   deleteGalleryImage,
   deleteGalleryImageKeepalive,
   listGalleryImages,
@@ -30,9 +32,11 @@ import {
   type PendingDeleteEntry,
 } from "@/lib/galleryReview";
 import ConfirmDialog from "@/components/ui/ConfirmDialog";
+import { CheckedBadge } from "@/components/gallery/CheckedBadge";
 import { FavoriteButton } from "@/components/gallery/FavoriteButton";
 import { GalleryReviewLightbox } from "@/components/gallery/GalleryReviewLightbox";
 import { PasteImageDialog } from "@/components/gallery/PasteImageDialog";
+import { SelectionBar } from "@/components/gallery/SelectionBar";
 
 interface PendingDeleteRecord {
   entry: PendingDeleteEntry;
@@ -61,6 +65,7 @@ export default function GalleryReviewPage() {
   const [person, setPerson] = useState("");
   const [shotType, setShotType] = useState("");
   const [favoritesOnly, setFavoritesOnly] = useState(false);
+  const [reviewStatus, setReviewStatus] = useState<"" | "unreviewed" | "reviewed">("");
 
   // Gallery data & pagination
   const [images, setImages] = useState<GalleryImage[]>([]);
@@ -81,6 +86,7 @@ export default function GalleryReviewPage() {
   const [selectedIds, setSelectedIds] = useState<Set<number>>(new Set());
   const [confirmBulkOpen, setConfirmBulkOpen] = useState(false);
   const [bulkDeleting, setBulkDeleting] = useState(false);
+  const [bulkUpdating, setBulkUpdating] = useState(false);
 
   // Lightbox
   const [previewIndex, setPreviewIndex] = useState<number | null>(null);
@@ -104,6 +110,7 @@ export default function GalleryReviewPage() {
   const inFlightDeletesRef = useRef<Map<number, InFlightDeleteRecord>>(new Map());
   const favoriteInFlightRef = useRef<Set<number>>(new Set());
   const photoButtonRefs = useRef<Map<number, HTMLButtonElement>>(new Map());
+  const autoLoadKeyRef = useRef<string>("");
 
   const syncPendingCount = useCallback(() => {
     setPendingCount(pendingDeletesRef.current.size + inFlightDeletesRef.current.size);
@@ -275,9 +282,15 @@ export default function GalleryReviewPage() {
       if (!role) return;
       const reqSeq = ++requestSeqRef.current;
       const epoch = filterEpochRef.current;
-      // A photo that lost its heart stays on screen but no longer counts in the server's "favorites" list.
+      // Photos whose heart/check state changed away from the active filter stay on screen
+      // on single-item toggles, so exclude them from the server pagination count.
       const countOnServer = (list: GalleryImage[]) =>
-        favoritesOnly ? list.filter((img) => img.is_favorite).length : list.length;
+        list.filter((img) => {
+          if (favoritesOnly && !img.is_favorite) return false;
+          if (reviewStatus === "reviewed" && !img.is_reviewed) return false;
+          if (reviewStatus === "unreviewed" && img.is_reviewed) return false;
+          return true;
+        }).length;
 
       const offset =
         mode === "reset"
@@ -296,12 +309,16 @@ export default function GalleryReviewPage() {
         setLoadMoreError(null);
       }
 
+      const reviewedParam =
+        reviewStatus === "reviewed" ? true : reviewStatus === "unreviewed" ? false : undefined;
+
       try {
         const res = await listGalleryImages({
           niche: niche || undefined,
           keyword: person || undefined,
           shot_type: shotType || undefined,
           favorite: favoritesOnly ? true : undefined,
+          reviewed: reviewedParam,
           limit: GALLERY_REVIEW_PAGE_SIZE,
           offset,
         });
@@ -355,7 +372,7 @@ export default function GalleryReviewPage() {
         }
       }
     },
-    [role, niche, person, shotType, favoritesOnly]
+    [role, niche, person, shotType, favoritesOnly, reviewStatus]
   );
 
   // Reset and load first page whenever role becomes ready or any filter changes
@@ -363,16 +380,18 @@ export default function GalleryReviewPage() {
     if (!role) return;
     flushPendingDeletes();
     filterEpochRef.current += 1;
+    autoLoadKeyRef.current = "";
     ranksRef.current = new Map();
     rankSeqRef.current = 0;
     prependRankSeqRef.current = -1;
     setImages([]);
     setServerTotal(null);
     setHasMore(false);
+    setSelectMode(false);
     setSelectedIds(new Set());
     setPreviewIndex(null);
     void fetchPage("reset");
-  }, [role, niche, person, shotType, favoritesOnly, fetchPage, flushPendingDeletes]);
+  }, [role, niche, person, shotType, favoritesOnly, reviewStatus, fetchPage, flushPendingDeletes]);
 
   function handleNicheChange(nextNiche: string) {
     setNiche(nextNiche);
@@ -384,6 +403,7 @@ export default function GalleryReviewPage() {
     setPerson("");
     setShotType("");
     setFavoritesOnly(false);
+    setReviewStatus("");
   }
 
   function handleLogout() {
@@ -396,9 +416,15 @@ export default function GalleryReviewPage() {
     if (favoriteInFlightRef.current.has(img.id)) return;
     favoriteInFlightRef.current.add(img.id);
 
-    const nextFav = !img.is_favorite;
+    const prevFav = img.is_favorite;
+    const prevReviewed = img.is_reviewed;
+    const nextFav = !prevFav;
     setImages((prev) =>
-      prev.map((item) => (item.id === img.id ? { ...item, is_favorite: nextFav } : item))
+      prev.map((item) =>
+        item.id === img.id
+          ? { ...item, is_favorite: nextFav, ...(nextFav ? { is_reviewed: true } : {}) }
+          : item
+      )
     );
 
     try {
@@ -407,7 +433,9 @@ export default function GalleryReviewPage() {
       const status = (err as { response?: { status?: number } })?.response?.status;
       if (status !== 401) {
         setImages((prev) =>
-          prev.map((item) => (item.id === img.id ? { ...item, is_favorite: !nextFav } : item))
+          prev.map((item) =>
+            item.id === img.id ? { ...item, is_favorite: prevFav, is_reviewed: prevReviewed } : item
+          )
         );
         showMessage("Could not update favorite. Reverted.", "error");
       }
@@ -478,6 +506,7 @@ export default function GalleryReviewPage() {
   }
 
   function toggleSelectPhoto(id: number) {
+    if (bulkDeleting || bulkUpdating) return;
     setSelectedIds((prev) => {
       const next = new Set(prev);
       if (next.has(id)) next.delete(id);
@@ -527,6 +556,90 @@ export default function GalleryReviewPage() {
     }
   }
 
+  async function runBulkImageUpdate(options: {
+    request: (chunk: number[]) => Promise<{ data?: { ids?: number[] } }>;
+    patch: Partial<GalleryImage>;
+    removesFromGrid: boolean;
+    successMessage: (appliedCount: number) => string;
+  }) {
+    const ids = Array.from(selectedIds);
+    if (ids.length === 0) return;
+
+    setBulkUpdating(true);
+    const chunks = chunkIds(ids, BULK_DELETE_MAX_IDS);
+    let appliedCount = 0;
+    let processedInputCount = 0;
+
+    try {
+      for (const chunk of chunks) {
+        const res = await options.request(chunk);
+        const returnedIds = res.data?.ids ?? [];
+        const returnedSet = new Set(returnedIds);
+        appliedCount += returnedSet.size;
+        processedInputCount += chunk.length;
+
+        if (options.removesFromGrid) {
+          setImages((prev) => prev.filter((img) => !returnedSet.has(img.id)));
+          setServerTotal((prev) =>
+            prev === null ? prev : Math.max(0, prev - returnedSet.size)
+          );
+        } else {
+          setImages((prev) =>
+            prev.map((img) =>
+              returnedSet.has(img.id) ? { ...img, ...options.patch } : img
+            )
+          );
+        }
+
+        setSelectedIds((prev) => {
+          const next = new Set(prev);
+          for (const id of chunk) next.delete(id);
+          return next;
+        });
+      }
+
+      showMessage(options.successMessage(appliedCount), "success");
+    } catch (err: unknown) {
+      const status = (err as { response?: { status?: number } })?.response?.status;
+      if (status !== 401) {
+        const failedCount = ids.length - processedInputCount;
+        showMessage(
+          `Could not update ${failedCount} ${failedCount === 1 ? "photo" : "photos"}. Please try again.`,
+          "error"
+        );
+      }
+    } finally {
+      setBulkUpdating(false);
+    }
+  }
+
+  function handleBulkFavorite(isFavorite: boolean) {
+    return runBulkImageUpdate({
+      request: (chunk) => bulkSetGalleryImagesFavorite(chunk, isFavorite),
+      patch: isFavorite ? { is_favorite: true, is_reviewed: true } : { is_favorite: false },
+      removesFromGrid:
+        (favoritesOnly && !isFavorite) || (reviewStatus === "unreviewed" && isFavorite),
+      successMessage: (appliedCount) =>
+        isFavorite
+          ? `${appliedCount} ${appliedCount === 1 ? "photo" : "photos"} marked as favorite.`
+          : `${appliedCount} ${appliedCount === 1 ? "photo" : "photos"} removed from favorites.`,
+    });
+  }
+
+  function handleBulkReview(isReviewed: boolean) {
+    return runBulkImageUpdate({
+      request: (chunk) => bulkSetGalleryImagesReviewed(chunk, isReviewed),
+      patch: { is_reviewed: isReviewed },
+      removesFromGrid:
+        (reviewStatus === "unreviewed" && isReviewed) ||
+        (reviewStatus === "reviewed" && !isReviewed),
+      successMessage: (appliedCount) =>
+        isReviewed
+          ? `${appliedCount} ${appliedCount === 1 ? "photo" : "photos"} marked as checked.`
+          : `Check removed from ${appliedCount} ${appliedCount === 1 ? "photo" : "photos"}.`,
+    });
+  }
+
   function handlePhotoTap(img: GalleryImage, idx: number, triggerEl: HTMLButtonElement) {
     if (selectMode) {
       toggleSelectPhoto(img.id);
@@ -564,6 +677,7 @@ export default function GalleryReviewPage() {
 
   function fitsActiveFilters(img: GalleryImage): boolean {
     if (shotType || favoritesOnly) return false;
+    if (reviewStatus === "unreviewed") return false;
     if (person && img.keyword.toLowerCase() !== person.toLowerCase()) return false;
     if (niche) {
       const matched = people.find(
@@ -588,8 +702,44 @@ export default function GalleryReviewPage() {
     setPeopleRefreshKey((k) => k + 1);
   }
 
-  const hasActiveFilters = Boolean(niche || person || shotType || favoritesOnly);
+  const hasActiveFilters = Boolean(niche || person || shotType || favoritesOnly || reviewStatus);
   const displayTotal = computeDisplayTotal(serverTotal, pendingCount);
+
+  useEffect(() => {
+    if (images.length > 0) {
+      autoLoadKeyRef.current = "";
+      return;
+    }
+    if (
+      !role ||
+      initialLoading ||
+      loadingMore ||
+      loadError ||
+      loadMoreError ||
+      bulkDeleting ||
+      bulkUpdating ||
+      serverTotal === null ||
+      displayTotal <= 0
+    ) {
+      return;
+    }
+    const key = `${filterEpochRef.current}:${serverTotal}`;
+    if (autoLoadKeyRef.current === key) return;
+    autoLoadKeyRef.current = key;
+    void fetchPage("more");
+  }, [
+    role,
+    initialLoading,
+    loadingMore,
+    loadError,
+    loadMoreError,
+    bulkDeleting,
+    bulkUpdating,
+    images.length,
+    serverTotal,
+    displayTotal,
+    fetchPage,
+  ]);
 
   if (sessionError) {
     return (
@@ -624,9 +774,15 @@ export default function GalleryReviewPage() {
   const currentPreviewImg = previewIndex !== null ? images[previewIndex] : undefined;
   const lightboxReturnTarget =
     (currentPreviewImg && photoButtonRefs.current.get(currentPreviewImg.id)) || lightboxTriggerEl;
+  const bulkActionBusy = bulkDeleting || bulkUpdating;
+  const selectedImages = images.filter((img) => selectedIds.has(img.id));
+  const allChecked =
+    selectedImages.length > 0 && selectedImages.every((img) => Boolean(img.is_reviewed));
+  const allFavorite =
+    selectedImages.length > 0 && selectedImages.every((img) => Boolean(img.is_favorite));
 
   return (
-    <div className="min-h-screen bg-default text-text pb-28">
+    <div className="min-h-screen bg-default text-text pb-36 sm:pb-28">
       {/* ── Minimal Sticky Header ── */}
       <header className="sticky top-0 z-30 bg-surface/95 backdrop-blur-md border-b border-line">
         <div className="max-w-7xl mx-auto px-3 sm:px-6 h-16 flex items-center justify-between gap-3">
@@ -665,7 +821,7 @@ export default function GalleryReviewPage() {
           aria-label="Gallery filters"
           className="bg-surface border border-line rounded-[14px] p-3 sm:p-4 space-y-3"
         >
-          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2.5">
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-2.5">
             <label className="flex flex-col gap-1 text-xs font-semibold text-text2">
               Niche
               <select
@@ -714,7 +870,28 @@ export default function GalleryReviewPage() {
               </select>
             </label>
 
-            <div className="flex items-end gap-2">
+            <div className="flex flex-col gap-1">
+              <label className="flex flex-col gap-1 text-xs font-semibold text-text2">
+                Status
+                <select
+                  aria-label="Filter by status"
+                  value={reviewStatus}
+                  onChange={(e) =>
+                    setReviewStatus(e.target.value as "" | "unreviewed" | "reviewed")
+                  }
+                  className="min-h-[44px] px-3 rounded-xl border border-line bg-surface text-text text-sm font-normal"
+                >
+                  <option value="">All photos</option>
+                  <option value="unreviewed">Not checked yet</option>
+                  <option value="reviewed">Checked</option>
+                </select>
+              </label>
+              <p className="text-[11px] text-text2 leading-snug">
+                Cards use checked photos first. Favorites are a hint: the AI may pick a better one.
+              </p>
+            </div>
+
+            <div className="flex items-start lg:pt-5 gap-2">
               <button
                 type="button"
                 onClick={() => setFavoritesOnly((v) => !v)}
@@ -734,12 +911,13 @@ export default function GalleryReviewPage() {
 
               <button
                 type="button"
+                disabled={bulkActionBusy}
                 onClick={() => {
                   setSelectMode((v) => !v);
                   setSelectedIds(new Set());
                 }}
                 aria-pressed={selectMode}
-                className={`min-h-[44px] px-3.5 rounded-xl border text-sm font-semibold inline-flex items-center justify-center gap-1.5 transition-colors cursor-pointer shrink-0 ${
+                className={`min-h-[44px] px-3.5 rounded-xl border text-sm font-semibold inline-flex items-center justify-center gap-1.5 transition-colors cursor-pointer shrink-0 disabled:opacity-45 disabled:cursor-not-allowed ${
                   selectMode
                     ? "bg-pri text-pri-fg border-pri"
                     : "bg-surface border-line text-text hover:bg-surface2"
@@ -933,6 +1111,10 @@ export default function GalleryReviewPage() {
                           <Icon icon="solar:check-read-linear" width={16} />
                         </span>
                       )}
+
+                      {img.is_reviewed && (
+                        <CheckedBadge className="absolute top-2 right-2 z-10" />
+                      )}
                     </button>
 
                     <div className="px-2 py-1.5 flex items-center justify-between gap-1 border-t border-line/60">
@@ -1001,38 +1183,27 @@ export default function GalleryReviewPage() {
 
       {/* ── Select Mode Action Bar ── */}
       {selectMode && (
-        <div className="fixed bottom-0 inset-x-0 z-40 bg-surface/95 backdrop-blur-md border-t border-line p-3">
-          <div className="max-w-7xl mx-auto flex items-center justify-between gap-3">
-            <div className="flex items-center gap-2 text-sm">
-              <span className="font-semibold text-text">{selectedIds.size} selected</span>
-              {images.length > 0 && (
-                <button
-                  type="button"
-                  onClick={() =>
-                    setSelectedIds(
-                      selectedIds.size === images.length
-                        ? new Set()
-                        : new Set(images.map((i) => i.id))
-                    )
-                  }
-                  className="text-xs font-semibold text-pri-text hover:underline px-2 py-1"
-                >
-                  {selectedIds.size === images.length ? "Clear" : "Select all"}
-                </button>
-              )}
-            </div>
-
-            <button
-              type="button"
-              disabled={selectedIds.size === 0 || bulkDeleting}
-              onClick={() => setConfirmBulkOpen(true)}
-              className="min-h-[44px] px-4 rounded-xl bg-bad text-white text-sm font-semibold hover:opacity-90 disabled:opacity-45 disabled:cursor-not-allowed cursor-pointer inline-flex items-center gap-2"
-            >
-              <Icon icon="solar:trash-bin-trash-bold" width={18} />
-              <span>Delete {selectedIds.size}</span>
-            </button>
-          </div>
-        </div>
+        <SelectionBar
+          count={selectedIds.size}
+          totalLoaded={images.length}
+          busy={bulkActionBusy}
+          allChecked={allChecked}
+          allFavorite={allFavorite}
+          onToggleAll={() =>
+            setSelectedIds(
+              images.length > 0 && selectedIds.size === images.length
+                ? new Set()
+                : new Set(images.map((i) => i.id))
+            )
+          }
+          onToggleChecked={() => void handleBulkReview(!allChecked)}
+          onToggleFavorite={() => void handleBulkFavorite(!allFavorite)}
+          onDelete={() => setConfirmBulkOpen(true)}
+          onCancel={() => {
+            setSelectMode(false);
+            setSelectedIds(new Set());
+          }}
+        />
       )}
 
       {/* ── 5-second Undo Toast ── */}
@@ -1040,7 +1211,7 @@ export default function GalleryReviewPage() {
         <div
           role="status"
           className={`fixed left-1/2 -translate-x-1/2 z-50 w-[calc(100%-24px)] max-w-sm ${
-            selectMode ? "bottom-20" : "bottom-5"
+            selectMode ? "bottom-28 sm:bottom-20" : "bottom-5"
           }`}
         >
           <div className="flex items-center justify-between gap-3 rounded-xl bg-[#1C252E] text-white px-4 py-2.5 shadow-lg">

@@ -109,6 +109,8 @@ class GalleryImage(Base):
     is_favorite = Column(Boolean, default=False, nullable=False, server_default="false")
     favorited_at = Column(DateTime, nullable=True)
     favorited_by = Column(String(64), nullable=True)
+    reviewed_at = Column(DateTime, nullable=True)
+    reviewed_by = Column(String(64), nullable=True)
 
     # Rich label attributes & metadata
     attributes = Column(JSONB(none_as_null=True), nullable=True)

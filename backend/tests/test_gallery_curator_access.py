@@ -41,6 +41,8 @@ EDITOR_ROUTES = {
     ("GET", "/gallery/people"),
     ("GET", "/gallery/niches"),
     ("PUT", "/gallery/images/{image_id}/favorite"),
+    ("POST", "/gallery/images/bulk-favorite"),
+    ("POST", "/gallery/images/bulk-review"),
     ("POST", "/gallery/images/upload"),
     ("DELETE", "/gallery/images/{image_id}"),
     ("POST", "/gallery/images/bulk-delete"),
@@ -142,6 +144,8 @@ def _create_image(
     deleted_at: datetime | None = None,
     deleted_by: str | None = None,
     is_favorite: bool = False,
+    reviewed_at: datetime | None = None,
+    reviewed_by: str | None = None,
 ) -> GalleryImage:
     attrs = {"shot_type": shot_type} if shot_type else None
     img = GalleryImage(
@@ -157,6 +161,8 @@ def _create_image(
         deleted_at=deleted_at,
         deleted_by=deleted_by,
         is_favorite=is_favorite,
+        reviewed_at=reviewed_at,
+        reviewed_by=reviewed_by,
         attributes=attrs,
     )
     db_session.add(img)
@@ -384,6 +390,222 @@ def test_gallery_curator_endpoints_and_delete_restore(client, db_session, tmp_pa
     db_session.refresh(img4)
     assert img4.deleted_by == "boss_admin"
     assert f4.exists() is False
+
+
+def test_bulk_favorite_images(client, db_session, tmp_path):
+    admin = _create_user(db_session, username="fav_admin", role="admin")
+    editor = _create_user(db_session, username="fav_editor", role="gallery_editor")
+    admin_headers = _auth_headers(admin.username)
+    editor_headers = _auth_headers(editor.username)
+
+    img1 = _create_image(db_session, keyword="charles leclerc", local_path=str(tmp_path / "a.jpg"), suffix="a")
+    img2 = _create_image(db_session, keyword="marc marquez", local_path=str(tmp_path / "b.jpg"), suffix="b")
+    img_already_fav = _create_image(
+        db_session,
+        keyword="lando norris",
+        local_path=str(tmp_path / "c.jpg"),
+        suffix="c",
+        is_favorite=True,
+    )
+    original_fav_at = datetime(2026, 5, 1, 10, 30, 0)
+    img_already_fav.favorited_at = original_fav_at
+    img_already_fav.favorited_by = "fav_admin"
+    img_deleted = _create_image(
+        db_session,
+        keyword="lando norris",
+        local_path=str(tmp_path / "d.jpg"),
+        suffix="d",
+        is_deleted=True,
+        deleted_at=datetime(2026, 5, 2, 0, 0, 0),
+        deleted_by="fav_editor",
+    )
+    db_session.commit()
+
+    # Empty list -> 400
+    assert client.post(
+        "/gallery/images/bulk-favorite",
+        json={"image_ids": [], "is_favorite": True},
+        headers=editor_headers,
+    ).status_code == 400
+
+    # Editor > 100 -> 400
+    assert client.post(
+        "/gallery/images/bulk-favorite",
+        json={"image_ids": list(range(1, 102)), "is_favorite": True},
+        headers=editor_headers,
+    ).status_code == 400
+
+    # Admin > 500 -> 400; admin > 100 and <= 500 -> 200
+    assert client.post(
+        "/gallery/images/bulk-favorite",
+        json={"image_ids": list(range(1, 502)), "is_favorite": True},
+        headers=admin_headers,
+    ).status_code == 400
+    admin_ok = client.post(
+        "/gallery/images/bulk-favorite",
+        json={"image_ids": [img1.id, *range(1000, 1105)], "is_favorite": True},
+        headers=admin_headers,
+    )
+    assert admin_ok.status_code == 200
+    assert admin_ok.json() == {"updated": 1, "ids": [img1.id]}
+
+    # Reset img1 so editor marks img1, img2, img_already_fav, and deleted row
+    img1.is_favorite = False
+    img1.favorited_at = None
+    img1.favorited_by = None
+    db_session.commit()
+
+    mark_resp = client.post(
+        "/gallery/images/bulk-favorite",
+        json={"image_ids": [img1.id, img2.id, img_already_fav.id, img_deleted.id], "is_favorite": True},
+        headers=editor_headers,
+    )
+    assert mark_resp.status_code == 200
+    mark_data = mark_resp.json()
+    assert mark_data["updated"] == 3
+    assert set(mark_data["ids"]) == {img1.id, img2.id, img_already_fav.id}
+
+    db_session.refresh(img1)
+    db_session.refresh(img2)
+    db_session.refresh(img_already_fav)
+    db_session.refresh(img_deleted)
+    assert img1.is_favorite is True and img1.favorited_by == "fav_editor" and img1.favorited_at is not None
+    assert img2.is_favorite is True and img2.favorited_by == "fav_editor" and img2.favorited_at is not None
+    assert img_already_fav.is_favorite is True
+    assert img_already_fav.favorited_at == original_fav_at
+    assert img_already_fav.favorited_by == "fav_admin"
+    assert img_deleted.is_favorite is False
+
+    # Editor unmarks several; deleted rows skipped
+    unmark_resp = client.post(
+        "/gallery/images/bulk-favorite",
+        json={"image_ids": [img1.id, img_already_fav.id, img_deleted.id], "is_favorite": False},
+        headers=editor_headers,
+    )
+    assert unmark_resp.status_code == 200
+    unmark_data = unmark_resp.json()
+    assert unmark_data["updated"] == 2
+    assert set(unmark_data["ids"]) == {img1.id, img_already_fav.id}
+
+    db_session.refresh(img1)
+    db_session.refresh(img_already_fav)
+    assert img1.is_favorite is False and img1.favorited_at is None and img1.favorited_by is None
+    assert img_already_fav.is_favorite is False and img_already_fav.favorited_at is None and img_already_fav.favorited_by is None
+    # Removing favorite leaves reviewed state intact (the admin's earlier favorite checked img1 first)
+    assert img1.reviewed_at is not None and img1.reviewed_by == "fav_admin"
+
+
+def test_bulk_review_favorite_upload_and_list_filter(client, db_session, tmp_path, monkeypatch):
+    import io
+    from PIL import Image
+    from app.api import gallery as gallery_api
+
+    admin = _create_user(db_session, username="rev_admin", role="admin")
+    editor = _create_user(db_session, username="rev_editor", role="gallery_editor")
+    admin_headers = _auth_headers(admin.username)
+    editor_headers = _auth_headers(editor.username)
+
+    original_rev_at = datetime(2026, 6, 1, 9, 0, 0)
+    img1 = _create_image(db_session, keyword="charles leclerc", local_path=str(tmp_path / "r1.jpg"), suffix="r1")
+    img2 = _create_image(db_session, keyword="marc marquez", local_path=str(tmp_path / "r2.jpg"), suffix="r2")
+    img_checked = _create_image(
+        db_session,
+        keyword="lando norris",
+        local_path=str(tmp_path / "r3.jpg"),
+        suffix="r3",
+        reviewed_at=original_rev_at,
+        reviewed_by="rev_admin",
+    )
+    img_deleted = _create_image(
+        db_session,
+        keyword="lando norris",
+        local_path=str(tmp_path / "r4.jpg"),
+        suffix="r4",
+        is_deleted=True,
+        deleted_at=datetime(2026, 6, 2, 0, 0, 0),
+        deleted_by="rev_editor",
+    )
+
+    # Validation limits
+    assert client.post("/gallery/images/bulk-review", json={"image_ids": [], "is_reviewed": True}, headers=editor_headers).status_code == 400
+    assert client.post("/gallery/images/bulk-review", json={"image_ids": list(range(1, 102)), "is_reviewed": True}, headers=editor_headers).status_code == 400
+    assert client.post("/gallery/images/bulk-review", json={"image_ids": list(range(1, 502)), "is_reviewed": True}, headers=admin_headers).status_code == 400
+
+    admin_ok = client.post(
+        "/gallery/images/bulk-review",
+        json={"image_ids": [img1.id, *range(1000, 1105)], "is_reviewed": True},
+        headers=admin_headers,
+    )
+    assert admin_ok.status_code == 200
+    assert admin_ok.json() == {"updated": 1, "ids": [img1.id]}
+
+    # Reset img1 then test editor bulk-review keeping existing reviewed_at/reviewed_by and skipping deleted rows
+    img1.reviewed_at = None
+    img1.reviewed_by = None
+    db_session.commit()
+
+    mark_resp = client.post(
+        "/gallery/images/bulk-review",
+        json={"image_ids": [img1.id, img_checked.id, img_deleted.id], "is_reviewed": True},
+        headers=editor_headers,
+    )
+    assert mark_resp.status_code == 200
+    assert mark_resp.json()["updated"] == 2
+    assert set(mark_resp.json()["ids"]) == {img1.id, img_checked.id}
+
+    db_session.refresh(img1)
+    db_session.refresh(img_checked)
+    db_session.refresh(img_deleted)
+    assert img1.reviewed_at is not None and img1.reviewed_by == "rev_editor"
+    assert img_checked.reviewed_at == original_rev_at and img_checked.reviewed_by == "rev_admin"
+    assert img_deleted.reviewed_at is None
+
+    # List filter reviewed=true / reviewed=false & serializer is_reviewed
+    rev_true = client.get("/gallery/images?reviewed=true", headers=editor_headers).json()
+    assert {item["id"] for item in rev_true["images"]} == {img1.id, img_checked.id}
+    assert all(item["is_reviewed"] is True for item in rev_true["images"])
+
+    rev_false = client.get("/gallery/images?reviewed=false", headers=editor_headers).json()
+    assert [item["id"] for item in rev_false["images"]] == [img2.id]
+    assert rev_false["images"][0]["is_reviewed"] is False
+
+    # Unmark check
+    unmark = client.post(
+        "/gallery/images/bulk-review",
+        json={"image_ids": [img1.id, img_deleted.id], "is_reviewed": False},
+        headers=editor_headers,
+    )
+    assert unmark.status_code == 200
+    assert unmark.json() == {"updated": 1, "ids": [img1.id]}
+    db_session.refresh(img1)
+    assert img1.reviewed_at is None and img1.reviewed_by is None
+
+    # Single favorite marks checked (and unfavorite keeps check)
+    assert client.put(f"/gallery/images/{img2.id}/favorite", json={"is_favorite": True}, headers=editor_headers).status_code == 200
+    db_session.refresh(img2)
+    assert img2.is_favorite is True and img2.reviewed_at is not None and img2.reviewed_by == "rev_editor"
+    assert client.put(f"/gallery/images/{img2.id}/favorite", json={"is_favorite": False}, headers=editor_headers).status_code == 200
+    db_session.refresh(img2)
+    assert img2.is_favorite is False and img2.reviewed_at is not None
+
+    # Upload stores the photo as checked by the uploader
+    monkeypatch.setattr(gallery_api.settings, "storage_base_path", str(tmp_path))
+    monkeypatch.setattr("app.tasks.gallery_labels.label_gallery_image.delay", lambda *a, **kw: None)
+    buf = io.BytesIO()
+    Image.new("RGB", (520, 520), color=(20, 40, 60)).save(buf, format="JPEG")
+    buf.seek(0)
+    upload_resp = client.post(
+        "/gallery/images/upload",
+        data={"keyword": "oscar piastri"},
+        files={"file": ("photo.jpg", buf, "image/jpeg")},
+        headers=editor_headers,
+    )
+    assert upload_resp.status_code == 200
+    upload_data = upload_resp.json()
+    assert upload_data["is_reviewed"] is True
+    uploaded_row = db_session.query(GalleryImage).filter_by(id=upload_data["id"]).one()
+    assert uploaded_row.reviewed_at is not None
+    assert uploaded_row.reviewed_by == "rev_editor"
 
 
 def test_user_management_endpoints(client, db_session):
