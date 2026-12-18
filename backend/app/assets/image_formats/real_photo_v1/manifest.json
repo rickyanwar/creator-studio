@@ -24,8 +24,8 @@
     "vehicle_edge": 0.02,
     "head_over_vehicle": 0.08,
     "head_side_margin": 0.03,
-    "single_face_width": [0.30, 0.40],
-    "single_short_face_width": 0.31,
+    "single_face_width": [0.26, 0.30],
+    "single_short_face_width": 0.28,
     "single_side_clear": 54,
     "car": {"vehicle_width": 0.85, "second_top": 260, "vehicle_edge": 0.0, "face_width_vehicle": [0.26, 0.30], "person_width": [0.55, 0.72]}
   },

@@ -6,6 +6,7 @@ import hashlib
 import http.server
 import json
 import os
+from dataclasses import replace
 from pathlib import Path
 import threading
 import weakref
@@ -580,8 +581,8 @@ def test_circle_starts_below_the_logo_on_both_sides() -> None:
 
 
 @pytest.mark.parametrize("photo_h, expected", [
-    (2000, 0.30),   # enough body: the smallest face already reaches the lower edge
-    (500, 0.31),    # close-up that can never fill the card: small person, the AI continues the body
+    (2000, 0.26),   # enough body: the smallest face already reaches the lower edge
+    (500, 0.28),    # close-up that can never fill the card: small person, the AI continues the body
 ])
 def test_single_person_is_small_when_the_photo_has_no_body(photo_h: int, expected: float) -> None:
     fmt = _standin_format()
@@ -594,6 +595,24 @@ def test_single_person_is_small_when_the_photo_has_no_body(photo_h: int, expecte
         assert scale * fw / 1080 == pytest.approx(max(expected, (1350 + 32 - 41) / 1950 * fw / 1080), abs=0.001)
     else:
         assert scale * fw / 1080 == pytest.approx(expected, abs=0.001)
+
+
+@pytest.mark.parametrize("right_of_face, centred", [(1.0, True), (0.1, False)])
+def test_single_person_stands_in_the_middle(right_of_face: float, centred: bool) -> None:
+    """The face is centred while the strip the AI has to fill beside the photo stays narrow (12% of the card)."""
+    fmt = _standin_format()
+    stub = _stub_face()
+    x, y, fw, fh = stub.box
+    fx = x + 4 * fw                                   # plenty of photo on the left: only the right side runs out
+    face = replace(stub, box=(fx, y, fw, fh))
+    photo_w = int(fx + fw * (1 + right_of_face))      # photo ends this many face widths right of the face
+    photo = np.full((2000, photo_w, 3), 90, np.uint8)
+    alpha = np.zeros((2000, photo_w), np.float32)
+    alpha[50:, 10:] = 1.0
+    _, info = geometry.layout_single_person(photo, alpha, face, fmt)
+    strip = 1080 - (photo_w - (fx + fw / 2)) * info["scale"] - info["face_center_x"]
+    assert (abs(info["face_center_x"] - 540) < 1) is centred
+    assert strip <= 0.12 * 1080 + 1
 
 
 def test_left_circle_coverage_uses_the_lowered_disc() -> None:

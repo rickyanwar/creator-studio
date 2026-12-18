@@ -25,6 +25,7 @@ DEFAULT_CIRCLE_OVERLAP = (0.24, 0.30)
 MAX_HEAD_TO_FACE_WIDTH = 1.6
 # Share of the visible circle that may lie outside the second photo when the main person covers the rest of that strip.
 MAX_VISIBLE_PADDING = 0.01
+MAX_SINGLE_SIDE_STRIP = 0.12     # single-person card: widest strip beside the photo the AI may fill to centre the person
 CAR_RETRY_GEOMETRY = {"second_top": 82, "vehicle_width": 0.70}
 
 
@@ -506,7 +507,9 @@ def layout_single_person(
     fx, fy, fw, fh = main_face.box
     y0 = person_top(alpha, main_face)
     s = _single_person_scale(alpha, main_face, photo.shape[0], fmt)
-    ox = float(np.clip(w / 2.0 - (fx + fw / 2.0) * s, min(0.0, w - photo.shape[1] * s), 0.0))
+    # In the middle of the card, also when the photo ends a little before the edge: the AI continues that strip.
+    spare = MAX_SINGLE_SIDE_STRIP * w
+    ox = float(np.clip(w / 2.0 - (fx + fw / 2.0) * s, min(0.0, w - photo.shape[1] * s) - spare, spare))
     oy = head_top - y0 * s
     check_face_height((fy + fh / 2.0) * s + oy, h)
     bottom = photo.shape[0] * s + oy
