@@ -18,18 +18,19 @@ around a clean photo of the subject — the other page's graphic never
 reaches the design.
 
 When a source's ``minimum_likes`` is ``None``, candidates are evaluated in
-grid discovery order with no engagement fetch. When ``minimum_likes`` is
-configured, ``_topup_queue`` reads public post engagement for at most
-``_TOPUP_BATCH`` candidates, keeps only photos whose total reactions (exact
-Like count when the total is unreadable) reach ``minimum_likes`` (missing or
-below-threshold photos are never downloaded or marked seen), sorts them
-descending by that count (preserving discovery order on ties), and
-stages ideas in that priority order with their engagement counters.
+grid discovery order with no engagement fetch. When it is configured,
+every grid photo is remembered (services.facebook_photo_watch) and its
+total reactions (exact Like count when the total is unreadable) are read
+again every hour, later every three hours, until 30 hours after the first
+check. Photos that reach the minimum are staged highest count first; the
+others are never downloaded or marked seen.
 """
 
 import logging
 import random
+import time
 from datetime import datetime, timezone, timedelta
+from typing import NamedTuple
 
 from celery.exceptions import SoftTimeLimitExceeded
 
@@ -49,6 +50,14 @@ _WINDOW_END_HOUR = 22
 _MIN_QUEUE_SIZE = 5
 _TOPUP_BATCH = 6
 MAX_SOURCES_PER_TICK = 3
+
+# Sources with a minimum: one check takes 10 to 40 seconds, so each source
+# gets a share per tick, and the checks of one fanpage and of one sweep have
+# a time budget.
+_GRID_LIMIT = 20
+_MAX_CHECKS_PER_SOURCE = 8
+_CHECK_BUDGET_SECONDS = 600
+_SWEEP_CHECK_BUDGET_SECONDS = 900  # all fanpages together; the task's soft limit is 1500 s
 
 # Same bounded catch-up loop as pinterest.py's _MAX_CATCHUP_PER_TICK — fixes
 # the burstiness half of a daily-quota gap (a tick whose topup nets 0
@@ -89,17 +98,147 @@ def _engagement_count(engagement) -> int | None:
     return None
 
 
-def _topup_queue(db, fanpage) -> int:
+def _utcnow() -> datetime:
+    return datetime.now(timezone.utc).replace(tzinfo=None)
+
+
+class _Source(NamedTuple):
+    """Plain copy: ORM rows expire at every commit, and an admin may edit or delete the source during the slow reads."""
+    id: int
+    fanpage_id: int
+    page_url: str
+    minimum: int | None
+
+
+def _sources_in_rotation(db, fanpage_id: int, *, with_minimum: bool) -> list[_Source]:
+    from app.models.facebook_photo_sources import FacebookPhotoSource
+
+    minimum = FacebookPhotoSource.minimum_likes
+    rows = (
+        db.query(FacebookPhotoSource)
+        .filter(FacebookPhotoSource.fanpage_id == fanpage_id, FacebookPhotoSource.is_active.is_(True))
+        .filter(minimum.isnot(None) if with_minimum else minimum.is_(None))
+        .order_by(FacebookPhotoSource.last_fetched_at.asc().nullsfirst(), FacebookPhotoSource.id.asc())
+        .limit(MAX_SOURCES_PER_TICK)
+        .all()
+    )
+    return [_Source(row.id, row.fanpage_id, row.page_url, row.minimum_likes) for row in rows]
+
+
+def _fetch_grid(db, source: _Source, limit: int) -> list:
+    """The source's unseen grid photos; the source moves to the end of the rotation."""
+    from app.models.facebook_photo_sources import FacebookPhotoSource
+    from app.services.facebook_photo_source import fetch_photo_candidates, _seen_fbids
+
+    seen_fbids = _seen_fbids(db, source.fanpage_id)
+    release_read_tx(db)
+    try:
+        candidates = fetch_photo_candidates(source.page_url, limit=limit, skip_fbids=seen_fbids)
+    except SoftTimeLimitExceeded:
+        raise
+    except Exception as exc:
+        logger.error("Facebook photo: candidate fetch failed for source %d (%s): %s", source.id, source.page_url, exc)
+        candidates = None
+    row = db.get(FacebookPhotoSource, source.id)
+    if row is None:
+        return []
+    row.last_fetched_at = _utcnow()
+    if candidates is not None:
+        row.last_used_at = row.last_fetched_at
+        row.times_used = (row.times_used or 0) + 1
+    db.commit()
+    return candidates or []
+
+
+def _build_idea(db, fanpage, source: _Source, candidate, **kwargs) -> bool:
+    from app.services.facebook_photo_source import build_idea_from_candidate
+
+    try:
+        return bool(build_idea_from_candidate(db, fanpage, candidate, source_id=source.id, **kwargs))
+    except SoftTimeLimitExceeded:
+        db.rollback()
+        raise
+    except Exception as exc:
+        db.rollback()
+        logger.error("Facebook photo: idea build failed for fanpage %d: %s", source.fanpage_id, exc)
+        return False
+
+
+def _read_engagement(db, source: _Source, fbid: str, **kwargs):
+    from app.services.facebook_photo_engagement import fetch_photo_engagement
+
+    release_read_tx(db)
+    try:
+        return fetch_photo_engagement(source.page_url, fbid, **kwargs)
+    except SoftTimeLimitExceeded:
+        raise
+    except Exception as exc:
+        logger.warning("Facebook photo: engagement fetch failed for source %d fbid=%s: %s", source.id, fbid, exc)
+        return None
+
+
+def _check_watched(db, source: _Source, deadline: float) -> dict:
+    """Read new counts for the source's due photos; returns the engagements by fbid."""
+    from app.services.facebook_photo_source import _seen_fbids
+    from app.services.facebook_photo_watch import due_for_check, record_check, watched
+
+    now = _utcnow()
+    due = due_for_check(watched(db, source.id, _seen_fbids(db, source.fanpage_id), now), source.minimum, now)
+    planned = [(watch.id, watch.fbid) for watch in due[:_MAX_CHECKS_PER_SOURCE]]
+    engagements, checked = {}, 0
+    for watch_id, fbid in planned:
+        if time.monotonic() >= deadline:
+            break
+        engagement = _read_engagement(db, source, fbid, fresh=True)
+        record_check(db, watch_id, _engagement_count(engagement), _utcnow())
+        checked += 1
+        if engagement is not None:
+            engagements[fbid] = engagement
+    if due:
+        logger.info("Facebook photo: source %d checked %d of %d due photo(s)", source.id, checked, len(due))
+    return engagements
+
+
+def _ready_photos(db, source: _Source) -> list[tuple]:
+    """(count, source, candidate) for every watched photo at or above the minimum."""
+    from app.services.facebook_photo_source import _seen_fbids
+    from app.services.facebook_photo_watch import to_candidate, watched
+
+    return [
+        (watch.last_count, source, to_candidate(watch))
+        for watch in watched(db, source.id, _seen_fbids(db, source.fanpage_id), _utcnow())
+        if watch.last_count is not None and watch.last_count >= source.minimum
+    ]
+
+
+def _topup_watched(db, fanpage, room: int, deadline: float) -> int:
+    """Sources with a minimum: check every due photo, then stage the photos with the most reactions of all sources.
+
+    The checks also run while the idea queue is full (`room` 0), otherwise the 30 hours would pass unseen.
+    """
+    from app.services.facebook_photo_watch import remember
+
+    ready, engagements = [], {}
+    for source in _sources_in_rotation(db, fanpage.id, with_minimum=True):
+        remember(db, source.id, _fetch_grid(db, source, _GRID_LIMIT))
+        engagements[source.id] = _check_watched(db, source, deadline)
+        ready += _ready_photos(db, source)
+    created = 0
+    for _count, source, candidate in sorted(ready, key=lambda item: -item[0]):
+        if created >= room:
+            break
+        # Counted in an earlier sweep that had no room left: read the counters again for the idea row.
+        engagement = engagements[source.id].get(candidate.fbid) or _read_engagement(db, source, candidate.fbid)
+        created += _build_idea(db, fanpage, source, candidate, engagement=engagement)
+    return created
+
+
+def _topup_queue(db, fanpage, deadline: float | None = None) -> int:
     """Fetch small batches from the least recently fetched curated sources
     and turn each that survives classification into a pending idea. Returns
-    how many were added."""
+    how many were added. Sources with a minimum go first: their photos expire."""
     from sqlalchemy import func
     from app.models.facebook_photo_ideas import FacebookPhotoIdea
-    from app.models.facebook_photo_sources import FacebookPhotoSource
-    from app.services.facebook_photo_engagement import fetch_photo_engagement
-    from app.services.facebook_photo_source import (
-        fetch_photo_candidates, build_idea_from_candidate, _seen_fbids,
-    )
 
     fanpage_id = fanpage.id
     pending_count = (
@@ -107,93 +246,19 @@ def _topup_queue(db, fanpage) -> int:
         .filter(FacebookPhotoIdea.fanpage_id == fanpage_id, FacebookPhotoIdea.status == "pending")
         .scalar()
     ) or 0
-    if pending_count >= _MIN_QUEUE_SIZE:
-        return 0
+    room = max(_MIN_QUEUE_SIZE - pending_count, 0)
+    own_deadline = time.monotonic() + _CHECK_BUDGET_SECONDS
+    created = _topup_watched(db, fanpage, room, min(own_deadline, deadline) if deadline else own_deadline)
 
-    sources = (
-        db.query(FacebookPhotoSource)
-        .filter_by(fanpage_id=fanpage_id, is_active=True)
-        .order_by(FacebookPhotoSource.last_fetched_at.asc().nullsfirst(), FacebookPhotoSource.id.asc())
-        .limit(MAX_SOURCES_PER_TICK)
-        .all()
-    )
-
-    created = 0
-    for source in sources:
-        if pending_count >= _MIN_QUEUE_SIZE:
+    if created >= room:
+        return created
+    for source in _sources_in_rotation(db, fanpage_id, with_minimum=False):
+        if created >= room:
             break
-        source_id = source.id
-        source_page_url = source.page_url
-        minimum_likes = source.minimum_likes
-        seen_fbids = _seen_fbids(db, fanpage_id)
-        release_read_tx(db)
-
-        try:
-            candidates = fetch_photo_candidates(
-                source_page_url, limit=_TOPUP_BATCH, skip_fbids=seen_fbids,
-            )
-        except SoftTimeLimitExceeded:
-            raise
-        except Exception as exc:
-            logger.error("Facebook photo: candidate fetch failed for source %d (%s): %s", source_id, source_page_url, exc)
-            candidates = None
-        source.last_fetched_at = datetime.now(timezone.utc).replace(tzinfo=None)
-        if candidates is not None:
-            source.last_used_at = source.last_fetched_at
-            source.times_used = (source.times_used or 0) + 1
-        db.commit()
-
-        if minimum_likes is None:
-            for candidate in candidates or []:
-                if pending_count >= _MIN_QUEUE_SIZE:
-                    break
-                try:
-                    if build_idea_from_candidate(db, fanpage, candidate, source_id=source_id):
-                        created += 1
-                        pending_count += 1
-                except SoftTimeLimitExceeded:
-                    db.rollback()
-                    raise
-                except Exception as exc:
-                    db.rollback()
-                    logger.error("Facebook photo: idea build failed for fanpage %d: %s", fanpage_id, exc)
-            continue
-
-        eligible = []
-        for idx, candidate in enumerate(list(candidates or [])[:_TOPUP_BATCH]):
-            try:
-                engagement = fetch_photo_engagement(source_page_url, candidate.fbid)
-            except SoftTimeLimitExceeded:
-                raise
-            except Exception as exc:
-                logger.warning(
-                    "Facebook photo: engagement fetch failed for source %d fbid=%s: %s",
-                    source_id, candidate.fbid, exc,
-                )
-                continue
-            if engagement is None:
-                continue
-            count = _engagement_count(engagement)
-            if count is None or count < minimum_likes:
-                continue
-            eligible.append((candidate, engagement, idx, count))
-
-        eligible.sort(key=lambda item: (-item[3], item[2]))
-        for candidate, engagement, _, _ in eligible:
-            if pending_count >= _MIN_QUEUE_SIZE:
+        for candidate in _fetch_grid(db, source, _TOPUP_BATCH):
+            if created >= room:
                 break
-            try:
-                if build_idea_from_candidate(
-                    db, fanpage, candidate, source_id=source_id, engagement=engagement,
-                ):
-                    created += 1
-                    pending_count += 1
-            except SoftTimeLimitExceeded:
-                db.rollback()
-                raise
-            except Exception as exc:
-                db.rollback()
-                logger.error("Facebook photo: idea build failed for fanpage %d: %s", fanpage_id, exc)
+            created += _build_idea(db, fanpage, source, candidate)
     return created
 
 
@@ -353,10 +418,11 @@ def generate_facebook_photo_content():
 
         topped_up = 0
         created = 0
+        check_deadline = time.monotonic() + _SWEEP_CHECK_BUDGET_SECONDS
         for fp in fanpages:
             fp_id = fp.id
             try:
-                topped_up += _topup_queue(db, fp)
+                topped_up += _topup_queue(db, fp, check_deadline)
 
                 quota = fp.facebook_photo_daily_count or 0
                 count_today = (

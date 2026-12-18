@@ -194,7 +194,7 @@ def test_public_interface_signatures_and_immutability():
         "post_url", "likes", "comments", "reactions",
     ]
     assert list(inspect.signature(parse_photo_engagement).parameters) == ["html", "photo_id", "page_url"]
-    assert list(inspect.signature(fetch_photo_engagement).parameters) == ["page_url", "photo_id"]
+    assert list(inspect.signature(fetch_photo_engagement).parameters) == ["page_url", "photo_id", "fresh"]
 
     item = FacebookPhotoEngagement(post_url=CANONICAL_1, likes=77, comments=3, reactions=102)
     with pytest.raises(FrozenInstanceError):

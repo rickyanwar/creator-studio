@@ -15,6 +15,7 @@ from sqlalchemy.schema import DefaultClause
 
 from app.models.facebook_photo_ideas import FacebookPhotoIdea
 from app.models.facebook_photo_sources import FacebookPhotoSource
+from app.models.facebook_photo_watches import FacebookPhotoWatch
 from app.models.fb_group_share import FbShareBrandSettings, FbShareGroupJob, FbShareItem, FbShareLane
 from app.models.gallery import GalleryImage
 from app.models.publish_jobs import ContentType, PublishJob, PublishJobStatus
@@ -51,6 +52,7 @@ def db(monkeypatch):
             TargetFanpage,
             SocialDestination,
             FacebookPhotoSource,
+            FacebookPhotoWatch,
             GalleryImage,
             FacebookPhotoIdea,
             PublishJob,
@@ -132,16 +134,18 @@ def test_no_engagement_fetch_when_threshold_none_queue_full_or_source_inactive(d
     assert [c.args[0] for c in fetch_candidates.call_args_list] == ["active_none"]
     fetch_eng.assert_not_called()
 
-    # Full queue: no grid fetch and no engagement fetch even when threshold is set.
+    # Full queue: the source with a threshold is still remembered and checked, but nothing is built.
     db.add(FacebookPhotoSource(id=3, fanpage_id=1, page_url="active_with_threshold", is_active=True, minimum_likes=100))
     for i in range(facebook_photo._MIN_QUEUE_SIZE):
         db.add(FacebookPhotoIdea(fanpage_id=1, gallery_image_id=i + 1, category="news", design_title=f"Existing {i}"))
     db.commit()
 
     fetch_candidates.reset_mock()
+    fetch_eng.side_effect = lambda page_url, fbid, **kwargs: _eng(fbid, 500)
     assert facebook_photo._topup_queue(db, fp) == 0
-    fetch_candidates.assert_not_called()
-    fetch_eng.assert_not_called()
+    assert [c.args[0] for c in fetch_candidates.call_args_list] == ["active_with_threshold"]
+    assert [(w.source_id, w.fbid, w.last_count) for w in db.query(FacebookPhotoWatch)] == [(3, "101", 500), (3, "102", 500)]
+    assert len(build_calls) == 2
 
 
 def test_sort_descending_ties_preserve_discovery_order_threshold_equality_and_batch_bounds(db, monkeypatch):
@@ -153,8 +157,8 @@ def test_sort_descending_ties_preserve_discovery_order_threshold_equality_and_ba
         db.add(FacebookPhotoIdea(fanpage_id=1, gallery_image_id=i + 1, category="news", design_title=f"Old {i}"))
     db.commit()
 
-    # Return 7 candidates to verify _TOPUP_BATCH (6) bound is enforced.
-    raw = [_candidate(str(i)) for i in range(1, 8)]
+    # 9 candidates: one more than _MAX_CHECKS_PER_SOURCE (8).
+    raw = [_candidate(str(i)) for i in range(1, 10)]
     monkeypatch.setattr(source_svc, "fetch_photo_candidates", MagicMock(return_value=raw))
 
     tx_states_during_fetch = []
@@ -165,10 +169,12 @@ def test_sort_descending_ties_preserve_discovery_order_threshold_equality_and_ba
         "4": _eng("4", 500),   # highest
         "5": _eng("5", 300),   # tie #2 (later in discovery order)
         "6": None,             # unknown
-        "7": _eng("7", 9999),  # beyond _TOPUP_BATCH=6, must not be checked
+        "7": _eng("7", 10),
+        "8": _eng("8", 20),
+        "9": _eng("9", 9999),  # beyond the checks per tick, must not be checked yet
     }
 
-    def fake_fetch_eng(page_url, fbid):
+    def fake_fetch_eng(page_url, fbid, **kwargs):
         tx_states_during_fetch.append(db.in_transaction())
         return eng_map[fbid]
 
@@ -184,7 +190,7 @@ def test_sort_descending_ties_preserve_discovery_order_threshold_equality_and_ba
     created = facebook_photo._topup_queue(db, fp)
     assert created == 2
     # DB transaction stayed closed during every engagement fetch.
-    assert tx_states_during_fetch == [False] * 6
+    assert tx_states_during_fetch == [False] * 8
     # Top 2 eligible (4: 500 likes, 2: 300 likes before tie 5) queued; remaining eligible not built.
     assert [(fbid, eng.likes) for fbid, _, eng in built] == [("4", 500), ("2", 300)]
 
@@ -203,7 +209,7 @@ def test_ties_and_exact_threshold_all_fit_in_empty_queue(db, monkeypatch):
         "30": _eng("30", 250),  # tie second
         "40": _eng("40", 99),   # below
     }
-    monkeypatch.setattr(engagement_svc, "fetch_photo_engagement", lambda page_url, fbid: eng_map[fbid])
+    monkeypatch.setattr(engagement_svc, "fetch_photo_engagement", lambda page_url, fbid, **kwargs: eng_map[fbid])
 
     built = []
     monkeypatch.setattr(
@@ -249,7 +255,7 @@ def test_unknown_and_below_threshold_never_download_or_mark_seen_and_source_rota
             return [_candidate("1"), _candidate("2"), _candidate("3"), _candidate("4")]
         return [_candidate("5")]
 
-    def fake_eng(page_url, fbid):
+    def fake_eng(page_url, fbid, **kwargs):
         if fbid == "1":
             raise RuntimeError("transient provider error")
         if fbid == "2":
@@ -375,7 +381,7 @@ def test_legacy_builder_defaults_and_existing_fifo_order_preserved(db, tmp_path,
         "201": _eng("201", 120, comments=3, reactions=130),
         "202": _eng("202", 800, comments=40, reactions=900),
     }
-    monkeypatch.setattr(engagement_svc, "fetch_photo_engagement", lambda page_url, fbid: eng_map[fbid])
+    monkeypatch.setattr(engagement_svc, "fetch_photo_engagement", lambda page_url, fbid, **kwargs: eng_map[fbid])
     # Remember sorted order calls 202 (800) BEFORE 201 (120).
     titles = iter(["High 800", "Low 120"])
     monkeypatch.setattr(
@@ -467,7 +473,7 @@ def test_brand_and_group_lane_independent_thresholds_brand_follow_and_route(db, 
     def fake_grid(page_url, limit=6, skip_fbids=None):
         return [_candidate("300"), _candidate("700")]
 
-    def fake_eng(page_url, fbid):
+    def fake_eng(page_url, fbid, **kwargs):
         return _eng(fbid, 250 if fbid == "300" else 700)
 
     monkeypatch.setattr(source_svc, "fetch_photo_candidates", fake_grid)
@@ -547,7 +553,7 @@ def test_threshold_counts_every_reaction_and_falls_back_to_likes(db, monkeypatch
         "4": FacebookPhotoEngagement(post_url="u4", likes=None, comments=1, reactions=2000),  # likes unreadable -> reactions
     }
     monkeypatch.setattr(source_svc, "fetch_photo_candidates", lambda *a, **k: [_candidate(f) for f in "1234"])
-    monkeypatch.setattr(engagement_svc, "fetch_photo_engagement", lambda url, fbid: engagements[fbid])
+    monkeypatch.setattr(engagement_svc, "fetch_photo_engagement", lambda url, fbid, **kwargs: engagements[fbid])
     built = []
 
     def fake_build(db_, fanpage, candidate, source_id, engagement=None):

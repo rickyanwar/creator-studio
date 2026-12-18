@@ -560,8 +560,10 @@ def _fetch_post_html(post_route: str) -> str:
     raise RuntimeError("no fetch attempt was made")
 
 
-def fetch_photo_engagement(page_url: str, photo_id: str) -> FacebookPhotoEngagement | None:
-    """Fetch public Facebook photo engagement with bounded Redis cache and single-flight claim."""
+def fetch_photo_engagement(page_url: str, photo_id: str, *, fresh: bool = False) -> FacebookPhotoEngagement | None:
+    """Fetch public Facebook photo engagement with bounded Redis cache and single-flight claim.
+
+    `fresh` ignores the cached value (a re-check needs the current number) but still stores the new one."""
     target = _parse_input_target(page_url, photo_id)
     if target is None:
         return None
@@ -577,9 +579,10 @@ def fetch_photo_engagement(page_url: str, photo_id: str) -> FacebookPhotoEngagem
     except _REDIS_CONNECT_ERRORS:
         client = None
 
-    status, cached = _read_cache(client, cache_key)
-    if status == _CACHE_HIT:
-        return cached
+    if not fresh:
+        status, cached = _read_cache(client, cache_key)
+        if status == _CACHE_HIT:
+            return cached
 
     token = uuid.uuid4().hex
     try:
@@ -591,7 +594,7 @@ def fetch_photo_engagement(page_url: str, photo_id: str) -> FacebookPhotoEngagem
         # Concurrent owner holds the claim; skip without polling so caller retries later.
         return None
 
-    if acquired is True:
+    if acquired is True and not fresh:
         status, cached = _read_cache(client, cache_key)
         if status == _CACHE_HIT:
             _release_claim(client, lock_key, token)
