@@ -22,6 +22,8 @@ class FanpageBase(BaseModel):
     caption_custom_prompt: str = ""
     watermark_text: Optional[str] = None
     watermark_image_url: Optional[str] = None
+    card_logo_side: Optional[str] = Field(None, pattern=r"^(left|right)$")
+    card_logo_width_pct: Optional[int] = Field(None, ge=8, le=30)
     publish_mode: PublishMode = PublishMode.manual_review
     is_active: bool = False
 

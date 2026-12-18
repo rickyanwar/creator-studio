@@ -8,6 +8,9 @@ LayoutKind = Literal["inset", "vehicle", "single_person", "single_vehicle"]
 VehicleKind = Literal["motorcycle", "car"]
 Side = Literal["left", "right"]
 
+# File name start of a circle cut from a source post (`source_inset`); the layout keeps its own composition.
+SOURCE_CIRCLE_PREFIX = "c2_"
+
 
 class LocalLayoutError(Exception):
     """Base error. Callers fall back to the current way of making the image."""

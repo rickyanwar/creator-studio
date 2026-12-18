@@ -161,7 +161,7 @@ def test_person_prompts_remove_objects_in_front_but_never_invent_a_face(kind, ve
     ({"left": 0.4, "right": 0.3}, None),
 ])
 def test_the_circle_moves_to_the_other_side_before_a_photo_is_dropped(monkeypatch, hidden, expected):
-    monkeypatch.setattr(engine.geometry, "layout_inset", lambda m, a, f, s, sf, side, fmt: (side, {"second_face_hidden": hidden[side]}))
+    monkeypatch.setattr(engine.geometry, "layout_inset", lambda m, a, f, s, sf, side, fmt, **_kw: (side, {"second_face_hidden": hidden[side]}))
     prep, second = SimpleNamespace(photo=SimpleNamespace(bgr=None), alpha=None, face=None), SimpleNamespace(bgr=None)
     if expected is None:
         with pytest.raises(LayoutRejected, match="second_face_hidden"):

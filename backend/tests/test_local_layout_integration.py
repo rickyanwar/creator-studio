@@ -518,7 +518,7 @@ def test_ig_redesign_paths_matrix_and_guards(db, storage):
     for test_plan, dec in (
         (crop_plan, decision),
         (plan, RoleDecision(True, "Lewis Hamilton", None, False, "car", "other person")),
-        (plan, RoleDecision(False, None, None, False, "none", "not confident")),
+        (plan, RoleDecision(False, None, None, True, "car", "not confident, a car post")),
     ):
         with patch("app.services.redesign_pipeline.plan_photos", return_value=test_plan), \
              patch("app.services.redesign_pipeline.choose_layout", return_value=SimpleNamespace(layout="inset")), \
@@ -533,6 +533,20 @@ def test_ig_redesign_paths_matrix_and_guards(db, storage):
             assert seen_reqs[-1].refs == (crop_path,)
         else:
             assert seen_reqs[-1] == legacy_req
+
+    # (c1) Source picture unclear: the story's main person alone, large, in this format (owner 2026-12-19)
+    fake_single, _ = _fake_run_layout_factory()
+    with patch("app.services.redesign_pipeline.plan_photos", return_value=plan), \
+         patch("app.services.redesign_pipeline.choose_layout", return_value=SimpleNamespace(layout="inset")), \
+         patch("app.services.redesign_pipeline.qa_enabled", return_value=False), \
+         patch("app.services.local_layout.roles.resolve_roles", return_value=RoleDecision(False, None, None, False, "none", "unclear")), \
+         patch("app.services.local_layout.service.run_layout", side_effect=fake_single) as mock_single, \
+         patch("app.services.redesign_pipeline.generate_ex", side_effect=fake_gen), \
+         patch("app.services.redesign_pipeline._finish_card", return_value=(str(storage / "out.png"), "http://x/out.png")):
+        redesign_pipeline.redesign_card(db, post=post, fanpage=fp, job=job, pre_analysis=analysis)
+    single_req = mock_single.call_args.args[0]
+    assert (single_req.kind, single_req.main[0].path, single_req.main[0].subject, single_req.second) == ("single_person", hero_path, "Max Verstappen", ())
+    assert seen_reqs[-1] != legacy_req
 
     # (c2) LayoutRejected, LayoutBusy, and unexpected adapter errors fall back cleanly
     for err in (LayoutRejected("bad"), LayoutBusy("busy"), RuntimeError("boom")):
@@ -754,6 +768,10 @@ def test_speaker_design_facebook_and_swapped_and_fallbacks(db, storage):
              patch("app.services.local_layout.service.run_layout", **run_kw), \
              patch("app.services.speaker_design.visual_engine.generate_ex", side_effect=fake_gen):
             design_renderer._maybe_compose_speaker_design(db, fp, job, None, mode="facebook", force=True)
+        if case_kind == "not_confident":  # verified speaker: the same person alone in this format (owner 2026-12-19)
+            assert seen_reqs[-1] != legacy_req
+            assert seen_reqs[-1].refs[1] == alex_path and marc_path not in seen_reqs[-1].refs
+            continue
         assert seen_reqs[-1] == legacy_req
 
     # (c3) News without Pro poster passes story_photo_path as source_image

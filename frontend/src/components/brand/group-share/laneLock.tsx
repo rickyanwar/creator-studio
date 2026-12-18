@@ -29,7 +29,7 @@ export const LANE_LOCKED_FIELDS: readonly string[] = [
   "caption_must_include", "caption_must_avoid", "caption_cta_text", "use_attribution",
   "caption_attribution_template", "attribution_position", "caption_custom_prompt",
   // watermark / logo
-  "watermark_text", "watermark_image_url",
+  "watermark_text", "watermark_image_url", "card_logo_side", "card_logo_width_pct",
 ];
 
 export const LOCKED_HINT = "Set on the brand page";

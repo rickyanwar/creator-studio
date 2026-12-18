@@ -304,6 +304,8 @@ class TargetFanpage(Base):
     # ── Image watermark (per fanpage) ─────────────
     watermark_text = Column(String(128), nullable=True)
     watermark_image_url = Column(String(512), nullable=True)  # logo watermark (overrides text on designs)
+    card_logo_side = Column(String(5), nullable=True)         # image cards: "left" / "right"; NULL = left
+    card_logo_width_pct = Column(Integer, nullable=True)      # share of the card width; NULL = 20
 
     last_synced_at = Column(DateTime, nullable=True)
     created_at = Column(DateTime, server_default=func.now(), nullable=False)

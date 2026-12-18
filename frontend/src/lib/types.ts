@@ -46,6 +46,8 @@ export interface Fanpage {
   caption_custom_prompt: string;
   watermark_text: string | null;
   watermark_image_url: string | null;
+  card_logo_side: "left" | "right" | null;
+  card_logo_width_pct: number | null;
   last_synced_at: string | null;
   created_at: string;
   

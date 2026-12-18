@@ -132,6 +132,39 @@ export function DesignTab({
               <span className="text-xs font-semibold px-2.5 py-1 rounded-full bg-surface2 text-text2 border border-line">
                 Always on
               </span>
+              {fp.watermark_image_url && (
+                <div className="w-full grid grid-cols-1 sm:grid-cols-2 gap-4 pt-2 max-w-xl">
+                  <div>
+                    <label className="label" htmlFor="card-logo-side">Logo corner</label>
+                    <select
+                      id="card-logo-side"
+                      className="input-rect w-full"
+                      value={form.card_logo_side ?? "left"}
+                      onChange={(e) => set("card_logo_side", e.target.value)}
+                    >
+                      <option value="left">Top left</option>
+                      <option value="right">Top right</option>
+                    </select>
+                    <p className="text-[11px] text-text2 mt-1">
+                      Moves to the other corner when it would cover a face.
+                    </p>
+                  </div>
+                  <div>
+                    <label className="label flex justify-between" htmlFor="card-logo-width">
+                      <span>Logo size: {form.card_logo_width_pct ?? 20}% of the card width</span>
+                    </label>
+                    <input
+                      id="card-logo-width"
+                      type="range"
+                      min={8}
+                      max={30}
+                      className="w-full"
+                      value={form.card_logo_width_pct ?? 20}
+                      onChange={(e) => set("card_logo_width_pct", Number(e.target.value))}
+                    />
+                  </div>
+                </div>
+              )}
             </li>
 
             {/* 2. YouTube clips */}

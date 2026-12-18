@@ -334,6 +334,18 @@ def _settle_ig_main(db: Any, analysis: Any, decision: RoleDecision, plan_hero: s
     return replace(decision, main=plan_hero, second=None)
 
 
+def _single_when_unsure(decision: RoleDecision, person: str, people: Sequence[str]) -> RoleDecision:
+    """The source picture was not clear: a card of the story's main person alone, in this format.
+
+    The card used to fall back to the old AI layout of the same person, with a small figure and no face size rule
+    (owner 2026-12-19). Not for a post about a vehicle or a topic. The photos still pass the identity checks.
+    """
+    if decision.confident or decision.vehicle_only or not person or not any(_same_person(person, p) for p in people):
+        return decision
+    logger.info("local_layout: source picture unclear (%s), single card of %r", decision.reason, person)
+    return RoleDecision(True, person, None, False, "none", f"main person from the text ({decision.reason})")
+
+
 def _ig_text_roles(analysis: Any, post: Any) -> TextRoles:
     main_subj = (getattr(analysis, "main_subject", "") or getattr(analysis, "speaker", "") or "").strip() or None
     sec_subj = (getattr(analysis, "secondary", "").strip() or None) if getattr(analysis, "secondary_kind", "none") == "person" else None
@@ -383,10 +395,12 @@ def prepare_ig_redesign_edit(
         plan_hero, job_id = (getattr(analysis, "speaker", "") or getattr(analysis, "main_subject", "") or "").strip(), getattr(job, "id", None)
         release_read_tx(db)
         decision = roles.resolve_roles(mode="ig_recreate", text=text_roles, source_image=source_image_bytes, sport=eff_sport)
+        has_plan_photo = _pick_path(getattr(plan, "hero", None)) is not None
+        if has_plan_photo:  # without one there was no card before either: that stays so
+            decision = _single_when_unsure(decision, plan_hero, people)
         if not decision.confident:
             logger.info("local_layout skipped for ig job=%s (%s)", job_id, decision.reason)
             return None
-        has_plan_photo = _pick_path(getattr(plan, "hero", None)) is not None
         is_topic_hero = bool(people) and not any(_same_person(plan_hero, p) for p in people)
         if has_plan_photo and decision.main and not _same_person(decision.main, plan_hero) and (is_topic_hero or _names_several(plan_hero, decision.main)):
             # "Lance Stroll and Yael" or "McLaren": the plan photo was not checked for the main person alone, so only portraits count.
@@ -455,6 +469,8 @@ def prepare_speaker_edit(
         release_read_tx(db)
         is_facebook, text_roles = content_kind == "facebook", TextRoles(main=speaker, second=second, people=people, text=text)
         decision = roles.resolve_roles(mode="facebook_recreate" if is_facebook else "news", text=text_roles, source_image=src_bytes, sport=sport)
+        if is_facebook and verified_speakers:
+            decision = _single_when_unsure(decision, speaker, people)
         if not decision.confident:
             logger.info("local_layout skipped for speaker job=%s (%s)", job_id, decision.reason)
             return None

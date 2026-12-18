@@ -23,6 +23,8 @@ MAX_FACE_CENTER_Y = 0.5
 DEFAULT_CIRCLE_OVERLAP = (0.24, 0.30)
 # Widest head (hair, ears, cap) measured as a multiple of the face width.
 MAX_HEAD_TO_FACE_WIDTH = 1.6
+# Share of the visible circle that may lie outside the second photo when the main person covers the rest of that strip.
+MAX_VISIBLE_PADDING = 0.01
 CAR_RETRY_GEOMETRY = {"second_top": 82, "vehicle_width": 0.70}
 
 
@@ -151,22 +153,46 @@ def _ring_mask(circle_d: int, radius: float, ss: int = 4) -> np.ndarray:
     return cv2.resize(big, (circle_d, circle_d), interpolation=cv2.INTER_AREA).astype(np.float32) / 255.0
 
 
-def _circle_crop(second_shape: tuple[int, ...], face: Face, face_in_circle: float) -> tuple[int, int, int]:
-    """(left, top, side) of the square of the second photo that is shown inside the circle."""
+def _circle_crop(
+    second_shape: tuple[int, ...], face: Face, face_in_circle: float, visible: np.ndarray | None = None,
+) -> tuple[int, int, int]:
+    """(left, top, side) of the square of the second photo that is shown inside the circle.
+
+    `visible` (circle sized, 0..1) is the part of the circle the main person does not cover. The face then stands in the
+    middle of that part, not of the whole circle (owner 2026-12-19). The square may leave the photo on a side where the
+    main person covers the missing strip, so `left` can be negative or end beyond the photo.
+    """
     fx, fy, fw, fh = face.box
     sh, sw = second_shape[:2]
     side = max(1, min(int(fw / face_in_circle), sw, sh))
-    left = int(np.clip(fx + fw / 2.0 - side / 2.0, 0, sw - side))
     top = int(np.clip(fy - 0.45 * fh - 0.08 * side, 0, sh - side))
-    return left, top, side
-
-
-def _hidden_face_share(person: np.ndarray, second_shape: tuple[int, ...], face: Face, x0: int, y0: int, fmt: ImageFormat) -> float:
-    """Share (0..1) of the face in the circle that the main person, or what they hold, covers."""
-    circle_d = float(fmt.geometry["circle_diameter"])
-    left, top, side = _circle_crop(second_shape, face, float(fmt.geometry["face_in_circle"]))
-    fx, fy, fw, fh = face.box
+    face_x = fx + fw / 2.0
+    centred = int(np.clip(face_x - side / 2.0, 0, sw - side))
+    if visible is None:
+        return centred, top, side
+    circle_d = visible.shape[0]
     zoom = circle_d / side
+    y0, y1 = (int(np.clip((v - top) * zoom, 0, circle_d)) for v in (fy, fy + fh))
+    columns = visible[y0:y1].sum(axis=0)
+    if float(columns.sum()) <= 0.0:
+        return centred, top, side
+    middle = float((columns * (np.arange(circle_d) + 0.5)).sum() / columns.sum())
+    covered_left, covered_right = (_covered_columns(visible, from_right=right) / zoom for right in (False, True))
+    return int(np.clip(face_x - middle / zoom, -covered_left, sw - side + covered_right)), top, side
+
+
+def _covered_columns(visible: np.ndarray, *, from_right: bool) -> int:
+    """Columns at one edge of the circle that together show next to nothing of the second photo."""
+    columns = visible.sum(axis=0)
+    total = np.cumsum(columns[::-1] if from_right else columns)
+    return int((total <= MAX_VISIBLE_PADDING * float(visible.sum())).sum())
+
+
+def _hidden_face_share(person: np.ndarray, crop: tuple[int, int, int], face: Face, x0: int, y0: int, fmt: ImageFormat) -> float:
+    """Share (0..1) of the face in the circle that the main person, or what they hold, covers."""
+    left, top, side = crop
+    fx, fy, fw, fh = face.box
+    zoom = float(fmt.geometry["circle_diameter"]) / side
     h, w = person.shape[:2]
     ax, bx = (int(np.clip(x0 + (v - left) * zoom, 0, w)) for v in (fx, fx + fw))
     ay, by = (int(np.clip(y0 + (v - top) * zoom, 0, h)) for v in (fy, fy + fh))
@@ -174,14 +200,15 @@ def _hidden_face_share(person: np.ndarray, second_shape: tuple[int, ...], face: 
     return float(patch.mean()) if patch.size else 1.0
 
 
-def _circle_layer(canvas: np.ndarray, second: np.ndarray, second_face: Face, x0: int, y0: int, fmt: ImageFormat) -> np.ndarray:
-    g = fmt.geometry
-    circle_d = int(g["circle_diameter"])
-    rim = float(g["circle_rim"])
-    face_in_circle = float(g["face_in_circle"])
-
-    left, top, side = _circle_crop(second.shape, second_face, face_in_circle)
-    disc = cv2.resize(second[top:top + side, left:left + side], (circle_d, circle_d), interpolation=cv2.INTER_CUBIC)
+def _circle_layer(canvas: np.ndarray, second: np.ndarray, crop: tuple[int, int, int], x0: int, y0: int, fmt: ImageFormat) -> np.ndarray:
+    circle_d = int(fmt.geometry["circle_diameter"])
+    rim = float(fmt.geometry["circle_rim"])
+    left, top, side = crop
+    pad_left, pad_right = max(0, -left), max(0, left + side - second.shape[1])
+    square = second[top:top + side, max(0, left):left + side]
+    if pad_left or pad_right:
+        square = cv2.copyMakeBorder(square, 0, 0, pad_left, pad_right, cv2.BORDER_REPLICATE)
+    disc = cv2.resize(square, (circle_d, circle_d), interpolation=cv2.INTER_CUBIC)
 
     out = canvas.copy()
     roi = out[y0:y0 + circle_d, x0:x0 + circle_d]
@@ -221,8 +248,14 @@ def layout_inset(
     second_face: Face,
     side: Side,
     fmt: ImageFormat,
+    *,
+    centre_visible: bool = True,
 ) -> tuple[np.ndarray, dict[str, Any]]:
-    """Build the two-person inset composite (main person in front + second person in circle)."""
+    """Build the two-person inset composite (main person in front + second person in circle).
+
+    `centre_visible` puts the circle face in the middle of the part the main person leaves free. Off for a circle cut
+    from the source post: its own composition stays (a hand at the rim would be lost).
+    """
     w, h = fmt.canvas
     g = fmt.geometry
     head_top = float(g["head_top"])
@@ -244,9 +277,12 @@ def layout_inset(
     check_face_height((main_face.box[1] + main_face.box[3] / 2.0) * s + oy, h)
 
     base = _scene(main, s, ox, oy, w, h)
-    out = _circle_layer(base, second, second_face, cx, circle_top, fmt)
     photo_bottom = main.shape[0] * s + oy
     layer, pa = _body_to_bottom(_warp(main, s, ox, oy, w, h, cv2.BORDER_REPLICATE), _warp(alpha, s, ox, oy, w, h), photo_bottom, h)
+
+    free = _ring_mask(circle_d, circle_d / 2.0) * (1.0 - pa[circle_top:circle_top + circle_d, cx:cx + circle_d])
+    crop = _circle_crop(second.shape, second_face, float(g["face_in_circle"]), free if centre_visible else None)
+    out = _circle_layer(base, second, crop, cx, circle_top, fmt)
 
     disc = np.zeros((h, w), np.float32)
     cv2.circle(disc, (cx + circle_d // 2, circle_top + circle_d // 2), circle_d // 2, 1, -1)
@@ -255,7 +291,7 @@ def layout_inset(
         "head_x": [float(head_x0 * s + ox), float(head_x1 * s + ox)],
         "photo_bottom": float(photo_bottom),
         "circle_covered_pct": 100.0 * float((disc * pa).sum() / max(1.0, float(disc.sum()))),
-        "second_face_hidden": _hidden_face_share(pa, second.shape, second_face, cx, circle_top, fmt),
+        "second_face_hidden": _hidden_face_share(pa, crop, second_face, cx, circle_top, fmt),
     }
     return blend(out, layer, pa), info
 

@@ -100,7 +100,7 @@ LOOK_FIELDS = frozenset({
     "caption_must_include", "caption_must_avoid", "caption_cta_text", "use_attribution",
     "caption_attribution_template", "attribution_position", "caption_custom_prompt",
     # watermark / logo
-    "watermark_text", "watermark_image_url",
+    "watermark_text", "watermark_image_url", "card_logo_side", "card_logo_width_pct",
 })
 
 # Mode switches that start OFF on a new lane; the owner turns them on in the Group Share tab.

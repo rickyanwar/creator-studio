@@ -11,6 +11,7 @@ import numpy as np
 from app.services.local_layout import checks, closeups, geometry, mattes
 from app.services.local_layout.mattes import Face, LoadedPhoto
 from app.services.local_layout.types import (
+    SOURCE_CIRCLE_PREFIX,
     LayoutKind,
     LayoutRejected,
     LayoutRequest,
@@ -186,7 +187,7 @@ def _build_single_vehicle(req: LayoutRequest, fmt: ImageFormat, cache: _PhotoCac
 
 
 def _inset_on_free_side(
-    prep: _PersonPrep, second: LoadedPhoto, second_face: Face, side: Side, fmt: ImageFormat,
+    prep: _PersonPrep, second: LoadedPhoto, second_face: Face, side: Side, fmt: ImageFormat, *, centre_visible: bool = True,
 ) -> tuple[np.ndarray, dict, Side]:
     """Inset layout on the natural side; when the main person hides the circle face there, on the other side.
 
@@ -194,7 +195,9 @@ def _inset_on_free_side(
     """
     other: Side = "right" if side == "left" else "left"
     for used in (side, other):
-        out_bgr, info = geometry.layout_inset(prep.photo.bgr, prep.alpha, prep.face, second.bgr, second_face, used, fmt)
+        out_bgr, info = geometry.layout_inset(
+            prep.photo.bgr, prep.alpha, prep.face, second.bgr, second_face, used, fmt, centre_visible=centre_visible,
+        )
         if info["second_face_hidden"] <= checks.MAX_HIDDEN_SECOND_FACE:
             return out_bgr, info, used
     raise LayoutRejected("second_face_hidden")
@@ -211,7 +214,10 @@ def _build_inset(req: LayoutRequest, fmt: ImageFormat, cache: _PhotoCache, skipp
         for sec_c in req.second[:MAX_SECOND_CANDIDATES]:
             try:
                 sec_loaded, sec_face = cache.inset_second(sec_c.path)
-                out_bgr, info, used_side = _inset_on_free_side(prep, sec_loaded, sec_face, side, fmt)
+                out_bgr, info, used_side = _inset_on_free_side(
+                    prep, sec_loaded, sec_face, side, fmt,
+                    centre_visible=not Path(sec_c.path).name.startswith(SOURCE_CIRCLE_PREFIX),
+                )
                 sheet = closeups.build_closeups("inset", prep.photo.bgr, main_face=prep.face, second_bgr=sec_loaded.bgr, second_face=sec_face)
             except LayoutRejected as exc:
                 skipped.append(exc.reason)

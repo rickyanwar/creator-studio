@@ -164,6 +164,8 @@ CREATE TABLE IF NOT EXISTS target_fanpages (
     caption_custom_prompt TEXT,
     watermark_text TEXT,
     watermark_image_url TEXT,
+    card_logo_side TEXT,
+    card_logo_width_pct INTEGER,
     last_synced_at TEXT,
     created_at TEXT,
     updated_at TEXT

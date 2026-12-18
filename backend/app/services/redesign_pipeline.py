@@ -30,7 +30,7 @@ from app.services.identity_check import check_identity, IdentityResult
 from app.services.design_images import _vision_chat, _vision_datauri
 from app.services.upscaler import upscale_image_bytes
 from app.services.brand_look import brand_look
-from app.services.card_layout import fit_text, logo_side
+from app.services.card_layout import fit_text, logo_fields
 from app.services import photo_usage
 from app.services.qa_toggles import qa_enabled
 from app.services.local_layout import adapters as local_layout_adapters, service as local_layout_service
@@ -267,7 +267,7 @@ def _finish_card(db, *, fanpage: TargetFanpage, job: PublishJob | None, decision
                     "caption": d_caption,
                     "watermark": fanpage.watermark_text or "",
                     "watermark_image": logo,
-                    "watermark_side": logo_side(image_srcs, tpl.canvas_width, tpl.canvas_height, logo),
+                    **logo_fields(fanpage, image_srcs, tpl.canvas_width, tpl.canvas_height, logo),
                     "image_srcs": image_srcs,
                     "focus_points": focus_points_for(
                         image_srcs,

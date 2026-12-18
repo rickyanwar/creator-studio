@@ -15,6 +15,7 @@ logger = logging.getLogger(__name__)
 
 # Logo box as drawn by renderer/inject.js addWatermark (shares of the canvas width).
 LOGO_WIDTH, LOGO_MARGIN, LOGO_TOP = 0.20, 0.05, 0.045
+LOGO_MIN_PCT, LOGO_MAX_PCT = 8, 30  # range of the brand's own logo size
 # A detected face box leaves out hair, cap and ears.
 HEAD_SIDE, HEAD_TOP = 0.25, 0.60
 FULL_FRAME_TOLERANCE = 0.02
@@ -43,34 +44,54 @@ def _overlap(a: tuple[float, float, float, float], b: tuple[float, float, float,
     return max(0.0, min(a[2], b[2]) - max(a[0], b[0])) * max(0.0, min(a[3], b[3]) - max(a[1], b[1]))
 
 
-def logo_side(image_srcs: Sequence[str | None], canvas_w: int, canvas_h: int, logo: str | None) -> str:
-    """Top corner for the logo: "left" as always, "right" when only the left one would cover a head.
+def logo_width(fanpage: Any) -> float:
+    """Logo width as a share of the card width: the brand's own setting, else the standard size."""
+    pct = getattr(fanpage, "card_logo_width_pct", None)
+    return pct / 100 if isinstance(pct, int) and LOGO_MIN_PCT <= pct <= LOGO_MAX_PCT else LOGO_WIDTH
+
+
+def logo_fields(fanpage: Any, image_srcs: Sequence[str | None], canvas_w: int, canvas_h: int, logo: str | None, *, avoid_heads: bool = True) -> dict[str, Any]:
+    """Renderer fields that place the logo: the brand's corner and size, away from a head on an AI picture."""
+    preferred = "right" if getattr(fanpage, "card_logo_side", None) == "right" else "left"
+    width = logo_width(fanpage)
+    side = logo_side(image_srcs, canvas_w, canvas_h, logo, preferred=preferred, width_share=width) if avoid_heads else preferred
+    return {"watermark_side": side, "watermark_width": width}
+
+
+def logo_side(
+    image_srcs: Sequence[str | None], canvas_w: int, canvas_h: int, logo: str | None,
+    *, preferred: str = "left", width_share: float = LOGO_WIDTH,
+) -> str:
+    """Top corner for the logo: `preferred`, or the other one when only the preferred corner would cover a head.
 
     Only for a full-frame picture, where a place in the picture is the same place on the card.
     """
     if not logo or len(image_srcs) != 1 or not image_srcs[0]:
-        return "left"
+        return preferred
     try:
         from app.services.speaker_design import _detect_faces
 
         raw = _decode(image_srcs[0])
         width, height = _size(raw)
         if abs(width / height - canvas_w / canvas_h) > FULL_FRAME_TOLERANCE:
-            return "left"
+            return preferred
         logo_w, logo_h = _size(_decode(logo))
         faces = _detect_faces(raw)
     except Exception as exc:
         logger.warning("logo side check failed: %s", exc)
-        return "left"
-    top, box_h = LOGO_TOP * width, LOGO_WIDTH * width * logo_h / max(1, logo_w)
-    left_box = (LOGO_MARGIN * width, top, (LOGO_MARGIN + LOGO_WIDTH) * width, top + box_h)
-    right_box = ((1 - LOGO_MARGIN - LOGO_WIDTH) * width, top, (1 - LOGO_MARGIN) * width, top + box_h)
+        return preferred
+    top, box_h = LOGO_TOP * width, width_share * width * logo_h / max(1, logo_w)
+    boxes = {
+        "left": (LOGO_MARGIN * width, top, (LOGO_MARGIN + width_share) * width, top + box_h),
+        "right": ((1 - LOGO_MARGIN - width_share) * width, top, (1 - LOGO_MARGIN) * width, top + box_h),
+    }
     heads = [
         (x - HEAD_SIDE * w, y - HEAD_TOP * h, x + (1 + HEAD_SIDE) * w, y + h)
         for x, y, w, h in (face["box"] for face in faces)
     ]
-    on_left, on_right = (sum(_overlap(box, head) for head in heads) for box in (left_box, right_box))
-    return "right" if on_left > 0 and on_right < on_left else "left"
+    covered = {side: sum(_overlap(box, head) for head in heads) for side, box in boxes.items()}
+    other = "left" if preferred == "right" else "right"
+    return other if covered[preferred] > 0 and covered[other] < covered[preferred] else preferred
 
 
 def _with_larger_headline(text: dict[str, Any]) -> dict[str, Any]:

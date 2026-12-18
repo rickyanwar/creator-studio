@@ -127,6 +127,19 @@ def test_logo_moves_only_away_from_a_head(monkeypatch, boxes, size, expected):
     assert card_layout.logo_side([_uri(size)], 1080, 1350, _uri((300, 110))) == expected
 
 
+@pytest.mark.parametrize("side, pct, boxes, expected", [
+    (None, None, [], ("left", 0.20)),                               # no own setting: as before
+    ("right", 14, [], ("right", 0.14)),                             # Sector One (owner 2026-12-19)
+    ("right", 14, [(650, 150, 400, 500)], ("left", 0.14)),          # the head on the right keeps the corner free
+    ("right", 90, [], ("right", 0.20)),                             # out of range: standard size
+])
+def test_logo_uses_the_corner_and_size_of_the_brand(monkeypatch, side, pct, boxes, expected):
+    monkeypatch.setattr("app.services.speaker_design._detect_faces", lambda raw: [{"box": b} for b in boxes])
+    brand = SimpleNamespace(card_logo_side=side, card_logo_width_pct=pct)
+    fields = card_layout.logo_fields(brand, [_uri((1080, 1350))], 1080, 1350, _uri((300, 110)))
+    assert (fields["watermark_side"], fields["watermark_width"]) == expected
+
+
 # ── Long quotes ──────────────────────────────────────────────────────────────
 
 
@@ -296,10 +309,44 @@ def test_hidden_face_share_measures_only_the_face_in_the_circle():
     fmt = formats.get_format("real_photo_v1")
     face = Face(box=(400.0, 300.0, 200.0, 250.0), landmarks=(), score=0.9)
     shape, x0, y0 = (1000, 1000, 3), 448, 150
-    left, top, side = geometry._circle_crop(shape, face, fmt.geometry["face_in_circle"])
+    crop = left, _top, side = geometry._circle_crop(shape, face, fmt.geometry["face_in_circle"])
     zoom = fmt.geometry["circle_diameter"] / side
     person = np.zeros((1350, 1080), np.float32)
-    assert geometry._hidden_face_share(person, shape, face, x0, y0, fmt) == 0.0
+    assert geometry._hidden_face_share(person, crop, face, x0, y0, fmt) == 0.0
     middle = int(x0 + (500 - left) * zoom)  # centre column of the face on the card
     person[:, :middle] = 1.0
-    assert geometry._hidden_face_share(person, shape, face, x0, y0, fmt) == pytest.approx(0.5, abs=0.02)
+    assert geometry._hidden_face_share(person, crop, face, x0, y0, fmt) == pytest.approx(0.5, abs=0.02)
+
+
+@pytest.mark.parametrize("face_left, photo_w", [(400.0, 1000), (700.0, 1000)])  # with room, and near the right edge of the photo
+def test_circle_face_stands_in_the_middle_of_the_visible_part(face_left, photo_w):
+    """Carlos Sainz stood against the cap of Charles Leclerc with an empty left half (owner 2026-12-19)."""
+    import numpy as np
+
+    from app.services.local_layout import geometry
+    from app.services.local_layout.mattes import Face
+
+    face = Face(box=(face_left, 300.0, 200.0, 250.0), landmarks=(), score=0.9)
+    visible = geometry._ring_mask(550, 275.0)
+    visible[:, 400:] = 0.0  # the main person covers the right part of the circle
+
+    def middle(crop):
+        left, _top, side = crop
+        return (face_left + 100.0 - left) * 550 / side
+
+    before = middle(geometry._circle_crop((1000, photo_w, 3), face, 0.36))
+    crop = geometry._circle_crop((1000, photo_w, 3), face, 0.36, visible)
+    assert before >= 270
+    assert middle(crop) == pytest.approx(205, abs=12)
+    assert crop[0] + crop[2] <= photo_w + 150 * crop[2] / 550 + 8  # outside the photo only where the main person covers it
+
+
+def test_circle_never_shows_an_empty_strip_beside_the_photo():
+    from app.services.local_layout import geometry
+    from app.services.local_layout.mattes import Face
+
+    visible = geometry._ring_mask(550, 275.0)
+    visible[:, 400:] = 0.0
+    face = Face(box=(10.0, 300.0, 200.0, 250.0), landmarks=(), score=0.9)  # at the left edge, which stays visible
+    left, _top, side = geometry._circle_crop((1000, 1000, 3), face, 0.36, visible)
+    assert visible[:, :int(max(0, -left) * 550 / side)].sum() <= 0.011 * visible.sum()

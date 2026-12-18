@@ -12,6 +12,8 @@ import json
 import logging
 from pathlib import Path
 
+from app.services.local_layout.types import SOURCE_CIRCLE_PREFIX
+
 logger = logging.getLogger(__name__)
 
 _CACHE_KIND = "source_inset_box"
@@ -162,7 +164,7 @@ def crop_source_inset(image: bytes, person: str | None, out_dir: Path) -> str | 
         if min(crop.size) < MIN_CROP_PX:
             return None
         out_dir.mkdir(parents=True, exist_ok=True)
-        name = "c2_" + hashlib.sha256(image).hexdigest()[:16] + "_" + hashlib.sha256((person or "").encode()).hexdigest()[:8]
+        name = SOURCE_CIRCLE_PREFIX + hashlib.sha256(image).hexdigest()[:16] + "_" + hashlib.sha256((person or "").encode()).hexdigest()[:8]
         path = out_dir / f"{name}.jpg"
         crop.save(path, "JPEG", quality=95)
         return str(path)

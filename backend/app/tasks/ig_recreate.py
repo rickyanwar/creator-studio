@@ -783,6 +783,7 @@ def render_ig_recreate(self, job_id: int):
         # Two-slot templates also get a secondary photo: circular inset → the
         # second subject's portrait placed opposite the main face; rect slot →
         # a two-subject split with style-consistent photos.
+        from app.services.card_layout import logo_fields
         from app.services.design_images import (
             prepare_design_images, extract_two_subjects, focus_points_for, source_news_main,
             watermark_datauri, _safe_face_cy_ceiling,
@@ -877,6 +878,7 @@ def render_ig_recreate(self, job_id: int):
                 # watermark on the design at all.
                 "watermark": fanpage.watermark_text or "",
                 "watermark_image": watermark_datauri(fanpage),
+                **logo_fields(fanpage, (), 0, 0, None, avoid_heads=False),
                 "image_srcs": image_srcs,
                 "focus_points": focus_points_for(
                     image_srcs, safe_cy_ceiling=_safe_face_cy_ceiling(template_json, template.canvas_height)

@@ -30,7 +30,7 @@ from app.tasks.celery_app import celery_app
 from app.database import SessionLocal, release_read_tx
 from app.config import get_settings
 from app.services.brand_look import brand_look
-from app.services.card_layout import fit_text, logo_side
+from app.services.card_layout import fit_text, logo_fields
 
 logger = logging.getLogger(__name__)
 settings = get_settings()
@@ -602,7 +602,7 @@ def render_card_png(
         "label": news_badge_text,
         "watermark": (getattr(fanpage, "watermark_text", None) or "") if fanpage else "",
         "watermark_image": logo,
-        "watermark_side": logo_side(image_srcs, canvas_w, canvas_h, logo) if ai_image else "left",
+        **logo_fields(fanpage, image_srcs, canvas_w, canvas_h, logo, avoid_heads=ai_image),
         "image_srcs": image_srcs,
         "focus_points": focus_points,
         "image_zooms": image_zooms,
@@ -1073,6 +1073,7 @@ def render_discussion(self, job_id: int):
             "label": _discussion_badge_text(fanpage, job.design_subtitle),
             "watermark": fanpage.watermark_text or "",
             "watermark_image": watermark_datauri(fanpage),
+            **logo_fields(fanpage, (), 0, 0, None, avoid_heads=False),
             "image_srcs": image_srcs,
             "focus_points": focus_points,
             "image_zooms": image_zooms,
@@ -1291,6 +1292,7 @@ def render_pinterest(self, job_id: int):
             "caption": job.design_caption or "",
             "watermark": fanpage.watermark_text or "",
             "watermark_image": watermark_datauri(fanpage),
+            **logo_fields(fanpage, (), 0, 0, None, avoid_heads=False),
             "image_srcs": image_srcs,
             "focus_points": focus_points,
             "image_zooms": None,
@@ -1749,7 +1751,7 @@ def render_facebook_photo(self, job_id: int):
             "label": label,
             "watermark": fanpage.watermark_text or "",
             "watermark_image": logo,
-            "watermark_side": logo_side(image_srcs, canvas_w, canvas_h, logo) if ai_image else "left",
+            **logo_fields(fanpage, image_srcs, canvas_w, canvas_h, logo, avoid_heads=ai_image),
             "image_srcs": image_srcs,
             "focus_points": focus_points,
             "image_zooms": image_zooms,
