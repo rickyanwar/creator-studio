@@ -10,6 +10,7 @@ from enum import Enum
 
 from app.api.deps import CurrentUser, DB, GalleryUser
 from app.config import get_settings
+from app.services.gallery_files import remove_files
 
 router = APIRouter(prefix="/gallery", tags=["gallery"])
 settings = get_settings()
@@ -892,7 +893,7 @@ def delete_image(image_id: int, db: DB, user: GalleryUser):
         raise HTTPException(status_code=404, detail="Image not found")
 
     if user.role == "admin":
-        Path(img.local_path).unlink(missing_ok=True)
+        remove_files(db, [img])
     img.is_deleted = True
     img.deleted_at = datetime.now(timezone.utc).replace(tzinfo=None)
     img.deleted_by = user.username
@@ -925,9 +926,9 @@ def bulk_delete_images(body: BulkDeleteImagesBody, db: DB, user: GalleryUser):
         .all()
     )
     now = datetime.now(timezone.utc).replace(tzinfo=None)
+    if user.role == "admin":
+        remove_files(db, imgs)
     for img in imgs:
-        if user.role == "admin":
-            Path(img.local_path).unlink(missing_ok=True)
         img.is_deleted = True
         img.deleted_at = now
         img.deleted_by = user.username

@@ -35,6 +35,8 @@ CLIP_QC_RETENTION_DAYS = 14
 # Repliz and the phone fetch post images at go-live, not at scheduling time.
 _KEEP_AFTER_GO_LIVE = timedelta(hours=6)
 _PENDING_JOB_KEEP_HOURS = 48
+# status_sync looks an uncertain delivery up on Repliz for 3 days; after a week nothing will settle it any more.
+_UNCERTAIN_JOB_KEEP = timedelta(days=7)
 _LIVE_DELIVERY_STATES = (
     "waiting_for_slot",
     "scheduled",
@@ -516,6 +518,46 @@ def cleanup_old_designs():
     except Exception as exc:
         db.rollback()
         logger.error("Design cleanup task error: %s", exc, exc_info=True)
+    finally:
+        db.close()
+
+
+@celery_app.task(name="app.tasks.cleanup.close_stale_uncertain_jobs")
+def close_stale_uncertain_jobs() -> int:
+    """Take posts with an unknown result out of the Ready queue after a week (owner 2026-12-19).
+
+    Only the job is closed. The delivery stays `uncertain` and is never sent again, because it may be live already.
+    """
+    from app.models.publish_jobs import PublishJob, PublishJobStatus
+    from app.models.social_publishing import PublishDelivery
+
+    cutoff = datetime.now(timezone.utc).replace(tzinfo=None) - _UNCERTAIN_JOB_KEEP
+    db = SessionLocal()
+    try:
+        deliveries = db.query(PublishDelivery.id).filter(PublishDelivery.publish_job_id == PublishJob.id)
+        jobs = (
+            db.query(PublishJob)
+            .filter(
+                PublishJob.status == PublishJobStatus.pending_publish,
+                PublishJob.is_deleted.is_(False),
+                deliveries.filter(PublishDelivery.state == "uncertain").exists(),
+                ~deliveries.filter(
+                    (PublishDelivery.state != "uncertain") | (PublishDelivery.uncertain_since.is_(None))
+                    | (PublishDelivery.uncertain_since > cutoff)
+                ).exists(),
+            )
+            .all()
+        )
+        for job in jobs:
+            job.status = PublishJobStatus.skipped
+        db.commit()
+        if jobs:
+            logger.info("Closed %d job(s) with an unknown delivery result: %s", len(jobs), [job.id for job in jobs])
+        return len(jobs)
+    except Exception:
+        db.rollback()
+        logger.exception("close_stale_uncertain_jobs failed")
+        raise
     finally:
         db.close()
 

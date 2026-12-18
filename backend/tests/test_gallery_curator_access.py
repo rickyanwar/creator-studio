@@ -28,6 +28,8 @@ from app.main import app
 from app.models.api_tokens import ApiToken
 from app.models.auth_events import AuthEvent
 from app.models.gallery import GalleryImage, GalleryKeyword
+from app.models.publish_jobs import PublishJob
+from app.models.social_publishing import PublishDelivery
 from app.models.users import User
 
 sqlite3.register_adapter(list, json.dumps)
@@ -96,7 +98,7 @@ def db_session():
     def _sqlite_now(_conn, _cursor, statement, parameters, _context, _many):
         return statement.replace("DEFAULT now()", "DEFAULT CURRENT_TIMESTAMP"), parameters
 
-    for model in (User, ApiToken, AuthEvent, GalleryKeyword, GalleryImage):
+    for model in (User, ApiToken, AuthEvent, GalleryKeyword, GalleryImage, PublishJob, PublishDelivery):
         model.__table__.create(engine)
 
     with sessionmaker(bind=engine)() as session:

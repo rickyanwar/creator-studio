@@ -298,6 +298,11 @@ celery_app.conf.beat_schedule = {
         "task": "app.tasks.cleanup.cleanup_old_designs",
         "schedule": crontab(hour=20, minute=0),
     },
+    # Posts with an unknown delivery result leave the Ready queue after a week: daily 03:10 WIB (20:10 UTC)
+    "close-stale-uncertain-jobs": {
+        "task": "app.tasks.cleanup.close_stale_uncertain_jobs",
+        "schedule": crontab(hour=20, minute=10),
+    },
     # Mode 8 AI video retention: daily 04:00 WIB (21:00 UTC)
     "cleanup-old-ai-videos": {
         "task": "app.tasks.cleanup.cleanup_old_ai_videos",
