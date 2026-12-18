@@ -80,6 +80,11 @@ def is_checked(row: Any, now: datetime | None = None) -> bool:
     return _is_fresh_non_archival(row, ref_now)
 
 
+def is_human_approved(row: Any) -> bool:
+    """True when a person marked the photo as checked or favorite, whatever its age."""
+    return getattr(row, "is_favorite", False) is True or isinstance(getattr(row, "reviewed_at", None), datetime)
+
+
 def pool_order(*order_cols: Any, now: datetime | None = None) -> tuple[Any, ...]:
     """SQL ORDER BY expressions for one query (Postgres and SQLite):
     1. Non-recent before recent (last_used_at IS NULL or older than RECENT_USE_DAYS)

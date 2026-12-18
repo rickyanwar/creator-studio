@@ -37,5 +37,6 @@
     "single_vehicle": "single_vehicle.txt"
   },
   "short_body_block": "block_short_body.txt",
+  "same_person_block": "block_same_person.txt",
   "vehicle_blocks": {"motorcycle": "block_motorcycle.txt", "car": "block_car.txt"}
 }

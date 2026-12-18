@@ -650,6 +650,45 @@ def test_pick_speaker_photos_quality_beats_favorite_and_fallback_to_removed(db_s
     assert {p.id for p in sainz_picks} == {12, 13}
 
 
+def test_a_free_favorite_is_offered_before_unchecked_half_body_photos(db_session, monkeypatch):
+    """Max Verstappen 60077 (2026-12-19): the favorite portrait lost all 4 places to unchecked half-body photos."""
+    now, today = datetime.now(timezone.utc).replace(tzinfo=None), date.today()
+    monkeypatch.setattr(speaker_design, "_usable_face", lambda row, names: True)
+    monkeypatch.setattr(speaker_design, "_is_half_body_source", lambda row: (row.attributes or {}).get("shot_type") == "half_body")
+    half, portrait = {"shot_type": "half_body"}, {"shot_type": "portrait"}
+    db_session.add_all([
+        *[_make_gallery_row(i, keyword="max verstappen", captured_at=today, downloaded_at=now, attributes=half) for i in range(1, 6)],
+        _make_gallery_row(20, keyword="max verstappen", reviewed_at=now, captured_at=today, downloaded_at=now, attributes=portrait),
+        _make_gallery_row(21, keyword="max verstappen", is_favorite=True, reviewed_at=now, captured_at=today, downloaded_at=now, attributes=portrait),
+        _make_gallery_row(22, keyword="max verstappen", is_favorite=True, reviewed_at=now, captured_at=today, downloaded_at=now,
+                          attributes=half, last_used_at=now - timedelta(days=1)),
+    ])
+    db_session.commit()
+
+    picks = [p.id for p in speaker_design.pick_speaker_photos(db_session, "Max Verstappen", limit=4)]
+    assert picks[:2] == [21, 20]           # favorite, then checked
+    assert set(picks[2:]) <= {1, 2, 3, 4, 5}  # other photos still get a place
+    assert 22 not in picks                 # used yesterday: the 7-day rule still holds
+
+
+def test_a_human_check_overrules_the_automatic_quality_labels(monkeypatch):
+    monkeypatch.setattr(speaker_design, "_read_photo", lambda row: b"x")
+    monkeypatch.setattr(speaker_design, "face_info", lambda data: {"box": (0, 0, 300, 300)})
+    flagged = {"shot_type": "portrait", "people_count": 2, "quality": {"obstructed": True}}
+    now = datetime.now(timezone.utc).replace(tzinfo=None)
+
+    def usable(attributes=flagged, **kw):
+        return speaker_design._usable_face(_make_gallery_row(1, attributes=attributes, **kw), ["x"])
+
+    assert usable() is False
+    assert usable(reviewed_at=now) is True
+    assert usable(is_favorite=True) is True
+    assert usable({**flagged, "archival_photo": True}, reviewed_at=now) is False
+    assert usable({**flagged, "caption": "rider in a helmet"}, reviewed_at=now) is False
+    monkeypatch.setattr(speaker_design, "face_info", lambda data: None)
+    assert usable(reviewed_at=now) is False  # no face found
+
+
 # ── Addendum c & d: usage recording across all card paths ─────────────────────
 
 

@@ -350,11 +350,15 @@ def _usable_face(row: GalleryImage, names: list[str]) -> bool:
     caption = str(attrs.get("caption", "") if isinstance(attrs, dict) else "").lower()
     if "sunglasses" in caption or "helmet" in caption or row.label not in ("face", None) and shot_type not in ("face_closeup", "portrait", "half_body"):
         return False
-    if count not in (None, 1) or attrs.get("archival_photo") is True:
+    if attrs.get("archival_photo") is True:
         return False
-    quality = attrs.get("quality") if isinstance(attrs.get("quality"), dict) else {}
-    if quality.get("blurry") or quality.get("obstructed"):
-        return False
+    # A person who checked or liked the photo has seen it: the automatic labels "2 people" and "obstructed" do not
+    # overrule that (Max Verstappen 60077: two blurred heads of reporters in front). The identity check and the
+    # layout checks (other big face, matte) still run on it.
+    if not photo_usage.is_human_approved(row):
+        quality = attrs.get("quality") if isinstance(attrs.get("quality"), dict) else {}
+        if count not in (None, 1) or quality.get("blurry") or quality.get("obstructed"):
+            return False
     info = face_info(_read_photo(row))
     return bool(info and info["box"][2] >= 120)
 
@@ -400,19 +404,21 @@ def pick_speaker_photos(db, name: str, mood: str = "any", limit: int = 2) -> lis
 
     now = photo_usage._utcnow()
 
-    # Sort: recently used last; then (no prop in hand, expression rank, half-body first); then preferred favorite; then newest
+    # Sort: recently used last; no prop in hand; fitting expression; then what a person chose (favorite, checked)
+    # before everything else; then half-body first and newest. Only the first `limit` rows go on to the layout,
+    # so a free favorite must not lose its place to an unchecked half-body photo (Max Verstappen 60077, 2026-12-19).
     def _sort_key(r):
         used = photo_usage.recent_use(r, now)
         expr_rank = _expression_rank(r, mood)
         half_body = 1 if _is_half_body_source(r) else 0
-        pref = 0 if photo_usage.is_preferred(r, now) else 1
+        chosen = 0 if photo_usage.is_preferred(r, now) else 1 if photo_usage.is_checked(r, now) else 2
         when = _as_naive_utc(getattr(r, "downloaded_at", None) or getattr(r, "captured_at", None))
         return (
             used,
             _holds_prop(r),
             -expr_rank,
+            chosen,
             -half_body,
-            pref,
             -(when - datetime.min).total_seconds(),
         )
 

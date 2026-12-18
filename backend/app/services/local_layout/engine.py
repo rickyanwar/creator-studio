@@ -185,6 +185,21 @@ def _build_single_vehicle(req: LayoutRequest, fmt: ImageFormat, cache: _PhotoCac
     raise LayoutRejected(skipped[0] if skipped else "no_candidates")
 
 
+def _inset_on_free_side(
+    prep: _PersonPrep, second: LoadedPhoto, second_face: Face, side: Side, fmt: ImageFormat,
+) -> tuple[np.ndarray, dict, Side]:
+    """Inset layout on the natural side; when the main person hides the circle face there, on the other side.
+
+    A good main photo is not given up for that (Max Verstappen 60077: 18% hidden on the left, 11% on the right).
+    """
+    other: Side = "right" if side == "left" else "left"
+    for used in (side, other):
+        out_bgr, info = geometry.layout_inset(prep.photo.bgr, prep.alpha, prep.face, second.bgr, second_face, used, fmt)
+        if info["second_face_hidden"] <= checks.MAX_HIDDEN_SECOND_FACE:
+            return out_bgr, info, used
+    raise LayoutRejected("second_face_hidden")
+
+
 def _build_inset(req: LayoutRequest, fmt: ImageFormat, cache: _PhotoCache, skipped: list[str]) -> LayoutResult:
     for main_c in _mains_by_body_room(req, cache):
         try:
@@ -196,15 +211,13 @@ def _build_inset(req: LayoutRequest, fmt: ImageFormat, cache: _PhotoCache, skipp
         for sec_c in req.second[:MAX_SECOND_CANDIDATES]:
             try:
                 sec_loaded, sec_face = cache.inset_second(sec_c.path)
-                out_bgr, info = geometry.layout_inset(prep.photo.bgr, prep.alpha, prep.face, sec_loaded.bgr, sec_face, side, fmt)
-                if info["second_face_hidden"] > checks.MAX_HIDDEN_SECOND_FACE:
-                    raise LayoutRejected("second_face_hidden")
+                out_bgr, info, used_side = _inset_on_free_side(prep, sec_loaded, sec_face, side, fmt)
                 sheet = closeups.build_closeups("inset", prep.photo.bgr, main_face=prep.face, second_bgr=sec_loaded.bgr, second_face=sec_face)
             except LayoutRejected as exc:
                 skipped.append(exc.reason)
                 continue
             lp, cp = _write_outputs(req.out_dir, out_bgr, sheet)
-            return LayoutResult("inset", lp, cp, main_c, sec_c, side, info, tuple(skipped))
+            return LayoutResult("inset", lp, cp, main_c, sec_c, used_side, info, tuple(skipped))
         del prep  # no second photo fits: this main is never used again
         cache.release(main_c.path)
     raise LayoutRejected(skipped[0] if skipped else "no_candidates")

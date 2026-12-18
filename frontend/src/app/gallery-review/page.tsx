@@ -33,6 +33,7 @@ import {
 } from "@/lib/galleryReview";
 import ConfirmDialog from "@/components/ui/ConfirmDialog";
 import { CheckedBadge } from "@/components/gallery/CheckedBadge";
+import { SELECTED_BOX_CLASS, photoFrameClass } from "@/components/gallery/photoFrame";
 import { FavoriteButton } from "@/components/gallery/FavoriteButton";
 import { GalleryReviewLightbox } from "@/components/gallery/GalleryReviewLightbox";
 import { PasteImageDialog } from "@/components/gallery/PasteImageDialog";
@@ -887,7 +888,7 @@ export default function GalleryReviewPage() {
                 </select>
               </label>
               <p className="text-[11px] text-text2 leading-snug">
-                Cards use checked photos first. Favorites are a hint: the AI may pick a better one.
+                Green frame: checked. Yellow frame: not checked yet. Cards use checked photos first. Favorites are a hint: the AI may pick a better one.
               </p>
             </div>
 
@@ -1061,11 +1062,10 @@ export default function GalleryReviewPage() {
                 return (
                   <article
                     key={img.id}
-                    className={`rounded-xl border bg-surface overflow-hidden flex flex-col transition-all ${
+                    className={`rounded-xl bg-surface overflow-hidden flex flex-col transition-all ${photoFrameClass(
+                      img.is_reviewed,
                       selectMode && isSelected
-                        ? "border-pri ring-2 ring-pri"
-                        : "border-line"
-                    }`}
+                    )}`}
                   >
                     <button
                       ref={(el) => {
@@ -1104,7 +1104,7 @@ export default function GalleryReviewPage() {
                           aria-hidden="true"
                           className={`absolute top-2 left-2 w-7 h-7 rounded-full border-2 flex items-center justify-center shadow-sm ${
                             isSelected
-                              ? "bg-pri border-pri text-pri-fg"
+                              ? SELECTED_BOX_CLASS
                               : "bg-black/45 border-white text-transparent"
                           }`}
                         >

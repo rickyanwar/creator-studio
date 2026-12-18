@@ -242,6 +242,45 @@ def with_source_inset(
     return [SourcePhoto(path, subject=decision.second)]
 
 
+def _seen_as(seen: roles.SeenImage, role: str, person: str) -> bool:
+    return any(p.role == role and p.name.strip() and _same_person(p.name, person) for p in seen.people)
+
+
+def _source_circle_repeats(seen: roles.SeenImage, main: str) -> bool:
+    """The source shows `main` in its main photo and again in its circle."""
+    return seen.confidence >= roles.CONF_MIN and _seen_as(seen, "main", main) and _seen_as(seen, "inset", main)
+
+
+def with_source_circle_first(
+    second_photos: list[SourcePhoto], decision: RoleDecision, src_bytes: bytes | None, text: TextRoles, sport: str,
+) -> tuple[list[SourcePhoto], RoleDecision]:
+    """Recreate: the circle of the source goes first, gallery photos stay behind it as the fallback.
+
+    Owner 2026-12-19 (job 28289): "Verstappen couldn't hold back tears" had him crying in the circle and the
+    card lost it. The circle shows the moment of the story, so it is kept even when it repeats the main person;
+    only the source's own circle photo may do that, never a second gallery photo of him.
+    """
+    if decision.vehicle_only or not decision.main or not src_bytes:
+        return second_photos, decision
+    try:
+        seen = roles.read_source_image(src_bytes, text, sport)  # cached by resolve_roles
+    except SoftTimeLimitExceeded:
+        raise
+    except Exception as exc:
+        logger.warning("local_layout: source circle not read: %s", exc)
+        return second_photos, decision
+    person = decision.second or decision.main
+    if decision.second:
+        in_circle = seen.confidence >= roles.CONF_MIN and _seen_as(seen, "inset", person)
+    else:
+        in_circle = _source_circle_repeats(seen, person)
+    if not in_circle:
+        return second_photos, decision
+    with_circle = replace(decision, second=person)
+    circle = with_source_inset([], with_circle, src_bytes)
+    return ([*circle, *second_photos], with_circle) if circle else (second_photos, decision)
+
+
 def with_source_main(
     main_photos: list[SourcePhoto], decision: RoleDecision, src_bytes: bytes | None, text: TextRoles, sport: str,
 ) -> list[SourcePhoto]:
@@ -315,13 +354,7 @@ def source_repeats_main(db: Any, fanpage: Any, analysis: Any, post: Any, source_
         if not main:
             return False
         seen = roles.read_source_image(source_image_bytes, text_roles, ig_sport_for_fanpage(db, fanpage, sport))
-        in_circle = [p for p in seen.people if p.role == "inset" and p.name.strip()]
-        on_main = [p for p in seen.people if p.role == "main" and p.name.strip()]
-        return (
-            seen.confidence >= roles.CONF_MIN
-            and any(_same_person(p.name, main) for p in in_circle)
-            and any(_same_person(p.name, main) for p in on_main)
-        )
+        return _source_circle_repeats(seen, main)
     except SoftTimeLimitExceeded:
         raise
     except Exception as exc:
@@ -364,6 +397,7 @@ def prepare_ig_redesign_edit(
             return None
         main_name = decision.main or plan_hero
         main_photos, second_photos = _ig_people_photos(db, plan, analysis, decision, main_name, eff_sport, used_photo_keys)
+        second_photos, decision = with_source_circle_first(second_photos, decision, source_image_bytes, text_roles, eff_sport)
         second_photos = with_source_inset(second_photos, decision, source_image_bytes)
         main_paths = {p.path for p in main_photos}
         others = tuple(p for p in (decision.second, *people) if p and not _same_person(p, main_name))
@@ -431,9 +465,10 @@ def prepare_speaker_edit(
         )) is None:
             return None
         main_photos, second_photos, _, gallery_by_path = gathered
-        second_photos = with_source_inset(second_photos, decision, src_bytes, beside_main=is_facebook)
         if is_facebook:  # never for News: a publisher's photo is not ours to reuse
             main_photos = with_source_main(main_photos, decision, src_bytes, text_roles, sport)
+            second_photos, decision = with_source_circle_first(second_photos, decision, src_bytes, text_roles, sport)
+        second_photos = with_source_inset(second_photos, decision, src_bytes, beside_main=is_facebook)
         main_paths, main_name = {p.path for p in main_photos}, decision.main or speaker
         others = tuple(p for p in (decision.second, *people) if p and not _same_person(p, main_name))
         vk = service.resolve_vehicle_kind(decision, sport)

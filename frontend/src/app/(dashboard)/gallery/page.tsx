@@ -38,6 +38,7 @@ import ConfirmDialog from "@/components/ui/ConfirmDialog";
 import PromptDialog from "@/components/ui/PromptDialog";
 import Toast, { type ToastData } from "@/components/ui/Toast";
 import { CheckedBadge } from "@/components/gallery/CheckedBadge";
+import { SELECTED_BOX_CLASS, photoFrameClass } from "@/components/gallery/photoFrame";
 import { FavoriteButton } from "@/components/gallery/FavoriteButton";
 import { DeletedByReviewersView } from "@/components/gallery/DeletedByReviewersView";
 import { PasteImageDialog } from "@/components/gallery/PasteImageDialog";
@@ -1538,6 +1539,7 @@ export default function GalleryPage() {
                 <option value="reviewed">Checked</option>
               </select>
             </label>
+            <p className="text-xs text-text2 leading-relaxed">Green frame: checked. Yellow frame: not checked yet.</p>
             <label className="flex flex-col gap-1 text-[13px] text-text">
               People in photo
               <select
@@ -1628,11 +1630,10 @@ export default function GalleryPage() {
                   return (
                     <div key={img.id} className={`flex flex-col gap-1.5 group ${selectMode ? "select-none" : ""}`}>
                       <div
-                        className={`relative aspect-[4/3] rounded-[10px] overflow-hidden bg-surface2 border transition-all ${
+                        className={`relative aspect-[4/3] rounded-[10px] overflow-hidden bg-surface2 transition-all ${photoFrameClass(
+                          img.is_reviewed,
                           selectMode && isSelected
-                            ? "border-pri ring-2 ring-pri"
-                            : "border-line"
-                        }`}
+                        )}`}
                       >
                         {/* Top-left selection checkbox */}
                         <button
@@ -1655,7 +1656,7 @@ export default function GalleryPage() {
                             aria-hidden="true"
                             className={`w-7 h-7 rounded-full border-2 flex items-center justify-center shadow-sm transition-colors ${
                               isSelected
-                                ? "bg-pri border-pri text-pri-fg"
+                                ? SELECTED_BOX_CLASS
                                 : "bg-black/45 border-white text-transparent"
                             }`}
                           >

@@ -160,10 +160,11 @@ def _build_local_edit(fmt: ImageFormat, result: LayoutResult, vehicle_kind: Vehi
     prompt_vk = vehicle_kind if result.kind in ("vehicle", "single_vehicle") else None
     photo_bottom = result.info.get("photo_bottom")
     is_body_short = (
-        result.kind == "single_person" and isinstance(photo_bottom, (int, float))
+        result.kind in ("single_person", "inset") and isinstance(photo_bottom, (int, float))
         and photo_bottom < SHORT_BODY_SHARE * fmt.canvas[1]
     )
-    prompt = formats.build_prompt(fmt, result.kind, prompt_vk, is_body_short=is_body_short)
+    is_same_person = result.second is not None and bool(result.main.subject) and result.second.subject == result.main.subject
+    prompt = formats.build_prompt(fmt, result.kind, prompt_vk, is_body_short=is_body_short, is_same_person=is_same_person)
     return LocalEdit(
         format_key=fmt.key,
         kind=result.kind,

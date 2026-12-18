@@ -42,6 +42,7 @@ class ImageFormat:
     prompts: dict
     vehicle_blocks: dict
     short_body_block: str = ""           # added when the person's photo ends far above the lower edge
+    same_person_block: str = ""          # added when the circle shows the main person again
 
 
 def _read_prompt(folder: Path, name: object) -> str:
@@ -117,6 +118,7 @@ def load_format(folder: Path) -> ImageFormat:
         prompts={kind: _read_prompt(folder, fname) for kind, fname in raw_prompts.items()},
         vehicle_blocks={kind: _read_prompt(folder, fname) for kind, fname in raw_blocks.items()},
         short_body_block=_read_prompt(folder, raw["short_body_block"]) if "short_body_block" in raw else "",
+        same_person_block=_read_prompt(folder, raw["same_person_block"]) if "same_person_block" in raw else "",
     )
 
 
@@ -151,10 +153,12 @@ def is_known_format(key: str | None) -> bool:
     return bool(key) and key in _formats()
 
 
-def build_prompt(fmt: ImageFormat, kind: LayoutKind, vehicle_kind: VehicleKind | None, *, is_body_short: bool = False) -> str:
+def build_prompt(fmt: ImageFormat, kind: LayoutKind, vehicle_kind: VehicleKind | None, *, is_body_short: bool = False, is_same_person: bool = False) -> str:
     text = fmt.prompts[kind]
     if is_body_short and fmt.short_body_block:
         text = f"{text}\n\n{fmt.short_body_block}"
+    if is_same_person and kind == "inset" and fmt.same_person_block:
+        text = f"{text}\n\n{fmt.same_person_block}"
     if kind in _VEHICLE_KINDS:
         if vehicle_kind not in get_args(VehicleKind) or vehicle_kind not in fmt.vehicle_blocks:
             raise ValueError(f"format {fmt.key} has no text for vehicle kind {vehicle_kind!r}")

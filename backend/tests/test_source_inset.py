@@ -1,13 +1,14 @@
 """Reuse the source's own circle photo (owner 2026-12-18)."""
 import io
+from types import SimpleNamespace
 
 import pytest
 from PIL import Image
 
 from app.services import source_inset
-from app.services.local_layout import adapters
+from app.services.local_layout import adapters, engine, formats, roles
 from app.services.local_layout.roles import RoleDecision
-from app.services.local_layout.types import SourcePhoto
+from app.services.local_layout.types import LayoutRejected, SourcePhoto
 
 
 def _card() -> bytes:
@@ -59,3 +60,85 @@ def test_local_layout_uses_the_source_circle_only_without_gallery_photos(monkeyp
     assert adapters.with_source_inset([], _decision("Jeremy Clarkson"), None) == []
     assert calls == []
     assert adapters.with_source_inset([], _decision("Jeremy Clarkson"), b"img") == [SourcePhoto("/x/crop.jpg", subject="Jeremy Clarkson")]
+
+
+MAX, GP = "Max Verstappen", "Gianpiero Lambiase"
+
+
+def _seen(*people, confidence=0.95):
+    return roles.SeenImage(
+        people=tuple(roles.SeenPerson(name, "face", role, True, 0.3) for name, role in people),
+        vehicle_present=False, vehicle_kind="none", race_number="", vehicle_role="background", style="inset", confidence=confidence,
+    )
+
+
+def _repeat(monkeypatch, seen, *, crop="/x/crying.jpg", second=None, have=(), vehicle_only=False):
+    monkeypatch.setattr(roles, "read_source_image", lambda *a, **k: seen)
+    monkeypatch.setattr("app.services.source_inset.crop_source_inset", lambda b, p, d: crop)
+    decision = RoleDecision(True, MAX, second, vehicle_only, "none", "r")
+    return adapters.with_source_circle_first(list(have), decision, b"img", roles.TextRoles(MAX, None, (MAX,), "t"), "F1"), decision
+
+
+def test_the_source_circle_of_the_main_person_is_kept(monkeypatch):
+    (photos, decided), _ = _repeat(monkeypatch, _seen((MAX, "main"), (MAX, "inset")))
+    assert photos == [SourcePhoto("/x/crying.jpg", subject=MAX)]
+    assert (decided.main, decided.second) == (MAX, MAX)
+
+
+@pytest.mark.parametrize("seen, options", [
+    (_seen((MAX, "main")), {}),                                                   # no circle in the source
+    (_seen((MAX, "main"), (GP, "inset")), {}),                  # somebody else in the circle
+    (_seen((MAX, "main"), ("", "inset")), {}),                                    # an unknown face
+    (_seen((MAX, "main"), (MAX, "second")), {}),                                  # beside himself, not a circle
+    (_seen((MAX, "main"), (MAX, "inset"), confidence=0.2), {}),                   # vision is not sure
+    (_seen((MAX, "main"), (MAX, "inset")), {"crop": None}),                       # the circle cannot be cut out
+    (_seen((MAX, "main"), (MAX, "inset")), {"second": GP}),                       # the card needs somebody else there
+    (_seen((MAX, "main"), (MAX, "inset")), {"vehicle_only": True}),
+])
+def test_otherwise_the_main_person_is_never_repeated(monkeypatch, seen, options):
+    (photos, decided), before = _repeat(monkeypatch, seen, **options)
+    assert photos == [] and decided == before
+
+
+def test_the_source_circle_of_another_person_goes_before_gallery_photos(monkeypatch):
+    gallery = SourcePhoto("/g/gp.jpg", subject=GP)
+    (photos, decided), before = _repeat(monkeypatch, _seen((MAX, "main"), (GP, "inset")), second=GP, have=[gallery])
+    assert photos == [SourcePhoto("/x/crying.jpg", subject=GP), gallery] and decided == before
+    (photos, _), _ = _repeat(monkeypatch, _seen((MAX, "main"), (GP, "inset")), second=GP, have=[gallery], crop=None)
+    assert photos == [gallery]
+
+
+def test_a_vision_error_keeps_the_card(monkeypatch):
+    def boom(*a, **k):
+        raise RuntimeError("vision down")
+    monkeypatch.setattr(roles, "read_source_image", boom)
+    decision = RoleDecision(True, MAX, None, False, "none", "r")
+    assert adapters.with_source_circle_first([], decision, b"img", roles.TextRoles(MAX, None, (MAX,), "t"), "F1") == ([], decision)
+
+
+def test_the_edit_prompt_explains_a_repeated_person_only_then():
+    fmt = formats.get_format("real_photo_v1")
+    assert "SAME PERSON TWICE" in formats.build_prompt(fmt, "inset", None, is_same_person=True)
+    assert "SAME PERSON TWICE" not in formats.build_prompt(fmt, "inset", None)
+    assert "SAME PERSON TWICE" not in formats.build_prompt(fmt, "single_person", None, is_same_person=True)
+
+
+@pytest.mark.parametrize("kind, vehicle", [("inset", None), ("single_person", None), ("vehicle", "motorcycle")])
+def test_person_prompts_remove_objects_in_front_but_never_invent_a_face(kind, vehicle):
+    prompt = formats.build_prompt(formats.get_format("real_photo_v1"), kind, vehicle)
+    assert "OBJECTS IN FRONT" in prompt and "Never invent a part of a face" in prompt
+
+
+@pytest.mark.parametrize("hidden, expected", [
+    ({"left": 0.05, "right": 0.0}, "left"),    # the natural side is fine: never moved
+    ({"left": 0.18, "right": 0.11}, "right"),  # 60077: the other side keeps the good photo
+    ({"left": 0.4, "right": 0.3}, None),
+])
+def test_the_circle_moves_to_the_other_side_before_a_photo_is_dropped(monkeypatch, hidden, expected):
+    monkeypatch.setattr(engine.geometry, "layout_inset", lambda m, a, f, s, sf, side, fmt: (side, {"second_face_hidden": hidden[side]}))
+    prep, second = SimpleNamespace(photo=SimpleNamespace(bgr=None), alpha=None, face=None), SimpleNamespace(bgr=None)
+    if expected is None:
+        with pytest.raises(LayoutRejected, match="second_face_hidden"):
+            engine._inset_on_free_side(prep, second, None, "left", None)
+    else:
+        assert engine._inset_on_free_side(prep, second, None, "left", None)[2] == expected

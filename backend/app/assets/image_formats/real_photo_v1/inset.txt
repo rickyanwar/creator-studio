@@ -27,6 +27,8 @@ LOOK (premium sports-magazine portrait, strong contrast, crisp detail):
 - Circle: the same strong contrast and colour as the main person, with a darker, softer background behind the head.
 - Fine film grain over the whole photo.
 
+OBJECTS IN FRONT: something that stands between the camera and the main person (the blurred head or shoulder of a reporter, a hand, phone, microphone or cable that he does not hold, a rail, barrier, rope or screen edge) is a distraction. Remove it and continue what is behind it: his own clothing, arm and shoulder in the same fabric and colours, or the dark backdrop, without new logos, words or numbers. What he holds or wears himself stays. Never invent a part of a face: if an object covers part of the face, leave that part as it is in the photo.
+
 CUT-OUT ERRORS: small pieces of the old background may still stick to the main person in image 1 (a piece of a wall, sign, logo, seat or light beside the head, cap, arm or shoulder). They are not part of the person. Compare with image 2 and remove them. Keep a hand or microphone that image 2 really shows; a championship logo (Formula 1, FIA, MotoGP, WorldSBK, UFC) on a microphone becomes plain black foam, and on a lanyard or a paddock pass it becomes plain fabric or a blank card.
 Inside the circle: a rail, barrier, rope or cable that crosses in front of the person, and a piece of another person or object at the rim, are distractions. Remove them and continue the plain clothing or the dark backdrop behind them, without new logos or words. The face and what the person holds stay untouched.
 

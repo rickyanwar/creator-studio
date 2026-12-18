@@ -12,6 +12,8 @@ TRUTH: keep the real face exactly as in image 2: identity, age, expression, gaze
 
 FINISH THE BODY: vertical colour streaks below the torso only mark where the body continues. Replace them with the natural continuation of the same clothing down to the lower edge, with the same pose, folds, seams and material, without new logos. The body must not stop, fade out or end in a straight cut. The invented part carries no number, digit, letter or sign. A number or word that is cut off at the edge of the photo is not completed and not guessed: cover its cut end with a fold of plain fabric.
 
+OBJECTS IN FRONT: something that stands between the camera and the main person (the blurred head or shoulder of a reporter, a hand, phone, microphone or cable that he does not hold, a rail, barrier, rope or screen edge) is a distraction. Remove it and continue what is behind it: his own clothing, arm and shoulder in the same fabric and colours, or the dark backdrop, without new logos, words or numbers. What he holds or wears himself stays. Never invent a part of a face: if an object covers part of the face, leave that part as it is in the photo.
+
 CUT-OUT ERRORS: small pieces of the old background may still stick to the person in image 1 (a piece of a wall, sign, logo, seat or light beside the head, cap, arm or shoulder). They are not part of the person. Compare with image 2, remove them and continue the new background there. Keep a hand or microphone that image 2 really shows; a championship logo on a microphone becomes plain black foam.
 
 FINISH THE BACKGROUND: replace the blurred filler with the real scene of image 3, with the same motion blur, light and perspective. Keep the bottom 35% calm and simple because a headline covers it later, but not flat black.
