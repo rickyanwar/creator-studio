@@ -219,11 +219,12 @@ def build_idea_from_candidate(db, fanpage, candidate, source_type: str):
     custom_prompt = fanpage.pinterest_custom_prompt or ""
     claim = candidate.description
     if getattr(fanpage, "pinterest_chatgpt_identify", False):
-        from app.services.pinterest_identify import identify_twice
-        claim = identify_twice(image_bytes, niche, claim or "", fanpage.id)
-        if not claim:
+        from app.services.pinterest_identify import claim_texts, identify_twice
+        agreed = identify_twice(image_bytes, niche, claim or "", fanpage.id)
+        if not agreed:
             return _reject("two models do not agree on what the photo shows")
-    if claim:
+        ok, (title, description) = True, claim_texts(agreed)
+    elif claim:
         result = vision_check_pin_description(image_bytes, claim, niche, custom_prompt)
         ok, title, description = result["valid"], result["title"], result["description"]
     else:

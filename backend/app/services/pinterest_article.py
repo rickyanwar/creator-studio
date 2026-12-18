@@ -38,6 +38,7 @@ HOW TO WRITE
 
 FACTS
 - Every name, number, date, result and quote must be in the NOTES or the CHECKED CAPTION. Leave out what is not there.
+- The CHECKED CAPTION is all that is known about the photo itself. When it names no car, season or race, do not say or hint which one the photo shows; write about the person and the team instead.
 - Do not say at which race, place or moment the photo was taken unless the CHECKED CAPTION says so.
 - No invented quotes, feelings or thoughts of real people.
 - Do not copy sentences from the NOTES; write them new.

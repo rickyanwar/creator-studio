@@ -65,8 +65,8 @@ def _model_codes(vehicle: str) -> set[str]:
     return {word for word in words if _MODEL_CODE_RE.fullmatch(word)}
 
 
-def agreed_claim(first: dict, second: dict) -> str | None:
-    """What both answers say as one caption claim; None when they contradict each other or share no name."""
+def agreed_claim(first: dict, second: dict) -> dict | None:
+    """The fields both answers support; None when they contradict each other or share no name."""
     surnames = [_plain(answer.get("person", "")).split()[-1:] for answer in (first, second)]
     teams = [set(_plain(answer.get("team", "")).split()) - _GENERIC_TEAM_WORDS for answer in (first, second)]
     if all(surnames) and surnames[0] != surnames[1]:
@@ -81,10 +81,27 @@ def agreed_claim(first: dict, second: dict) -> str | None:
     season = first["season"] if first.get("season") and _plain(first["season"]) == _plain(second.get("season", "")) else ""
     event = first["event"] if first.get("event") and _plain(first["event"]) == _plain(second.get("event", "")) else ""
     named = {"person": person, "vehicle": vehicle, "team": team, "season": season, "event": event}
-    return ". ".join(f"{field}: {value}" for field, value in named.items() if value)
+    return {field: value for field, value in named.items() if value}
 
 
-def identify_twice(image_bytes: bytes, niche: str, pin_text: str = "", fanpage_id: int | None = None) -> str | None:
+def claim_texts(claim: dict) -> tuple[str, str]:
+    """(title, description) made only from the agreed fields.
+
+    No model writes these: asked to word the claim, one added the car and year the two models had just disagreed about.
+    """
+    person, vehicle, team = claim.get("person"), claim.get("vehicle"), claim.get("team")
+    title = ", ".join(value for value in (person, vehicle or team, claim.get("season")) if value)[:60]
+    subject = " with ".join(value for value in (person, f"the {vehicle}" if vehicle else team) if value)
+    if vehicle and team and team.lower() not in vehicle.lower():
+        subject += f" of {team}"
+    if claim.get("season"):
+        subject += f" in the {claim['season']} season"
+    if claim.get("event"):
+        subject += f", {claim['event']}"
+    return title, f"{subject[:1].upper()}{subject[1:]}."
+
+
+def identify_twice(image_bytes: bytes, niche: str, pin_text: str = "", fanpage_id: int | None = None) -> dict | None:
     """The claim two models support, or None: an unsure photo is skipped, never guessed."""
     from app.services.chatgpt_chain import answers
     from app.services.design_images import _vision_datauri

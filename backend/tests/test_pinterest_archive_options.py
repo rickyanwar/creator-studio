@@ -17,6 +17,10 @@ def _photo(size=(300, 200), box=(20, 120, 280, 180)) -> bytes:
     return out.getvalue()
 
 
+def _as_text(claim):
+    return claim and ". ".join(f"{field}: {value}" for field, value in claim.items())
+
+
 def _answer(**fields):
     return {"person": "", "team": "", "vehicle": "", "season": "", "event": "", **fields}
 
@@ -66,7 +70,24 @@ def test_last_json_object_skips_tool_code_before_the_answer():
     (_answer(team="Ferrari", season="1982"), _answer(team="Ferrari", season="1982"), None),
 ])
 def test_only_what_both_models_say_is_used(first, second, expected):
-    assert agreed_claim(first, second) == expected
+    assert _as_text(agreed_claim(first, second)) == expected
+
+
+@pytest.mark.parametrize("claim, title, description", [
+    ({"person": "Ayrton Senna", "team": "Team Lotus"}, "Ayrton Senna, Team Lotus", "Ayrton Senna with Team Lotus."),
+    ({"person": "Alain Prost", "vehicle": "McLaren MP4/4", "team": "McLaren", "season": "1988"},
+     "Alain Prost, McLaren MP4/4, 1988", "Alain Prost with the McLaren MP4/4 in the 1988 season."),
+    ({"vehicle": "Lotus 49", "team": "Gold Leaf"}, "Lotus 49", "The Lotus 49 of Gold Leaf."),
+])
+def test_title_and_description_hold_only_agreed_facts(claim, title, description):
+    assert pinterest_identify.claim_texts(claim) == (title, description)
+
+
+def test_car_the_models_disagree_about_stays_out_of_the_title():
+    first = _answer(person="Ayrton Senna", team="Team Lotus", vehicle="Lotus 98T", season="1986")
+    second = _answer(person="Ayrton Senna", team="Team Lotus", vehicle="Lotus 97T", season="1985")
+    texts = " ".join(pinterest_identify.claim_texts(agreed_claim(first, second)))
+    assert not any(wrong in texts for wrong in ("97T", "98T", "1985", "1986"))
 
 
 def _models(monkeypatch, **replies):
@@ -100,7 +121,7 @@ _PROST = '{"identified": true, "person": "Alain Prost", "vehicle": "McLaren MP4/
 ])
 def test_two_models_are_asked_in_the_owners_order(monkeypatch, replies, asked, claim):
     order = _models(monkeypatch, **replies)
-    assert pinterest_identify.identify_twice(_photo(), "F1") == claim
+    assert _as_text(pinterest_identify.identify_twice(_photo(), "F1")) == claim
     assert order == asked
 
 
