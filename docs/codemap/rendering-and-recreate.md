@@ -35,13 +35,13 @@ Architectural analysis of card generation across Mode 2 (News), Mode 3 (IG Recre
          ├─► Mutex Queue: Concurrency 1 promise-chain (server.js:31-37)
          ├─► Browser Spawn: chromium.launch() per job (server.js:40, no keep-warm)
          ├─► Page Context: render-page.html + Fabric.js + renderer/inject.js (server.js:46-48)
-         └─► Canvas Execution: window.renderTemplate(args) (inject.js:178)
-                ├─► Font Preload: Montserrat (700, 800, 900) (inject.js:289-298)
-                ├─► Brand Look & Accent Adaptation: normalizeLook + adaptTemplateForAccent (inject.js:120, 136)
-                ├─► Layout Engine: Auto-fit loops, line-cap floors, upward anchoring (inject.js:307-887)
-               ├─► Image Slots: Cover-fit, face focus points, slot clipping (inject.js:891-981)
-               ├─► Watermark Injection: Logo / Text with auto-fit <= 2 lines (inject.js:184-231)
-               └─► Export: canvas.toDataURL at multiplier (default scale 2) (inject.js:234)
+         └─► Canvas Execution: window.renderTemplate(args) (inject.js:545)
+                ├─► Font Preload: Montserrat (700, 800, 900) (inject.js:746-755)
+                ├─► Brand Look & Accent Adaptation: normalizeLook + adaptTemplateForAccent (inject.js:419, 435)
+                ├─► Layout Engine: Auto-fit loops, line-cap floors, upward anchoring (inject.js:768-1333)
+               ├─► Image Slots: Cover-fit, face focus points, slot clipping (inject.js:1335-1435)
+               ├─► Watermark Injection: Box-free adaptive logo/text contrast & fine edge shadow (inject.js:552-679)
+               └─► Export: canvas.toDataURL at multiplier (default scale 2) (inject.js:682)
                │
                ▼
    [Write PNG: /var/www/media/designs/job_{id}_{uuid}.png]
@@ -180,15 +180,16 @@ Template resolution (`design_images.py:resolve_template`, called by all tasks):
 }
 ```
 
-### Watermark Priority & Fitting (`renderer/inject.js:184-231`)
+### Watermark Priority, Fitting & Adaptive Contrast (`renderer/inject.js:37-340, 552-679`)
 1. **Logo Image (`watermark_image`)**:
-   - Takes priority over text if provided and valid.
-   - Fixed target width: `width * 0.20` (20% of canvas width). Placed at `left = width * 0.05`, `top = width * 0.045`.
-   - Visual properties: `opacity: 0.92`, `shadow: blur 10, offsetY 1`.
+   - Takes priority over text if provided and valid; no rectangular backing/plate is ever drawn (`watermarkRole: "logo"` only, `opacity: 1`).
+   - Configurable width `watermark_width` (default `0.20`, clamped `0.05..0.40` in `server.js`) and corner `watermark_side` (`"left"` at `width * 0.05`, `"right"` at `width * 0.95 - targetW`), `top = width * 0.045`.
+   - **Adaptive neutral-inverted variant & fine edge shadow** (`sampleLogoRgba`, `sampleCanvasRect`, `evaluateLogoVariants`, `buildNeutralInvertedLogo`): draws the logo onto a bounded transparent offscreen canvas (max 220 px) and compares alpha-blended pixels (`alpha >= 96`, fallback `>= 24`) against the already-rendered Fabric backing canvas at retina-scaled coordinates. Neutral pixels (`RGB spread <= 20`, e.g. black/white) are inverted (`255 - channel`) in the candidate variant while saturated colors (e.g. red), alpha, geometry, and size stay intact (capped at `max(2048, target * outScale)`). Keeps `watermarkVariant: "original"` unless `>= 20%` of opaque weight fails `3.0:1` WCAG contrast and `"neutral-inverted"` materially improves readability (`>= +0.15`, or `>= +0.08` when bringing low-contrast weight below `20%`). On busy backgrounds where the chosen variant still has `>= 20%` low-contrast weight, adds only a thin shape-following shadow (`makeLogoEdgeShadow`: `offsetX/Y = 0`, `blur` 2–4 logical px, white or black chosen by min contrast against glyph and background). Sampling/tainted errors fall back safely to `"original"` with a subtle dark shadow (`makeSubtleWatermarkShadow`).
 2. **Text Watermark (`watermark`)**:
-   - Drawn if no image logo provided and string is non-empty.
-   - Textbox: `left = width * 0.052`, `top = width * 0.045`, `width = width * 0.6`, `fontSize = width * 0.032`, `fill = rgba(255,255,255,0.6)`, `charSpacing = 60`.
-   - **Auto-fit Loop** (`inject.js:224`): Shrinks font size until `textLines.length <= 2 && fontSize > 10`. Never exceeds 2 lines.
+   - Drawn if no image logo is provided and trimmed text is non-empty (`watermarkRole: "text"`), with no rectangular backing.
+   - Textbox: `left = width * 0.052`, `top = width * 0.045`, `width = width * 0.6`, `fontSize = width * 0.032`, `charSpacing = 60`, `fontFamily = "Poppins"`.
+   - **Auto-fit Loop**: Shrinks font size until `textLines.length <= 2 && fontSize > 10`. Never exceeds 2 lines.
+   - **Adaptive ink & complementary shadow** (`evaluateTextWatermark`): samples the backing canvas only over each wrapped line's actual width (`wm.getLineWidth(i)`, `wm.calcTextWidth()`, not the 60% wrap box) and compares `rgba(255,255,255,0.95)` vs `rgba(15,18,22,0.95)` against local pixels. Switches to near-black when white falls below `80%` readable and dark improves readability (`> +0.05`, or tie `< 50%` with higher mean contrast), applying a subtle complementary shadow (or 2–4 px shape-following edge shadow if busy background remains `< 80%` readable). Sampling failure defaults safely to near-white with subtle dark shadow; no watermark argument adds no element.
 
 ---
 
@@ -482,10 +483,10 @@ Prevents race conditions between Celery beat sweeps, manual UI triggers, and ret
 
 renderer/server.js:31 - Concurrency 1 mutex queues every Chromium render request through a single chained Promise.
 renderer/server.js:40 - Chromium instance launches per request with --no-sandbox, --disable-gpu, --disable-dev-shm-usage and closes immediately in a finally block.
-renderer/inject.js:184 - Watermark rendering prioritizes image logo over text, scaling logo to 20% canvas width with opacity 0.92 and drop shadow blur 10.
-renderer/inject.js:377 - Discussion cards with titlePreferMaxLines use a 3-tier font size descent, falling back to titlePreferredMinFontSize (default 55) before shrinking to floor 12 without truncating.
-renderer/inject.js:597 - Label badge pill radius defaults to round(badgeH * 0.28) unless labelRadius is explicitly "pill" or -1 (which forces badgeH / 2).
-renderer/inject.js:873 - Scrim overlay dynamically repositions top to highestY - pad (default pad 70) and recalculates linear gradient coords to hug text.
+renderer/inject.js:552 - Watermark rendering prioritizes image logo over text without rectangular backing, scaling logo to watermarkWidth (default 20%) at opacity 1 with adaptive neutral-inverted variant selection (watermarkVariant) and optional 2-4 px shape-following edge shadow, and adapts text watermark fill between near-white and near-black with subtle complementary shadow.
+renderer/inject.js:840 - Discussion cards with titlePreferMaxLines use a 3-tier font size descent, falling back to titlePreferredMinFontSize (default 55) before shrinking to floor 12 without truncating.
+renderer/inject.js:1030 - Label badge pill radius defaults to round(badgeH * 0.28) unless labelRadius is explicitly "pill" or -1 (which forces badgeH / 2).
+renderer/inject.js:1317 - Scrim overlay dynamically repositions top to highestY - pad (default pad 70) and recalculates linear gradient coords to hug text.
 backend/app/tasks/design_renderer.py:306 - render_design uses atomic SQL UPDATE (pending_design -> rendering) to claim jobs and exits silently if 0 rows update.
 backend/app/tasks/design_renderer.py:1270 - _NEEDS_MANUAL_IMAGE_RETRY_COOLDOWN_HOURS suppresses auto-retry of jobs stuck on "needs manual image" for 6 hours.
 backend/app/tasks/design_renderer.py:1384 - recover_stuck_renders resets jobs orphaned in rendering status older than 30 minutes back to pending_design.

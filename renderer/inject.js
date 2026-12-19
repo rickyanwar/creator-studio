@@ -29,6 +29,316 @@ function relativeLuminance(rgb) {
   return 0.2126 * chan(rgb[0]) + 0.7152 * chan(rgb[1]) + 0.0722 * chan(rgb[2]);
 }
 
+function contrastRatio(lumA, lumB) {
+  const lighter = Math.max(lumA, lumB);
+  const darker = Math.min(lumA, lumB);
+  return (lighter + 0.05) / (darker + 0.05);
+}
+
+const WATERMARK_NEUTRAL_SPREAD = 20;
+const WATERMARK_CONTRAST_THRESHOLD = 3.0;
+const WATERMARK_LOW_CONTRAST_FRACTION = 0.20;
+const WATERMARK_VARIANT_IMPROVEMENT_MIN = 0.15;
+const WATERMARK_MAX_SAMPLE_DIM = 220;
+const WATERMARK_MAX_VARIANT_DIM = 2048;
+const WATERMARK_TEXT_LIGHT = "rgba(255,255,255,0.95)";
+const WATERMARK_TEXT_DARK = "rgba(15,18,22,0.95)";
+
+function blendRgb(fgRgb, alpha, bgRgb) {
+  const inv = 1 - alpha;
+  return [
+    fgRgb[0] * alpha + bgRgb[0] * inv,
+    fgRgb[1] * alpha + bgRgb[1] * inv,
+    fgRgb[2] * alpha + bgRgb[2] * inv,
+  ];
+}
+
+function isNeutralRgb(r, g, b) {
+  return Math.max(r, g, b) - Math.min(r, g, b) <= WATERMARK_NEUTRAL_SPREAD;
+}
+
+function invertNeutralRgb(r, g, b) {
+  return [255 - r, 255 - g, 255 - b];
+}
+
+function makeLogoEdgeShadow(edgeIsLight, uiScale) {
+  return new fabric.Shadow({
+    color: edgeIsLight ? "rgba(255,255,255,0.88)" : "rgba(0,0,0,0.82)",
+    blur: Math.max(2, Math.min(4, Math.round(3 * uiScale))),
+    offsetX: 0,
+    offsetY: 0,
+  });
+}
+
+function makeSubtleWatermarkShadow(isLightShadow, uiScale) {
+  return new fabric.Shadow({
+    color: isLightShadow ? "rgba(255,255,255,0.65)" : "rgba(0,0,0,0.35)",
+    blur: Math.max(2, Math.min(4, Math.round(3 * uiScale))),
+    offsetX: 0,
+    offsetY: Math.max(1, Math.round(1 * uiScale)),
+  });
+}
+
+/**
+ * Sample pixels from the already-rendered Fabric backing canvas over a logical
+ * rectangle [rx, ry, rw, rh] into an offscreen grid of size sampleW x sampleH.
+ * Respects backing-store retina scaling; returns null if unavailable or tainted.
+ */
+function sampleCanvasRect(canvas, width, height, rx, ry, rw, rh, sampleW, sampleH) {
+  if (typeof document === "undefined" || !canvas || rw <= 0 || rh <= 0 || sampleW <= 0 || sampleH <= 0) {
+    return null;
+  }
+  try {
+    const el = typeof canvas.getElement === "function" ? canvas.getElement() : canvas.lowerCanvasEl;
+    if (!el || !el.width || !el.height) return null;
+    const ix0 = Math.max(0, rx);
+    const iy0 = Math.max(0, ry);
+    const ix1 = Math.min(width, rx + rw);
+    const iy1 = Math.min(height, ry + rh);
+    if (ix1 <= ix0 || iy1 <= iy0) return null;
+
+    const scaleX = el.width / width;
+    const scaleY = el.height / height;
+    const off = document.createElement("canvas");
+    off.width = sampleW;
+    off.height = sampleH;
+    const ctx = off.getContext("2d", { willReadFrequently: true });
+    if (!ctx) return null;
+
+    const dx = ((ix0 - rx) / rw) * sampleW;
+    const dy = ((iy0 - ry) / rh) * sampleH;
+    const dw = ((ix1 - ix0) / rw) * sampleW;
+    const dh = ((iy1 - iy0) / rh) * sampleH;
+    ctx.clearRect(0, 0, sampleW, sampleH);
+    ctx.drawImage(
+      el,
+      ix0 * scaleX,
+      iy0 * scaleY,
+      (ix1 - ix0) * scaleX,
+      (iy1 - iy0) * scaleY,
+      dx,
+      dy,
+      dw,
+      dh
+    );
+    return ctx.getImageData(0, 0, sampleW, sampleH).data;
+  } catch (e) {
+    return null;
+  }
+}
+
+/**
+ * Draw an image logo onto a bounded transparent offscreen canvas for contrast sampling.
+ */
+function sampleLogoRgba(imgEl, targetW, targetH) {
+  if (typeof document === "undefined" || !imgEl || targetW <= 0 || targetH <= 0) return null;
+  try {
+    const maxDim = Math.max(targetW, targetH);
+    const scale = maxDim > WATERMARK_MAX_SAMPLE_DIM ? WATERMARK_MAX_SAMPLE_DIM / maxDim : 1;
+    const sampleW = Math.max(1, Math.round(targetW * scale));
+    const sampleH = Math.max(1, Math.round(targetH * scale));
+    const off = document.createElement("canvas");
+    off.width = sampleW;
+    off.height = sampleH;
+    const ctx = off.getContext("2d", { willReadFrequently: true });
+    if (!ctx) return null;
+    ctx.clearRect(0, 0, sampleW, sampleH);
+    ctx.drawImage(imgEl, 0, 0, sampleW, sampleH);
+    const data = ctx.getImageData(0, 0, sampleW, sampleH).data;
+
+    let hasAlpha = false;
+    for (let i = 3; i < data.length; i += 4) {
+      if (data[i] > 0) {
+        hasAlpha = true;
+        break;
+      }
+    }
+    return { empty: !hasAlpha, sampleW, sampleH, data };
+  } catch (e) {
+    return null;
+  }
+}
+
+/**
+ * Compare original vs neutral-inverted logo variants against underlying pixels,
+ * accounting for alpha compositing and skipping faint anti-aliased fringes.
+ */
+function evaluateLogoVariants(logoData, bgData) {
+  if (!logoData || !bgData || logoData.length !== bgData.length) return null;
+  const collectPixels = (minAlpha) => {
+    const out = [];
+    for (let i = 0; i < logoData.length; i += 4) {
+      const a = logoData[i + 3];
+      if (a >= minAlpha && bgData[i + 3] >= 128) {
+        out.push([
+          [logoData[i], logoData[i + 1], logoData[i + 2]],
+          a / 255,
+          [bgData[i], bgData[i + 1], bgData[i + 2]],
+        ]);
+      }
+    }
+    return out;
+  };
+
+  let samples = collectPixels(96);
+  if (!samples.length) samples = collectPixels(24);
+  if (!samples.length) return null;
+
+  let totalWeight = 0;
+  let origReadableW = 0;
+  let invReadableW = 0;
+  const origEntries = [];
+  const invEntries = [];
+
+  for (let k = 0; k < samples.length; k++) {
+    const [rgb, w, bgRgb] = samples[k];
+    const invRgb = isNeutralRgb(rgb[0], rgb[1], rgb[2])
+      ? invertNeutralRgb(rgb[0], rgb[1], rgb[2])
+      : rgb;
+    const bgLum = relativeLuminance(bgRgb);
+    const origComp = blendRgb(rgb, w, bgRgb);
+    const invComp = blendRgb(invRgb, w, bgRgb);
+    const origCr = contrastRatio(relativeLuminance(origComp), bgLum);
+    const invCr = contrastRatio(relativeLuminance(invComp), bgLum);
+    totalWeight += w;
+    if (origCr >= WATERMARK_CONTRAST_THRESHOLD) origReadableW += w;
+    if (invCr >= WATERMARK_CONTRAST_THRESHOLD) invReadableW += w;
+    origEntries.push([origComp, bgRgb, bgLum, origCr, w]);
+    invEntries.push([invComp, bgRgb, bgLum, invCr, w]);
+  }
+
+  if (totalWeight <= 0) return null;
+  const origReadable = origReadableW / totalWeight;
+  const invReadable = invReadableW / totalWeight;
+  const origLowFrac = 1 - origReadable;
+
+  const useInverted = origLowFrac >= WATERMARK_LOW_CONTRAST_FRACTION && (
+    invReadable >= origReadable + WATERMARK_VARIANT_IMPROVEMENT_MIN ||
+    (invReadable >= origReadable + 0.08 && (1 - invReadable) < WATERMARK_LOW_CONTRAST_FRACTION)
+  );
+
+  const selectedEntries = useInverted ? invEntries : origEntries;
+  const selectedLowFrac = useInverted ? (1 - invReadable) : origLowFrac;
+  const needsEdge = selectedLowFrac >= WATERMARK_LOW_CONTRAST_FRACTION;
+
+  let edgeIsLight = true;
+  if (needsEdge) {
+    const whiteLum = 1.0;
+    const blackLum = 0.0;
+    let lightScore = 0;
+    let darkScore = 0;
+    for (let k = 0; k < selectedEntries.length; k++) {
+      const [fgComp, _bgRgb, bgLum, cr, w] = selectedEntries[k];
+      if (cr >= WATERMARK_CONTRAST_THRESHOLD) continue;
+      const fgLum = relativeLuminance(fgComp);
+      lightScore += w * Math.min(contrastRatio(whiteLum, fgLum), contrastRatio(whiteLum, bgLum));
+      darkScore += w * Math.min(contrastRatio(blackLum, fgLum), contrastRatio(blackLum, bgLum));
+    }
+    edgeIsLight = lightScore >= darkScore;
+  }
+
+  return {
+    variant: useInverted ? "neutral-inverted" : "original",
+    needsEdge,
+    edgeIsLight,
+  };
+}
+
+/**
+ * Generate a neutral-inverted PNG data URI at source resolution (or reasonable cap
+ * >= output target), preserving saturated colors, alpha channel, and geometry.
+ */
+function buildNeutralInvertedLogo(imgEl, targetW, targetH, outScale) {
+  if (typeof document === "undefined" || !imgEl) return null;
+  try {
+    const srcW = imgEl.naturalWidth || imgEl.videoWidth || imgEl.width;
+    const srcH = imgEl.naturalHeight || imgEl.videoHeight || imgEl.height;
+    if (!srcW || !srcH) return null;
+
+    const maxSrc = Math.max(srcW, srcH);
+    const neededTarget = Math.round(Math.max(targetW, targetH) * (outScale > 0 ? outScale : 1));
+    const maxDim = Math.max(WATERMARK_MAX_VARIANT_DIM, neededTarget);
+    const scale = maxSrc > maxDim ? maxDim / maxSrc : 1;
+    const varW = Math.max(1, Math.round(srcW * scale));
+    const varH = Math.max(1, Math.round(srcH * scale));
+
+    const off = document.createElement("canvas");
+    off.width = varW;
+    off.height = varH;
+    const ctx = off.getContext("2d", { willReadFrequently: true });
+    if (!ctx) return null;
+    ctx.clearRect(0, 0, varW, varH);
+    ctx.drawImage(imgEl, 0, 0, varW, varH);
+
+    const imgData = ctx.getImageData(0, 0, varW, varH);
+    const d = imgData.data;
+    for (let i = 0; i < d.length; i += 4) {
+      if (d[i + 3] === 0) continue;
+      const r = d[i], g = d[i + 1], b = d[i + 2];
+      if (isNeutralRgb(r, g, b)) {
+        const inv = invertNeutralRgb(r, g, b);
+        d[i] = inv[0];
+        d[i + 1] = inv[1];
+        d[i + 2] = inv[2];
+      }
+    }
+    ctx.putImageData(imgData, 0, 0);
+    return off.toDataURL("image/png");
+  } catch (e) {
+    return null;
+  }
+}
+
+function evaluateTextWatermark(wm, bgData, sampleW, sampleH, actualW) {
+  if (!wm || !bgData || sampleW <= 0 || sampleH <= 0 || actualW <= 0) return null;
+  const lineCount = Math.max(1, wm.textLines.length);
+  const lineFracs = wm.textLines.map((_, idx) =>
+    Math.min(1, Math.max(0.05, wm.getLineWidth(idx) / actualW))
+  );
+  const lightRgb = [255, 255, 255];
+  const darkRgb = [15, 18, 22];
+  let lightReadable = 0;
+  let darkReadable = 0;
+  let lightSum = 0;
+  let darkSum = 0;
+  let totalCount = 0;
+
+  for (let sy = 0; sy < sampleH; sy++) {
+    const lineIdx = Math.min(lineCount - 1, Math.floor((sy / sampleH) * lineCount));
+    const maxX = Math.ceil(lineFracs[lineIdx] * sampleW);
+    for (let sx = 0; sx < maxX; sx++) {
+      const p = (sy * sampleW + sx) * 4;
+      if (bgData[p + 3] < 128) continue;
+      totalCount++;
+      const bgRgb = [bgData[p], bgData[p + 1], bgData[p + 2]];
+      const bgLum = relativeLuminance(bgRgb);
+      const lightCr = contrastRatio(relativeLuminance(blendRgb(lightRgb, 0.95, bgRgb)), bgLum);
+      const darkCr = contrastRatio(relativeLuminance(blendRgb(darkRgb, 0.95, bgRgb)), bgLum);
+      if (lightCr >= WATERMARK_CONTRAST_THRESHOLD) lightReadable++;
+      if (darkCr >= WATERMARK_CONTRAST_THRESHOLD) darkReadable++;
+      lightSum += lightCr;
+      darkSum += darkCr;
+    }
+  }
+  if (!totalCount) return null;
+
+  const lightFrac = lightReadable / totalCount;
+  const darkFrac = darkReadable / totalCount;
+  const lightMean = lightSum / totalCount;
+  const darkMean = darkSum / totalCount;
+
+  const useDark =
+    lightFrac < 1 - WATERMARK_LOW_CONTRAST_FRACTION &&
+    (darkFrac > lightFrac + 0.05 || (darkFrac === lightFrac && lightFrac < 0.50 && darkMean > lightMean));
+  const selectedLowFrac = 1 - (useDark ? darkFrac : lightFrac);
+
+  return {
+    fill: useDark ? WATERMARK_TEXT_DARK : WATERMARK_TEXT_LIGHT,
+    isDark: useDark,
+    needsEdge: selectedLowFrac >= WATERMARK_LOW_CONTRAST_FRACTION,
+  };
+}
+
 function rgbToHls(r, g, b) {
   r /= 255; g /= 255; b /= 255;
   const max = Math.max(r, g, b), min = Math.min(r, g, b);
@@ -243,37 +553,87 @@ window.recolorStreakDataUri = recolorStreakDataUri;
 window.renderTemplate = function renderTemplate(args) {
   const { templateJson, width, height, title, subtitle, caption, label, watermark, watermarkImage, watermarkSide, watermarkWidth, imageSrc, imageSrcs, focusPoints, imageZooms, accent } = args;
 
-  // Watermark drawn on EVERY design (branding), top-left, on top of everything.
-  // An IMAGE (logo) takes priority when provided; otherwise a semi-transparent
-  // text handle. Async because the logo has to load first.
+  // Watermark drawn on EVERY design (branding), top corner, on top of everything.
+  // An IMAGE (logo) takes priority when provided; otherwise a text handle.
+  // Samples underlying pixels to adapt neutral glyph polarity or apply a fine
+  // shape-following edge shadow without any rectangular backing plate.
   async function addWatermark(canvas) {
-    if (watermarkImage) {
-      const img = await new Promise((res) =>
-        fabric.Image.fromURL(watermarkImage, (im) => res(im && im.width ? im : null), { crossOrigin: "anonymous" })
+    const loadFabricImage = (uri) =>
+      new Promise((res) =>
+        fabric.Image.fromURL(uri, (im) => res(im && im.width ? im : null), { crossOrigin: "anonymous" })
       );
+
+    if (watermarkImage) {
+      const img = await loadFabricImage(watermarkImage);
       if (img) {
         const targetW = Math.round(width * (watermarkWidth || 0.20)); // the brand's size, ~20% of the canvas width by default
-        const sc = targetW / img.width;
-        img.set({
-          // The brand's corner, or the other one when a head stands there (backend card_layout).
-          left: watermarkSide === "right" ? Math.round(width * 0.95) - targetW : Math.round(width * 0.05),
-          top: Math.round(width * 0.045),
-          scaleX: sc, scaleY: sc,
-          opacity: 0.92,
+        const targetH = img.height * (targetW / img.width);
+        // The brand's corner, or the other one when a head stands there (backend card_layout).
+        const logoLeft = watermarkSide === "right" ? Math.round(width * 0.95) - targetW : Math.round(width * 0.05);
+        const logoTop = Math.round(width * 0.045);
+        const uiScale = width / 1080;
+
+        let finalImg = img;
+        let variant = "original";
+        let shadow = makeSubtleWatermarkShadow(false, uiScale);
+        try {
+          const imgEl = typeof img.getElement === "function" ? img.getElement() : img._element;
+          const logoInfo = sampleLogoRgba(imgEl, targetW, targetH);
+          if (logoInfo && !logoInfo.empty) {
+            const bgData = sampleCanvasRect(
+              canvas, width, height,
+              logoLeft, logoTop, targetW, targetH,
+              logoInfo.sampleW, logoInfo.sampleH
+            );
+            if (bgData) {
+              const res = evaluateLogoVariants(logoInfo.data, bgData);
+              if (res) {
+                if (res.variant === "neutral-inverted") {
+                  const invUri = buildNeutralInvertedLogo(imgEl, targetW, targetH, outScale);
+                  if (invUri) {
+                    const invImg = await loadFabricImage(invUri);
+                    if (invImg) {
+                      finalImg = invImg;
+                      variant = "neutral-inverted";
+                    }
+                  }
+                }
+                shadow = res.needsEdge ? makeLogoEdgeShadow(res.edgeIsLight, uiScale) : null;
+              }
+            }
+          }
+        } catch (e) {
+          finalImg = img;
+          variant = "original";
+          shadow = makeSubtleWatermarkShadow(false, uiScale);
+        }
+
+        const scX = targetW / finalImg.width;
+        const scY = targetH / finalImg.height;
+        finalImg.set({
+          left: logoLeft,
+          top: logoTop,
+          scaleX: scX,
+          scaleY: scY,
+          opacity: 1,
           selectable: false,
-          shadow: new fabric.Shadow({ color: "rgba(0,0,0,0.4)", blur: 10, offsetX: 0, offsetY: 1 }),
+          watermarkRole: "logo",
+          watermarkVariant: variant,
+          shadow,
         });
-        canvas.add(img);
+        canvas.add(finalImg);
         canvas.renderAll();
         return;
       }
     }
-    if (watermark) {
+    const wmText = watermark ? String(watermark).trim() : "";
+    if (wmText) {
       // Textbox (not Text) so long watermark strings wrap instead of running
       // off the canvas edge. Auto-fit: shrink the font until the text wraps
       // to at most 2 lines within the box, so a short handle stays big and a
       // longer tagline (e.g. a full sentence) shrinks and wraps to 2 lines.
-      const wm = new fabric.Textbox(String(watermark).toUpperCase(), {
+      const uiScale = width / 1080;
+      const wm = new fabric.Textbox(wmText.toUpperCase(), {
         left: Math.round(width * 0.052),
         top: Math.round(width * 0.045),
         width: Math.round(width * 0.6),
@@ -281,16 +641,44 @@ window.renderTemplate = function renderTemplate(args) {
         fontWeight: "bold",
         fontSize: Math.round(width * 0.032),
         lineHeight: 1.15,
-        fill: "rgba(255,255,255,0.6)",
+        fill: WATERMARK_TEXT_LIGHT,
         charSpacing: 60,
         selectable: false,
-        shadow: new fabric.Shadow({ color: "rgba(0,0,0,0.55)", blur: 8, offsetX: 0, offsetY: 1 }),
+        watermarkRole: "text",
+        shadow: makeSubtleWatermarkShadow(false, uiScale),
       });
       wm.initDimensions();
       while (wm.textLines.length > 2 && wm.fontSize > 10) {
         wm.set("fontSize", wm.fontSize - 1);
         wm.initDimensions();
       }
+
+      try {
+        const actualW = Math.min(wm.width, Math.max(1, Math.ceil(wm.calcTextWidth())));
+        const actualH = Math.max(1, Math.ceil(wm.height));
+        const sampleW = Math.max(1, Math.min(WATERMARK_MAX_SAMPLE_DIM, actualW));
+        const sampleH = Math.max(1, Math.min(WATERMARK_MAX_SAMPLE_DIM, actualH));
+        const bgData = sampleCanvasRect(
+          canvas, width, height,
+          wm.left, wm.top, actualW, actualH,
+          sampleW, sampleH
+        );
+        if (bgData) {
+          const res = evaluateTextWatermark(wm, bgData, sampleW, sampleH, actualW);
+          if (res) {
+            wm.set("fill", res.fill);
+            wm.set(
+              "shadow",
+              res.needsEdge
+                ? makeLogoEdgeShadow(res.isDark, uiScale)
+                : makeSubtleWatermarkShadow(res.isDark, uiScale)
+            );
+          }
+        }
+      } catch (e) {
+        // Keep default light fill + subtle shadow on sampling errors.
+      }
+
       canvas.add(wm);
       canvas.renderAll();
     }
