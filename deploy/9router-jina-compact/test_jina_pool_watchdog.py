@@ -66,11 +66,24 @@ class JinaPoolWatchdogTests(unittest.TestCase):
     def tearDown(self) -> None:
         self._tmp.cleanup()
 
-    def _create_db(self, rows: list[tuple[str, str, str, int, str]]) -> None:
+    def _create_db(
+        self,
+        rows: list[tuple[str, str, str, int, str]],
+        *,
+        name_from_apikey: bool = False,
+    ) -> None:
         conn = sqlite3.connect(str(self.db_path))
         try:
             conn.executescript(SCHEMA_SQL)
             for idx, (row_id, provider, auth_type, is_active, data_json) in enumerate(rows, start=1):
+                row_name = f"conn-{idx}"
+                if name_from_apikey:
+                    try:
+                        parsed = json.loads(data_json)
+                        if isinstance(parsed, dict) and isinstance(parsed.get("apiKey"), str):
+                            row_name = parsed["apiKey"]
+                    except json.JSONDecodeError:
+                        pass
                 conn.execute(
                     """
                     INSERT INTO providerConnections
@@ -81,7 +94,7 @@ class JinaPoolWatchdogTests(unittest.TestCase):
                         row_id,
                         provider,
                         auth_type,
-                        f"conn-{idx}",
+                        row_name,
                         None,
                         idx,
                         is_active,
@@ -546,6 +559,93 @@ class JinaPoolWatchdogTests(unittest.TestCase):
         rebuilt = json.loads(self.state_path.read_text(encoding="utf-8"))
         self.assertTrue(rebuilt["armed"])
         self.assertEqual(rebuilt["last_active_count"], 1)
+
+    def test_fake_key_as_name_and_apikey_never_leaked_including_errors(self) -> None:
+        secret_active = "jina_watchdog_secret_name_key_0001"
+        secret_exhausted = "jina_watchdog_secret_name_key_0002"
+        secrets = (secret_active, secret_exhausted)
+
+        self._create_db(
+            [
+                ("id-ok", "jina-reader", "apikey", 1, make_data_json(secret_active)),
+                (
+                    "id-ex",
+                    "jina-reader",
+                    "apikey",
+                    1,
+                    make_data_json(
+                        secret_exhausted,
+                        error_code=402,
+                        last_error="InsufficientBalanceError: Account balance not enough",
+                    ),
+                ),
+            ],
+            name_from_apikey=True,
+        )
+
+        # Dry-run
+        code, out, err = self._run("--dry-run")
+        self.assertEqual(code, 0)
+        for secret in secrets:
+            self.assertNotIn(secret, out)
+            self.assertNotIn(secret, err)
+
+        # Normal run with pruning + low-pool alert
+        code, out, err = self._run(now_ts=1_700_000_000.0)
+        self.assertEqual(code, 0)
+        self.assertIn("Only 1 active API key remains", out)
+        state_text = self.state_path.read_text(encoding="utf-8")
+        for secret in secrets:
+            self.assertNotIn(secret, out)
+            self.assertNotIn(secret, err)
+            self.assertNotIn(secret, state_text)
+
+        # Invalid threshold error path
+        code, out, err = self._run("--threshold", "-1")
+        self.assertNotEqual(code, 0)
+        for secret in secrets:
+            self.assertNotIn(secret, out)
+            self.assertNotIn(secret, err)
+
+        # Unwritable state file error path
+        blocking_file = self.tmp_dir / "not-a-dir"
+        blocking_file.write_text("x", encoding="utf-8")
+        stdout_buf = io.StringIO()
+        stderr_buf = io.StringIO()
+        with contextlib.redirect_stdout(stdout_buf), contextlib.redirect_stderr(stderr_buf):
+            code = watchdog.run_watchdog(
+                [
+                    "--database",
+                    str(self.db_path),
+                    "--state",
+                    str(blocking_file / "state.json"),
+                    "--lock",
+                    str(self.lock_path),
+                    "--transaction-marker",
+                    str(self.marker_path),
+                ],
+                now_ts=1_700_000_300.0,
+            )
+        self.assertNotEqual(code, 0)
+        for secret in secrets:
+            self.assertNotIn(secret, stdout_buf.getvalue())
+            self.assertNotIn(secret, stderr_buf.getvalue())
+
+        # Corrupt DB error path
+        self.db_path.write_text("corrupt", encoding="utf-8")
+        code, out, err = self._run()
+        self.assertNotEqual(code, 0)
+        for secret in secrets:
+            self.assertNotIn(secret, out)
+            self.assertNotIn(secret, err)
+
+        # Missing DB error path
+        self.db_path.unlink()
+        code, out, err = self._run()
+        self.assertNotEqual(code, 0)
+        for secret in secrets:
+            self.assertNotIn(secret, out)
+            self.assertNotIn(secret, err)
 
 
 if __name__ == "__main__":

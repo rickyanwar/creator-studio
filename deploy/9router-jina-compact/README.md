@@ -1,16 +1,18 @@
-# 9Router 0.6.3 Compact Public Facebook Jina Patch
+# 9Router 0.6.3 Compact Jina Patch
 
-Version: `1.1.0` (`9router@0.6.3`)
+Version: `1.2.0` (`9router@0.6.3`)
 
-This bundle adds two compact Jina Reader formats to 9Router's `/api/v1/web/fetch` route (`route.js`) so Studio can fetch public Facebook post engagement and photo grid pages within a 30,000-token budget instead of returning multi-megabyte full HTML:
+This bundle adds three compact Jina Reader formats to 9Router's `/api/v1/web/fetch` route (`route.js`) so Studio can fetch public Facebook post/grid pages and Pinterest image grids within a 30,000-token budget instead of returning full HTML or unfiltered markdown:
 
 - `facebook-compact-post` — public Facebook post URL `/<owner>/posts/<numeric-photo-ID>`
 - `facebook-compact-grid` — public Facebook grid URL `/<owner>/photos`, `/profile.php?id=<digits>&sk=photos`, or `/people/<name>/<digits>/?sk=photos` (with optional `_cb` query param)
+- `pinterest-image-grid` — public Pinterest board `/<user>/<board>/` or pin search `/search/pins/?q=<query>`
 
 ## Hashes (`9router@0.6.3` `app/api/v1/web/fetch/route.js`)
 
 - **Original SHA256**: `919f7d9595f1fd89991c9df29f0e75cde33e3a6f2466802ad88b1ceb0cc22e00`
-- **Patched SHA256 (default adjacent helper mode)**: `b124d26e2d5d4138a0ede2f426df5b53de6a4013a19ca20e607b8b3308f5237e`
+- **Patched SHA256 (`1.2.0`, default adjacent helper mode)**: `47708892078518d954a28144994456e05f23fcfad6360f6ee66e6cba424cf51d`
+- **Previous Patched SHA256 (`1.1.0`, auto-upgraded by `1.2.0`)**: `b124d26e2d5d4138a0ede2f426df5b53de6a4013a19ca20e607b8b3308f5237e`
 
 ## Files
 
@@ -23,19 +25,26 @@ This bundle adds two compact Jina Reader formats to 9Router's `/api/v1/web/fetch
 ## How the Patch Works
 
 1. **Module `16514` `j()` (format, URL gate & credential proxy forwarding)**:
-   - When `provider === "jina-reader"` and `format` is `"facebook-compact-post"` or `"facebook-compact-grid"`, `j()` bypasses ONLY Jina's `providerConfig.formats` whitelist, validates the Facebook URL immediately via `validateCompactTarget(url, format)`, and passes `credentials?.providerSpecificData` into `m()`. Invalid URLs fail with HTTP `400` before `m()` or any Jina request runs.
+   - When `provider === "jina-reader"` and `format` is `"facebook-compact-post"`, `"facebook-compact-grid"`, or `"pinterest-image-grid"`, `j()` bypasses ONLY Jina's `providerConfig.formats` whitelist, validates the target URL immediately via `validateCompactTarget(url, format)`, and passes `credentials?.providerSpecificData` into `m()`. Invalid URLs fail with HTTP `400` before `m()` or any Jina request runs.
    - All other formats (`markdown`, `html`, `text`, unknown formats) and all other providers (`firecrawl`, `tavily`, `exa`, `ollama`, `tinyfish`) run the exact original whitelist check and handler unchanged.
 2. **Module `16514` `m()` (Jina handler + relay transport)**:
    - In compact mode, `m()` calls `buildCompactJinaRequest({ url, format, apiKey })`, validates the selected account's `providerSpecificData` via `resolveCompactProxyConfig` (failing closed with `502` if a `proxyPoolId` / `strictProxy` is configured without a resolved `vercelRelayUrl` or proxy URL), and dispatches through chunk `9609` module `39609`'s existing `proxyAwareFetch(url, options, proxyConfig)` with the 45s `AbortController` timeout and Latin-1 header sanitization. 9Router's `proxyAwareFetch` adds `x-relay-target` / `x-relay-path` when `vercelRelayUrl` is set.
    - Preserves upstream HTTP `402` / non-2xx status and in-body Jina JSON error envelope codes (`402`, `429`, `5xx`, etc.) with safe redacted messages (for `402`, ensuring both `InsufficientBalanceError` and `Account balance not enough` appear within the first 200 characters whenever both are present in the upstream response, without inventing balance errors).
-   - Rejects malformed JSON, missing/invalid/duplicate markers, missing/invalid `usage.tokens`, over-budget `tokens > 30000`, or invalid compact payloads with request-scoped HTTP `422` (`"Compact Facebook response unusable"`, no fallback-rule trigger words, no account cycling across keys). On valid `0..30000` usage with an explicit compact error marker (`{"error":"..."}`), preserves the small marker and real `usage.tokens` as HTTP `200` so Studio's decoder fails closed without cycling keys. Never auto-retries with full HTML.
+   - Rejects malformed JSON, missing/invalid/duplicate markers, missing/invalid `usage.tokens`, over-budget `tokens > 30000`, or invalid compact payloads with request-scoped HTTP `422` (`"Compact Facebook response unusable"` or `"Compact Pinterest response unusable"`, no fallback-rule trigger words, no account cycling across keys). On valid `0..30000` usage with an explicit Facebook compact error marker (`{"error":"..."}`), preserves the small marker and real `usage.tokens` as HTTP `200` so Studio's decoder fails closed without cycling keys. Never auto-retries with full HTML.
    - Ordinary formats (`markdown`, `html`, etc.) continue calling `f(...)` (`globalThis.fetch`) with zero header/body/response changes.
 3. **Module `86139` `r()` (routing & account rotation)**:
    - Completely untouched. Account selection, token refresh, lock handling, and HTTP `402` account fallback rotation across all available Jina accounts behave identically to unpatched `9router@0.6.3`.
 
 ## Rollout Order
 
-Deploy and verify the 9Router patch **before** enabling compact formats in Studio (and **before** activating new Jina keys). On an unpatched `9router@0.6.3` instance where `AI_PROVIDERS["jina-reader"].fetchConfig.formats` is `["markdown", "html", "text"]`, `j()` rejects `facebook-compact-post` and `facebook-compact-grid` with HTTP `400` before calling `m()`, preventing accidental full-HTML requests.
+Deploy and verify the 9Router patch **before** enabling compact formats in Studio (and **before** activating new Jina keys). On an unpatched `9router@0.6.3` instance where `AI_PROVIDERS["jina-reader"].fetchConfig.formats` is `["markdown", "html", "text"]`, `j()` rejects `facebook-compact-post`, `facebook-compact-grid`, and `pinterest-image-grid` with HTTP `400` before calling `m()`, preventing accidental full-HTML requests.
+
+## Pinterest image grid
+
+- **Format name**: `pinterest-image-grid` (added to `COMPACT_FORMATS` in `compact_jina.cjs` and dispatched by `patch_router.py` `1.2.0`).
+- **Measured numbers (live, 2026-12-21)**: plain markdown on a Pinterest board or pin search uses `1,571–1,843` tokens (~16 s); sending `X-Respond-With: markdown` with `X-Target-Selector: img[src*='pinimg.com']` (and no `injectPageScript`, which would add a flat 4,000 tokens) returns the exact same images in `972–1,188` tokens (~4 s). Empty pages return HTTP `422` (`AssertionFailureError: No content available ... with target selector img[src*='pinimg.com']`).
+- **Rotation and relays**: `402` account fallback rotation and per-account `proxyAwareFetch` relays/proxies work identically to the Facebook compact formats.
+- **Deployment and rollout**: `route.js` requires `patch_router.py` `1.2.0` (which adds `"pinterest-image-grid"` to `j()` and `m()`). Running the same apply command (`--in-place --backup "$BACKUP_DIR/route.js.orig" --copy-helpers --json`) automatically upgrades an existing `1.1.0` `route.js` (`b124d26e...`) to `1.2.0` (`"upgraded_from": "1.1.0"`), stores the rebuilt original `0.6.3` `route.js` in `--backup` so `--rollback` continues to work, and copies the updated `compact_jina.cjs` helper. Restart 9Router, and roll out **9Router first, then Studio** (an unpatched or `1.1.0` router returns HTTP `400`, allowing Studio to fall back to plain markdown).
 
 ## Operations Examples
 
@@ -118,7 +127,9 @@ Standardized runtime locations:
 - Runtime compact bundle directory: `/opt/9router-local-fixes/jina-compact/` (`patch_router.py`, `compact_jina.cjs`, `compact_reader.js`, `patch_autoupdater.py`, `replace_jina_keys.py`)
 - Watchdog script path: `/root/.hermes/scripts/jina_pool_watchdog.py`
 
-`replace_jina_keys.py` selects only active, healthy `vercel`/`cloudflare` pools (`isActive = 1`, `testStatus = 'active'`, non-empty `proxyUrl`) when staging inactive `jina-reader` keys prior to post-deploy `--activate`.
+- `replace_jina_keys.py` prefers active `cloudflare` proxy pools (`isActive = 1`, `testStatus` in `active`/`unknown`/`NULL`, usable HTTPS `proxyUrl`) and spreads keys round-robin across them; it falls back to `vercel` pools (`isActive = 1`, `testStatus = 'active'`, usable HTTPS `proxyUrl`) only when no usable Cloudflare pool exists. Staged `providerConnections.name` is set to the full API key (treat `name` as a secret; never print, log, or include it in alerts).
+- `probe_jina_keys.py` probes active non-`active`/non-402 `jina-reader` keys through their assigned HTTPS relays (`isActive = 1`, `testStatus` in `active`/`unknown`/`NULL`) against `https://www.iana.org/help/example-domains` with `User-Agent: node` and verifies `"Example Domains"` within the 5000-token budget.
+- `jina_pool_watchdog.py` outputs aggregate counts only (never connection names, keys, or raw IDs).
 
 Register the Hermes pool watchdog cron (every 5 minutes, using the same dual alert targets configured for `agy-gateway-account-alert`, without phone IDs or secrets in docs):
 

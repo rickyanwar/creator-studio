@@ -5,7 +5,12 @@ const path = require("node:path");
 
 const COMPACT_POST_FORMAT = "facebook-compact-post";
 const COMPACT_GRID_FORMAT = "facebook-compact-grid";
-const COMPACT_FORMATS = new Set([COMPACT_POST_FORMAT, COMPACT_GRID_FORMAT]);
+const PINTEREST_GRID_FORMAT = "pinterest-image-grid";
+const COMPACT_FORMATS = new Set([
+  COMPACT_POST_FORMAT,
+  COMPACT_GRID_FORMAT,
+  PINTEREST_GRID_FORMAT,
+]);
 
 const JINA_UPSTREAM_URL = "https://r.jina.ai/";
 const TOKEN_BUDGET = 30000;
@@ -14,7 +19,10 @@ const TRANSPORT_TIMEOUT_MS = 45000;
 const MAX_COMPACT_HTML_CHARS = 512 * 1024;
 const OUTPUT_ELEMENT_ID = "studio-compact-reader-result";
 const TARGET_SELECTOR = `#${OUTPUT_ELEMENT_ID}`;
+const PINTEREST_TARGET_SELECTOR = "img[src*='pinimg.com']";
 const SAFE_UNUSABLE_MESSAGE = "Compact Facebook response unusable";
+const SAFE_PINTEREST_UNUSABLE_MESSAGE = "Compact Pinterest response unusable";
+const PINTEREST_URL_ERROR = "Compact Pinterest URL must be a board or a pin search";
 const BALANCE_ERROR_NAME = "InsufficientBalanceError";
 const BALANCE_ERROR_PHRASE = "Account balance not enough";
 
@@ -52,6 +60,15 @@ const RESERVED_FB_SEGMENTS = new Set([
 const OWNER_RE = /^[A-Za-z0-9.]+$/;
 const DIGITS_RE = /^[0-9]+$/;
 const CB_RE = /^[A-Za-z0-9_-]{1,64}$/;
+const RESERVED_PINTEREST_SEGMENTS = new Set([
+  "pin",
+  "search",
+  "ideas",
+  "today",
+  "login",
+  "settings",
+]);
+const PINTEREST_MD_IMAGE_RE = /!\[[^\]]*\]\(https:\/\/i\.pinimg\.com\/[^)\s]+\)/;
 const READER_SCRIPT_PATH = path.join(__dirname, "compact_reader.js");
 
 let cachedReaderTemplate = null;
@@ -104,9 +121,99 @@ function validateAllowedQuery(searchParams, requiredEntries, optionalKeys) {
   return true;
 }
 
+function isPinterestHost(host) {
+  if (typeof host !== "string" || !host) return false;
+  const lowered = host.toLowerCase();
+  return lowered === "pinterest.com" || lowered.endsWith(".pinterest.com");
+}
+
+function validatePinterestTarget(rawUrl) {
+  if (typeof rawUrl !== "string" || !rawUrl || /[\s\x00-\x1f\x7f]/.test(rawUrl)) {
+    return { ok: false, error: PINTEREST_URL_ERROR };
+  }
+  const authMatch = rawUrl.match(/^https:\/\/([^/?#]+)(?:[/?#]|$)/i);
+  if (
+    !authMatch ||
+    authMatch[1].includes("@") ||
+    authMatch[1].includes(":") ||
+    !isPinterestHost(authMatch[1])
+  ) {
+    return { ok: false, error: PINTEREST_URL_ERROR };
+  }
+
+  let parsed;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    return { ok: false, error: PINTEREST_URL_ERROR };
+  }
+
+  if (
+    parsed.protocol !== "https:" ||
+    parsed.username ||
+    parsed.password ||
+    parsed.port ||
+    parsed.hash ||
+    rawUrl.includes("#") ||
+    !isPinterestHost(parsed.hostname)
+  ) {
+    return { ok: false, error: PINTEREST_URL_ERROR };
+  }
+
+  const rawPath = rawUrl.slice(8 + authMatch[1].length).split(/[?#]/, 1)[0];
+  if (rawPath.includes("//") || rawPath.includes("\\")) {
+    return { ok: false, error: PINTEREST_URL_ERROR };
+  }
+
+  for (const seg of rawPath.split("/")) {
+    if (!seg) continue;
+    if (seg === "." || seg === "..") {
+      return { ok: false, error: PINTEREST_URL_ERROR };
+    }
+    let decoded = "";
+    try {
+      decoded = decodeURIComponent(seg);
+    } catch {
+      return { ok: false, error: PINTEREST_URL_ERROR };
+    }
+    if (
+      decoded === "." ||
+      decoded === ".." ||
+      decoded.includes("/") ||
+      decoded.includes("\\") ||
+      /[\x00-\x1f\x7f]/.test(decoded)
+    ) {
+      return { ok: false, error: PINTEREST_URL_ERROR };
+    }
+  }
+
+  const parts = parsed.pathname.split("/").filter(Boolean);
+  if (parts.length === 2 && parts[0] === "search" && parts[1] === "pins") {
+    const entries = [...parsed.searchParams.entries()];
+    if (entries.length !== 1 || entries[0][0] !== "q" || !entries[0][1].trim()) {
+      return { ok: false, error: PINTEREST_URL_ERROR };
+    }
+    return { ok: true, mode: "pinterest-grid", photoId: "", url: rawUrl };
+  }
+
+  if (rawUrl.includes("?") || parsed.search || parts.length !== 2) {
+    return { ok: false, error: PINTEREST_URL_ERROR };
+  }
+
+  const firstLower = parts[0].toLowerCase();
+  const firstDecodedLower = decodeURIComponent(parts[0]).toLowerCase();
+  if (RESERVED_PINTEREST_SEGMENTS.has(firstLower) || RESERVED_PINTEREST_SEGMENTS.has(firstDecodedLower)) {
+    return { ok: false, error: PINTEREST_URL_ERROR };
+  }
+  return { ok: true, mode: "pinterest-grid", photoId: "", url: rawUrl };
+}
+
 function validateCompactTarget(rawUrl, format) {
   if (!isCompactFormat(format)) {
     return { ok: false, error: `Unsupported compact format: ${String(format || "")}` };
+  }
+  if (format === PINTEREST_GRID_FORMAT) {
+    return validatePinterestTarget(rawUrl);
   }
   if (typeof rawUrl !== "string" || !rawUrl || /[\s\x00-\x1f\x7f]/.test(rawUrl)) {
     return { ok: false, error: "Invalid Facebook URL for compact reader" };
@@ -205,19 +312,25 @@ function buildCompactJinaRequest({ url, format, apiKey }) {
   if (!target.ok) {
     return { ok: false, error: target.error };
   }
-  const script = buildInjectedScript({ mode: target.mode, photoId: target.photoId });
   const key = typeof apiKey === "string" ? apiKey.trim() : "";
+  const isPinterest = format === PINTEREST_GRID_FORMAT;
   const headers = {
     "Content-Type": "application/json",
     Accept: "application/json",
-    "X-Respond-With": "html",
-    "X-Target-Selector": TARGET_SELECTOR,
+    "X-Respond-With": isPinterest ? "markdown" : "html",
+    "X-Target-Selector": isPinterest ? PINTEREST_TARGET_SELECTOR : TARGET_SELECTOR,
     "X-Token-Budget": String(TOKEN_BUDGET),
     "X-Timeout": String(JINA_TIMEOUT_SECONDS),
   };
   if (key) {
     headers.Authorization = `Bearer ${key}`;
   }
+  const bodyObj = isPinterest
+    ? { url: target.url }
+    : {
+        url: target.url,
+        injectPageScript: [buildInjectedScript({ mode: target.mode, photoId: target.photoId })],
+      };
   return {
     ok: true,
     upstreamUrl: JINA_UPSTREAM_URL,
@@ -227,10 +340,7 @@ function buildCompactJinaRequest({ url, format, apiKey }) {
     fetchOptions: {
       method: "POST",
       headers,
-      body: JSON.stringify({
-        url: target.url,
-        injectPageScript: [script],
-      }),
+      body: JSON.stringify(bodyObj),
     },
   };
 }
@@ -543,18 +653,20 @@ function parseCompactJinaResponse({ rawText, format, apiKey }) {
   if (!isCompactFormat(format)) {
     return { ok: false, status: 400, error: "Unsupported compact format" };
   }
+  const unusableMessage =
+    format === PINTEREST_GRID_FORMAT ? SAFE_PINTEREST_UNUSABLE_MESSAGE : SAFE_UNUSABLE_MESSAGE;
   if (typeof rawText !== "string" || !rawText.trim()) {
-    return { ok: false, status: 422, error: SAFE_UNUSABLE_MESSAGE };
+    return { ok: false, status: 422, error: unusableMessage };
   }
 
   let envelope;
   try {
     envelope = JSON.parse(rawText);
   } catch {
-    return { ok: false, status: 422, error: SAFE_UNUSABLE_MESSAGE };
+    return { ok: false, status: 422, error: unusableMessage };
   }
   if (!isPlainObject(envelope)) {
-    return { ok: false, status: 422, error: SAFE_UNUSABLE_MESSAGE };
+    return { ok: false, status: 422, error: unusableMessage };
   }
   if (typeof envelope.code === "number") {
     if (envelope.code >= 400) {
@@ -565,7 +677,7 @@ function parseCompactJinaResponse({ rawText, format, apiKey }) {
             ? envelope.status
             : null;
       if (errStatus === null) {
-        return { ok: false, status: 422, error: SAFE_UNUSABLE_MESSAGE };
+        return { ok: false, status: 422, error: unusableMessage };
       }
       return {
         ok: false,
@@ -574,21 +686,39 @@ function parseCompactJinaResponse({ rawText, format, apiKey }) {
       };
     }
     if (envelope.code < 200 || envelope.code >= 300) {
-      return { ok: false, status: 422, error: SAFE_UNUSABLE_MESSAGE };
+      return { ok: false, status: 422, error: unusableMessage };
     }
   }
 
   const tokens = extractUsageTokens(envelope);
   if (typeof tokens !== "number" || !Number.isInteger(tokens) || tokens < 0) {
-    return { ok: false, status: 422, error: SAFE_UNUSABLE_MESSAGE };
+    return { ok: false, status: 422, error: unusableMessage };
   }
   if (tokens > TOKEN_BUDGET) {
-    return { ok: false, status: 422, error: SAFE_UNUSABLE_MESSAGE };
+    return { ok: false, status: 422, error: unusableMessage };
   }
 
   const dataObj = isPlainObject(envelope.data) ? envelope.data : null;
   if (!dataObj) {
-    return { ok: false, status: 422, error: SAFE_UNUSABLE_MESSAGE };
+    return { ok: false, status: 422, error: unusableMessage };
+  }
+
+  if (format === PINTEREST_GRID_FORMAT) {
+    const content = typeof dataObj.content === "string" ? dataObj.content : "";
+    if (
+      !content ||
+      content.length > MAX_COMPACT_HTML_CHARS ||
+      !PINTEREST_MD_IMAGE_RE.test(content)
+    ) {
+      return { ok: false, status: 422, error: SAFE_PINTEREST_UNUSABLE_MESSAGE };
+    }
+    const title = typeof dataObj.title === "string" && dataObj.title.trim() ? dataObj.title.trim() : null;
+    return {
+      ok: true,
+      tokens,
+      title,
+      html: content,
+    };
   }
 
   const rawHtml =
@@ -649,6 +779,7 @@ function parseCompactJinaResponse({ rawText, format, apiKey }) {
 module.exports = {
   COMPACT_POST_FORMAT,
   COMPACT_GRID_FORMAT,
+  PINTEREST_GRID_FORMAT,
   COMPACT_FORMATS,
   JINA_UPSTREAM_URL,
   TOKEN_BUDGET,
@@ -656,7 +787,9 @@ module.exports = {
   TRANSPORT_TIMEOUT_MS,
   OUTPUT_ELEMENT_ID,
   TARGET_SELECTOR,
+  PINTEREST_TARGET_SELECTOR,
   SAFE_UNUSABLE_MESSAGE,
+  SAFE_PINTEREST_UNUSABLE_MESSAGE,
   isCompactFormat,
   validateCompactTarget,
   buildInjectedScript,

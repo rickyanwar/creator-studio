@@ -92,6 +92,7 @@ def _topup_queue(db, fanpage) -> int:
     vision verification into a pending idea. Returns how many were added."""
     from sqlalchemy import func
     from app.models.pinterest_content_ideas import PinterestContentIdea
+    from app.services.image_downloader import _dedup_key
     from app.services.pinterest_source import collect_new_candidates, build_idea_from_candidate
 
     pending_count = (
@@ -105,9 +106,10 @@ def _topup_queue(db, fanpage) -> int:
     mode = (fanpage.pinterest_source_mode or "both").lower()
     created = 0
     attempts = 0
+    attempted: set[str] = set()
     while created < 1 and attempts < 3:
         try:
-            candidates = collect_new_candidates(db, fanpage, mode, limit=_TOPUP_BATCH)
+            candidates = collect_new_candidates(db, fanpage, mode, limit=_TOPUP_BATCH, attempted=attempted)
         except Exception as exc:
             logger.error("Pinterest: candidate collection failed for fanpage %d: %s", fanpage.id, exc)
             break
@@ -116,6 +118,7 @@ def _topup_queue(db, fanpage) -> int:
             break
 
         for candidate, source_type, _source_ref in candidates:
+            attempted.add(_dedup_key(candidate.image_url))
             try:
                 if build_idea_from_candidate(db, fanpage, candidate, source_type):
                     created += 1

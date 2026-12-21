@@ -594,6 +594,7 @@ def _9router_fetch_markdown(
 
 
 _COMPACT_TOKEN_LIMIT = 30_000
+PINTEREST_GRID_FORMAT = "pinterest-image-grid"
 
 
 def _9router_fetch(
@@ -656,7 +657,7 @@ def _9router_fetch(
             logger.warning("Web fetch: provider %s returned HTTP 402; retry in %d min",
                            fetch_provider, WEB_FETCH_BALANCE_PAUSE_SECONDS // 60)
             raise WebFetchBalanceUnavailable(f"HTTP 402 Payment Required: {fetch_provider} balance unavailable")
-        is_compact = response_format in COMPACT_FORMATS
+        is_compact = response_format in COMPACT_FORMATS or response_format == PINTEREST_GRID_FORMAT
         if is_compact:
             unavailable_code = _compact_unavailable_code(resp)
             if unavailable_code is not None:
@@ -1257,15 +1258,128 @@ def validate_and_store_upload(file_bytes: bytes, dest_dir: str | Path, min_size:
 # absent one (fall through to vision-identify).
 
 _PIN_IMG_RE = re.compile(r"!\[[^\]]*\]\((https://i\.pinimg\.com/[^)\s]+)\)")
+_PIN_AVATAR_SIZE_SEG_RE = re.compile(r"^\d+x\d+(?:_RS)?$")
 _PROFILE_BOARD_RE = re.compile(r"##[^\]]*\bPins\b[^\]]*\]\((https://[^)\s]+pinterest\.com/[^)\s]+)\)")
 _PIN_URL_RE = re.compile(r"pinterest\.com/pin/\d+/?")
 _PROFILE_URL_RE = re.compile(r"pinterest\.com/[^/]+/?$")
+
+_PINTEREST_CACHE_VERSION = "v1"
+_PINTEREST_CACHE_PREFIX = "pinterest:parsed"
+_PINTEREST_MAX_CACHED_CANDIDATES = 100
+_PINTEREST_CURATED_POSITIVE_TTL_SECONDS = 24 * 60 * 60
+_PINTEREST_SEARCH_POSITIVE_TTL_SECONDS = 6 * 60 * 60
+_PINTEREST_EMPTY_TTL_SECONDS = 15 * 60
+_PINTEREST_CACHE_MISS = object()
+
+_PINTEREST_BOT_CHALLENGE_MARKERS = (
+    "performing security verification",
+    "title: just a moment",
+    "just a moment...",
+    "checking your browser",
+    "verify you are human",
+    "verify you're human",
+    "verify you're not a robot",
+    "attention required! | cloudflare",
+    "enable javascript and cookies to continue",
+    "captcha-delivery.com",
+    "access denied",
+)
 
 
 @dataclass
 class PinCandidate:
     image_url: str
     description: str | None = None
+
+
+def _pinterest_cache_key(kind: str, url: str) -> str:
+    digest = hashlib.sha256(f"{_PINTEREST_CACHE_VERSION}:{kind}:{url}".encode("utf-8")).hexdigest()
+    return f"{_PINTEREST_CACHE_PREFIX}:{_PINTEREST_CACHE_VERSION}:{kind}:{digest}"
+
+
+def _looks_like_pinterest_bot_challenge(text: str) -> bool:
+    if _is_bot_check_page(text):
+        return True
+    if not isinstance(text, str) or not text.strip() or len(text) >= 5000:
+        return False
+    lower = text.lower()
+    return any(marker in lower for marker in _PINTEREST_BOT_CHALLENGE_MARKERS)
+
+
+def _pinterest_cache_get(kind: str, url: str):
+    """Return parsed JSON cache dict or _PINTEREST_CACHE_MISS on miss/Redis/JSON failure."""
+    r = _redis()
+    if r is None:
+        return _PINTEREST_CACHE_MISS
+    try:
+        raw = r.get(_pinterest_cache_key(kind, url))
+    except Exception as exc:
+        logger.debug("Pinterest: Redis cache read failed (%s): %s", kind, exc)
+        return _PINTEREST_CACHE_MISS
+    if raw is None:
+        return _PINTEREST_CACHE_MISS
+    try:
+        data = json.loads(raw)
+    except Exception as exc:
+        logger.debug("Pinterest: corrupt cache JSON (%s): %s", kind, exc)
+        return _PINTEREST_CACHE_MISS
+    return data if isinstance(data, dict) else _PINTEREST_CACHE_MISS
+
+
+def _pinterest_cache_set(kind: str, url: str, payload: dict, ttl_seconds: int) -> None:
+    r = _redis()
+    if r is None:
+        return
+    try:
+        r.set(_pinterest_cache_key(kind, url), json.dumps(payload), ex=ttl_seconds)
+    except Exception as exc:
+        logger.debug("Pinterest: Redis cache write failed (%s): %s", kind, exc)
+
+
+def _decode_cached_boards(data: object) -> list[str] | None:
+    if not isinstance(data, dict):
+        return None
+    boards = data.get("boards")
+    if not isinstance(boards, list) or not all(isinstance(b, str) and b for b in boards):
+        return None
+    return list(boards)
+
+
+def _decode_cached_pins(data: object) -> list[PinCandidate] | None:
+    if not isinstance(data, dict):
+        return None
+    pins = data.get("pins")
+    if not isinstance(pins, list):
+        return None
+    out: list[PinCandidate] = []
+    for item in pins:
+        if not isinstance(item, dict):
+            return None
+        image_url = item.get("image_url")
+        description = item.get("description")
+        if not isinstance(image_url, str) or not image_url:
+            return None
+        if description is not None and not isinstance(description, str):
+            return None
+        out.append(PinCandidate(image_url=image_url, description=description))
+    return out
+
+
+def _decode_cached_pin(data: object) -> tuple[bool, PinCandidate | None]:
+    if not isinstance(data, dict) or "pin" not in data:
+        return False, None
+    pin = data["pin"]
+    if pin is None:
+        return True, None
+    if not isinstance(pin, dict):
+        return False, None
+    image_url = pin.get("image_url")
+    description = pin.get("description")
+    if not isinstance(image_url, str) or not image_url:
+        return False, None
+    if description is not None and not isinstance(description, str):
+        return False, None
+    return True, PinCandidate(image_url=image_url, description=description)
 
 
 def _upgrade_pin_image_url(url: str) -> str:
@@ -1289,32 +1403,132 @@ def classify_pinterest_url(url: str) -> str:
 
 def fetch_profile_boards(url: str) -> list[str]:
     """Fetch a Pinterest profile page and return every board URL it lists."""
+    cached = _pinterest_cache_get("profile", url)
+    if cached is not _PINTEREST_CACHE_MISS:
+        boards = _decode_cached_boards(cached)
+        if boards is not None:
+            return boards
+
     markdown = _9router_fetch_markdown(url, context="pinterest_profile")
-    return list(dict.fromkeys(m.group(1) for m in _PROFILE_BOARD_RE.finditer(markdown)))
+    if not markdown or not markdown.strip():
+        return []
+    boards = list(dict.fromkeys(m.group(1) for m in _PROFILE_BOARD_RE.finditer(markdown)))
+    if not boards and _looks_like_pinterest_bot_challenge(markdown):
+        return []
+    ttl = _PINTEREST_CURATED_POSITIVE_TTL_SECONDS if boards else _PINTEREST_EMPTY_TTL_SECONDS
+    _pinterest_cache_set("profile", url, {"boards": boards}, ttl)
+    return boards
 
 
-def fetch_board_pins(url: str, limit: int = 10) -> list[PinCandidate]:
-    """Fetch a Pinterest board (or search-results) page and return its pin
-    thumbnails. Grid pages never carry real per-pin descriptions (confirmed
-    live) — every candidate comes back with description=None."""
-    markdown = _9router_fetch_markdown(url, context="pinterest_board")
+def _is_pinterest_avatar_url(url: str) -> bool:
+    """Return True for square Pinterest avatar/profile-icon thumbnails (e.g. 75x75_RS)."""
+    path = urlparse(url).path
+    return any(_PIN_AVATAR_SIZE_SEG_RE.match(seg) for seg in path.split("/") if seg)
+
+
+def _parse_pinterest_grid_pins(markdown: str) -> list[PinCandidate]:
     seen: set[str] = set()
-    out: list[PinCandidate] = []
+    all_pins: list[PinCandidate] = []
     for m in _PIN_IMG_RE.finditer(markdown):
-        img_url = _upgrade_pin_image_url(m.group(1))
+        raw_url = m.group(1)
+        if _is_pinterest_avatar_url(raw_url):
+            continue
+        img_url = _upgrade_pin_image_url(raw_url)
         key = _dedup_key(img_url)
         if key in seen:
             continue
         seen.add(key)
-        out.append(PinCandidate(image_url=img_url))
-        if len(out) >= limit:
+        all_pins.append(PinCandidate(image_url=img_url))
+        if len(all_pins) >= _PINTEREST_MAX_CACHED_CANDIDATES:
             break
-    return out
+    return all_pins
+
+
+def _fetch_pinterest_grid_compact(url: str) -> str:
+    return _9router_fetch(
+        url,
+        context="pinterest_board",
+        response_format=PINTEREST_GRID_FORMAT,
+        provider="jina-reader",
+    )
+
+
+def _fetch_pinterest_grid_pins(
+    url: str,
+    limit: int,
+    *,
+    kind: str,
+    positive_ttl: int,
+) -> list[PinCandidate]:
+    """Fetch and cache up to 100 unique parsed pins for a board or search grid."""
+    if limit <= 0:
+        return []
+
+    cached = _pinterest_cache_get(kind, url)
+    if cached is not _PINTEREST_CACHE_MISS:
+        pins = _decode_cached_pins(cached)
+        if pins is not None:
+            return pins[:limit]
+
+    all_pins: list[PinCandidate] = []
+    use_plain_fallback = False
+
+    if get_settings().gallery_fetch_provider == "jina-reader":
+        try:
+            compact_md = _fetch_pinterest_grid_compact(url)
+        except WebFetchUnavailable as exc:
+            if "web_fetch_unsupported_format" not in str(exc):
+                raise
+            use_plain_fallback = True
+        except httpx.HTTPStatusError as exc:
+            if getattr(exc.response, "status_code", None) not in (400, 422):
+                raise
+            use_plain_fallback = True
+        else:
+            all_pins = _parse_pinterest_grid_pins(compact_md)
+            if not all_pins:
+                use_plain_fallback = True
+    else:
+        use_plain_fallback = True
+
+    if use_plain_fallback:
+        markdown = _9router_fetch_markdown(url, context="pinterest_board")
+        if not markdown or not markdown.strip():
+            return []
+        all_pins = _parse_pinterest_grid_pins(markdown)
+        if not all_pins and _looks_like_pinterest_bot_challenge(markdown):
+            return []
+
+    ttl = positive_ttl if all_pins else _PINTEREST_EMPTY_TTL_SECONDS
+    _pinterest_cache_set(
+        kind,
+        url,
+        {"pins": [{"image_url": p.image_url, "description": p.description} for p in all_pins]},
+        ttl,
+    )
+    return all_pins[:limit]
+
+
+def fetch_board_pins(url: str, limit: int = 10) -> list[PinCandidate]:
+    """Fetch a Pinterest board page and return its pin thumbnails. Grid pages
+    never carry real per-pin descriptions (confirmed live) — every candidate
+    comes back with description=None."""
+    return _fetch_pinterest_grid_pins(
+        url,
+        limit,
+        kind="board",
+        positive_ttl=_PINTEREST_CURATED_POSITIVE_TTL_SECONDS,
+    )
 
 
 def search_pinterest_candidates(search_url: str, limit: int = 10) -> list[PinCandidate]:
-    """AI-keyword path: same grid shape as a board, just a search-results URL."""
-    return fetch_board_pins(search_url, limit=limit)
+    """AI-keyword path: same grid shape as a board, with a shorter search cache TTL."""
+    return _fetch_pinterest_grid_pins(
+        search_url,
+        limit,
+        kind="search",
+        positive_ttl=_PINTEREST_SEARCH_POSITIVE_TTL_SECONDS,
+    )
 
 
 def fetch_pin(url: str) -> PinCandidate | None:
@@ -1322,9 +1536,19 @@ def fetch_pin(url: str) -> PinCandidate | None:
     plus a description IF the page markdown carries a plausible plain-text
     caption line (not a nav/boilerplate string, not a link/image/heading) —
     best-effort, see module note above. None if no image was found at all."""
+    cached = _pinterest_cache_get("pin", url)
+    if cached is not _PINTEREST_CACHE_MISS:
+        valid, pin = _decode_cached_pin(cached)
+        if valid:
+            return pin
+
     markdown = _9router_fetch_markdown(url, context="pinterest_pin")
+    if not markdown or not markdown.strip():
+        return None
     m = _PIN_IMG_RE.search(markdown)
     if not m:
+        if not _looks_like_pinterest_bot_challenge(markdown):
+            _pinterest_cache_set("pin", url, {"pin": None}, _PINTEREST_EMPTY_TTL_SECONDS)
         return None
     image_url = _upgrade_pin_image_url(m.group(1))
 
@@ -1341,4 +1565,11 @@ def fetch_pin(url: str) -> PinCandidate | None:
         description = text
         break
 
-    return PinCandidate(image_url=image_url, description=description)
+    pin = PinCandidate(image_url=image_url, description=description)
+    _pinterest_cache_set(
+        "pin",
+        url,
+        {"pin": {"image_url": pin.image_url, "description": pin.description}},
+        _PINTEREST_CURATED_POSITIVE_TTL_SECONDS,
+    )
+    return pin

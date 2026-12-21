@@ -60,6 +60,7 @@ def _contact_sheet(photo: Image.Image) -> bytes:
 
 def upright_turn(image_bytes: bytes) -> int | None:
     """Degrees counter-clockwise (0, 90, 180, 270) that make the photo upright; None when nobody can tell."""
+    from app.services import ai_doubt
     from app.services.design_images import _vision_chat, _vision_datauri
 
     try:
@@ -71,9 +72,13 @@ def upright_turn(image_bytes: bytes) -> int | None:
         ]
         raw = _vision_chat(content, max_tokens=400, context="photo_orientation")
         match = re.search(r"\{.*\}", raw or "", re.DOTALL)
-        answer = json.loads(match.group(0)) if match else {}
+        if not match:
+            ai_doubt.note_failure()
+            return None
+        answer = json.loads(match.group(0))
         return _PANELS.get(answer.get("upright"))
     except Exception as exc:
+        ai_doubt.note_failure()
         logger.warning("Photo orientation check failed: %s", exc)
         return None
 

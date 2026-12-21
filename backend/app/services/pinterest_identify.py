@@ -103,6 +103,7 @@ def claim_texts(claim: dict) -> tuple[str, str]:
 
 def identify_twice(image_bytes: bytes, niche: str, pin_text: str = "", fanpage_id: int | None = None) -> dict | None:
     """The claim two models support, or None: an unsure photo is skipped, never guessed."""
+    from app.services import ai_doubt
     from app.services.chatgpt_chain import answers
     from app.services.design_images import _vision_datauri
 
@@ -119,6 +120,7 @@ def identify_twice(image_bytes: bytes, niche: str, pin_text: str = "", fanpage_i
         if len(opinions) == 2:
             break
     if len(opinions) < 2:
+        ai_doubt.note_failure()
         return None
     claim = agreed_claim(opinions[0][1], opinions[1][1])
     logger.info("Pinterest identification: %s | used=%s", opinions, claim)

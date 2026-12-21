@@ -1367,3 +1367,373 @@ test("real route.js fixture vs patched route.js end-to-end (formats, proxyAwareF
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test("compact_jina.cjs exports pinterest-image-grid and validates board and pin search URLs strictly", () => {
+  assert.equal(compactJina.PINTEREST_GRID_FORMAT, "pinterest-image-grid");
+  assert.equal(compactJina.COMPACT_FORMATS.has("pinterest-image-grid"), true);
+  assert.equal(compactJina.isCompactFormat("pinterest-image-grid"), true);
+  assert.equal(compactJina.isCompactFormat("facebook-compact-post"), true);
+  assert.equal(compactJina.isCompactFormat("facebook-compact-grid"), true);
+
+  const validPinterestUrls = [
+    "https://www.pinterest.com/f1fan/f1-cars/",
+    "https://pinterest.com/f1fan/f1-cars",
+    "https://id.pinterest.com/motogp_official/bike-photos/",
+    "https://br.pinterest.com/adamgawliczek3/ferrari-mistrzowskie-zespo%C5%82y-f1/",
+    "https://www.pinterest.com/user/café-board/",
+    "https://www.pinterest.com/search/pins/?q=motogp",
+    "https://pinterest.com/search/pins?q=f1%202026",
+    "https://uk.pinterest.com/search/pins/?q=senna",
+  ];
+  for (const url of validPinterestUrls) {
+    const res = compactJina.validateCompactTarget(url, compactJina.PINTEREST_GRID_FORMAT);
+    assert.equal(res.ok, true, `Expected valid Pinterest URL: ${url}`);
+    assert.deepEqual(res, {
+      ok: true,
+      mode: "pinterest-grid",
+      photoId: "",
+      url,
+    });
+  }
+
+  const invalidPinterestUrls = [
+    "",
+    null,
+    "http://www.pinterest.com/f1fan/f1-cars/",
+    "https://evilpinterest.com/f1fan/f1-cars/",
+    "https://pinterest.com.evil.com/f1fan/f1-cars/",
+    "https://i.pinimg.com/236x/e7/9c/91/e79c91.jpg",
+    "https://user:pass@www.pinterest.com/f1fan/f1-cars/",
+    "https://@www.pinterest.com/f1fan/f1-cars/",
+    "https://www.pinterest.com:443/f1fan/f1-cars/",
+    "https://www.pinterest.com:8443/f1fan/f1-cars/",
+    "https://www.pinterest.com/f1fan/f1-cars/#top",
+    "https://www.pinterest.com/f1fan/f1-cars/#",
+    "https://www.pinterest.com/search/pins/?q=f1#frag",
+    "https://www.pinterest.com/f1fan/f1 cars/",
+    "https://www.pinterest.com/f1fan/f1-cars/\n",
+    "https://www.pinterest.com/f1fan/f1-cars/\x00",
+    "https://www.pinterest.com/search/pins/",
+    "https://www.pinterest.com/search/pins/?q=",
+    "https://www.pinterest.com/search/pins/?q=%20%20",
+    "https://www.pinterest.com/search/pins/?q=f1&rs=typed",
+    "https://www.pinterest.com/search/pins/?q=f1&q=motogp",
+    "https://www.pinterest.com/search/pins/?other=1",
+    "https://www.pinterest.com/",
+    "https://www.pinterest.com/f1fan/",
+    "https://www.pinterest.com/f1fan/f1-cars/extra/",
+    "https://www.pinterest.com/f1fan/f1-cars/?foo=bar",
+    "https://www.pinterest.com/f1fan/f1-cars/?",
+    "https://www.pinterest.com/pin/123456/",
+    "https://www.pinterest.com/PIN/123456/",
+    "https://www.pinterest.com/%70in/123456/",
+    "https://www.pinterest.com/search/boards/",
+    "https://www.pinterest.com/ideas/formula-1/",
+    "https://www.pinterest.com/today/best/",
+    "https://www.pinterest.com/login/auth/",
+    "https://www.pinterest.com/settings/profile/",
+    "https://www.pinterest.com/./f1-cars/",
+    "https://www.pinterest.com/f1fan/../other/",
+    "https://www.pinterest.com/f1fan/..",
+    "https://www.pinterest.com/f1fan/%2e%2e/",
+    "https://www.pinterest.com/f1fan//f1-cars/",
+  ];
+  for (const url of invalidPinterestUrls) {
+    const res = compactJina.validateCompactTarget(url, compactJina.PINTEREST_GRID_FORMAT);
+    assert.equal(res.ok, false, `Expected rejection for ${String(url)}`);
+    assert.equal(res.error, "Compact Pinterest URL must be a board or a pin search");
+    assert.doesNotMatch(res.error, /Facebook/i);
+  }
+});
+
+test("compact_jina.cjs builds pinterest-image-grid request without injectPageScript and keeps Facebook formats unchanged", () => {
+  const boardUrl = "https://www.pinterest.com/f1fan/f1-cars/";
+  const reqWithKey = compactJina.buildCompactJinaRequest({
+    url: boardUrl,
+    format: compactJina.PINTEREST_GRID_FORMAT,
+    apiKey: "jina_pinterest_key",
+    injectPageScript: ["should-be-ignored"],
+  });
+  assert.equal(reqWithKey.ok, true);
+  assert.equal(reqWithKey.upstreamUrl, "https://r.jina.ai/");
+  assert.equal(reqWithKey.timeoutMs, 45000);
+  assert.equal(reqWithKey.mode, "pinterest-grid");
+  assert.equal(reqWithKey.photoId, "");
+  assert.equal(reqWithKey.fetchOptions.method, "POST");
+  assert.deepEqual(reqWithKey.fetchOptions.headers, {
+    "Content-Type": "application/json",
+    Accept: "application/json",
+    "X-Respond-With": "markdown",
+    "X-Target-Selector": "img[src*='pinimg.com']",
+    "X-Token-Budget": "30000",
+    "X-Timeout": "35",
+    Authorization: "Bearer jina_pinterest_key",
+  });
+  const bodyWithKey = JSON.parse(reqWithKey.fetchOptions.body);
+  assert.deepEqual(bodyWithKey, { url: boardUrl });
+  assert.equal(Object.hasOwn(bodyWithKey, "injectPageScript"), false);
+
+  const reqNoKey = compactJina.buildCompactJinaRequest({
+    url: "https://www.pinterest.com/search/pins/?q=motogp",
+    format: compactJina.PINTEREST_GRID_FORMAT,
+  });
+  assert.equal(reqNoKey.ok, true);
+  assert.equal(Object.hasOwn(reqNoKey.fetchOptions.headers, "Authorization"), false);
+  assert.deepEqual(JSON.parse(reqNoKey.fetchOptions.body), {
+    url: "https://www.pinterest.com/search/pins/?q=motogp",
+  });
+
+  // Both Facebook formats retain exact original request format.
+  const fbPostReq = compactJina.buildCompactJinaRequest({
+    url: "https://www.facebook.com/gpfansglobal/posts/1324777519750771",
+    format: compactJina.COMPACT_POST_FORMAT,
+    apiKey: "jina_fb_key",
+  });
+  assert.equal(fbPostReq.ok, true);
+  assert.equal(fbPostReq.mode, "post");
+  assert.equal(fbPostReq.fetchOptions.headers["X-Respond-With"], "html");
+  assert.equal(fbPostReq.fetchOptions.headers["X-Target-Selector"], "#studio-compact-reader-result");
+  assert.equal(Array.isArray(JSON.parse(fbPostReq.fetchOptions.body).injectPageScript), true);
+
+  const fbGridReq = compactJina.buildCompactJinaRequest({
+    url: "https://www.facebook.com/gpfansglobal/photos",
+    format: compactJina.COMPACT_GRID_FORMAT,
+    apiKey: "jina_fb_key",
+  });
+  assert.equal(fbGridReq.ok, true);
+  assert.equal(fbGridReq.mode, "grid");
+  assert.equal(fbGridReq.fetchOptions.headers["X-Respond-With"], "html");
+  assert.equal(fbGridReq.fetchOptions.headers["X-Target-Selector"], "#studio-compact-reader-result");
+  assert.equal(Array.isArray(JSON.parse(fbGridReq.fetchOptions.body).injectPageScript), true);
+});
+
+test("compact_jina.cjs parses pinterest-image-grid responses, rejects unusable/over-budget/422/402, redacts keys, and passes relay config", async () => {
+  const sampleMarkdown =
+    "![Image 1: Manuel Kuski](https://i.pinimg.com/75x75_RS/2a/ce/4d/2ace4d1d0b278ed4c39070892ccde912.jpg)" +
+    "![Image 2: Pin](https://i.pinimg.com/236x/e7/9c/91/e79c912ad53b22e9ad1c6bd116cf4dec.jpg)";
+  const okRes = compactJina.parseCompactJinaResponse({
+    rawText: JSON.stringify({
+      code: 200,
+      status: 20000,
+      data: {
+        title: "  F1 Cars | Pinterest  ",
+        content: sampleMarkdown,
+        usage: { tokens: 985 },
+      },
+    }),
+    format: compactJina.PINTEREST_GRID_FORMAT,
+    apiKey: "jina_pin_secret",
+  });
+  assert.deepEqual(okRes, {
+    ok: true,
+    tokens: 985,
+    title: "F1 Cars | Pinterest",
+    html: sampleMarkdown,
+  });
+
+  // Blank title becomes null.
+  const blankTitleRes = compactJina.parseCompactJinaResponse({
+    rawText: JSON.stringify({
+      code: 200,
+      data: {
+        title: "   ",
+        content: "![Pin](https://i.pinimg.com/236x/e7/9c/91/e79c91.jpg)",
+        usage: { tokens: 400 },
+      },
+    }),
+    format: compactJina.PINTEREST_GRID_FORMAT,
+  });
+  assert.equal(blankTitleRes.ok, true);
+  assert.equal(blankTitleRes.title, null);
+
+  // Live 422 no-match envelope preserves 422 status and upstream message without Facebook text.
+  const noMatchEnvelope = JSON.stringify({
+    data: null,
+    code: 422,
+    name: "AssertionFailureError",
+    status: 42206,
+    message: "No content available for URL https://www.pinterest.com/f1fan/f1-cars/ with target selector img[src*='pinimg.com'] bearer jina_pin_secret",
+  });
+  const noMatchRes = compactJina.parseCompactJinaResponse({
+    rawText: noMatchEnvelope,
+    format: compactJina.PINTEREST_GRID_FORMAT,
+    apiKey: "jina_pin_secret",
+  });
+  assert.equal(noMatchRes.ok, false);
+  assert.equal(noMatchRes.status, 422);
+  assert.match(noMatchRes.error, /AssertionFailureError/);
+  assert.match(noMatchRes.error, /No content available/);
+  assert.doesNotMatch(noMatchRes.error, /jina_pin_secret/);
+  assert.doesNotMatch(noMatchRes.error, /Facebook/i);
+
+  // Unusable / no-image / over-budget payloads fail closed with 422 and Pinterest-only message.
+  const overChars = `![Pin](https://i.pinimg.com/236x/a.jpg)${"x".repeat(512 * 1024)}`;
+  const invalidPayloads = [
+    "",
+    "not-json",
+    JSON.stringify({ code: 200, data: { title: "Empty", content: "", usage: { tokens: 10 } } }),
+    JSON.stringify({ code: 200, data: { title: "Text only", content: "Just plain text without images", usage: { tokens: 50 } } }),
+    JSON.stringify({ code: 200, data: { title: "Wrong host", content: "![Pin](https://example.com/a.jpg)", usage: { tokens: 50 } } }),
+    JSON.stringify({ code: 200, data: { title: "Bare URL", content: "https://i.pinimg.com/236x/a.jpg", usage: { tokens: 50 } } }),
+    JSON.stringify({ code: 200, data: { title: "HTML only", html: sampleMarkdown, usage: { tokens: 50 } } }),
+    JSON.stringify({ code: 200, data: { title: "Too big", content: overChars, usage: { tokens: 50 } } }),
+    JSON.stringify({ code: 200, data: { title: "Over budget", content: sampleMarkdown, usage: { tokens: 30001 } } }),
+    JSON.stringify({ code: 200, data: { title: "No tokens", content: sampleMarkdown } }),
+    JSON.stringify({ code: 200, data: null, usage: { tokens: 50 } }),
+  ];
+  for (const rawText of invalidPayloads) {
+    const res = compactJina.parseCompactJinaResponse({
+      rawText,
+      format: compactJina.PINTEREST_GRID_FORMAT,
+      apiKey: "jina_pin_secret",
+    });
+    assert.equal(res.ok, false, `Expected failure for payload: ${rawText.slice(0, 80)}`);
+    assert.equal(res.status, 422);
+    assert.equal(res.error, "Compact Pinterest response unusable");
+    assert.doesNotMatch(res.error, /Facebook/i);
+  }
+
+  // 402 envelope keeps balance phrases in first 200 chars, redacts key, and never includes Facebook text.
+  const longPreamble = "p".repeat(220);
+  const env402 = compactJina.parseCompactJinaResponse({
+    rawText: JSON.stringify({
+      code: 402,
+      status: 40202,
+      name: "InsufficientBalanceError",
+      message: `${longPreamble} Bearer jina_pin_secret`,
+      readableMessage: "Account balance not enough to run request",
+    }),
+    format: compactJina.PINTEREST_GRID_FORMAT,
+    apiKey: "jina_pin_secret",
+  });
+  assert.equal(env402.ok, false);
+  assert.equal(env402.status, 402);
+  assert.match(env402.error.slice(0, 200), /InsufficientBalanceError/);
+  assert.match(env402.error.slice(0, 200), /Account balance not enough/);
+  assert.doesNotMatch(env402.error, /jina_pin_secret/);
+  assert.doesNotMatch(env402.error, /Facebook/i);
+
+  // Relay config is still resolved and forwarded via executeCompactFetch.
+  const built = compactJina.buildCompactJinaRequest({
+    url: "https://www.pinterest.com/f1fan/f1-cars/",
+    format: compactJina.PINTEREST_GRID_FORMAT,
+    apiKey: "jina_pin_secret",
+  });
+  const relayResolved = compactJina.resolveCompactProxyConfig({
+    connectionProxyPoolId: "pool-cf-1",
+    vercelRelayUrl: "https://relay.example.workers.dev/relay",
+    strictProxy: true,
+  });
+  assert.equal(relayResolved.ok, true);
+  let captured = null;
+  const fetchRes = await compactJina.executeCompactFetch({
+    proxyAwareFetch: async (url, opts, proxyConfig) => {
+      captured = { url, opts, proxyConfig };
+      return new Response("{}", { status: 200 });
+    },
+    upstreamUrl: built.upstreamUrl,
+    fetchOptions: built.fetchOptions,
+    timeoutMs: built.timeoutMs,
+    proxyConfig: relayResolved.proxyConfig,
+    apiKey: "jina_pin_secret",
+  });
+  assert.equal(fetchRes.ok, true);
+  assert.equal(captured.url, "https://r.jina.ai/");
+  assert.deepEqual(captured.proxyConfig, relayResolved.proxyConfig);
+  assert.equal(captured.opts.headers["X-Target-Selector"], "img[src*='pinimg.com']");
+  assert.equal(captured.opts.headers["X-Respond-With"], "markdown");
+
+  // Facebook parse responses remain untouched.
+  const fbBad = compactJina.parseCompactJinaResponse({
+    rawText: "not json",
+    format: compactJina.COMPACT_POST_FORMAT,
+    apiKey: "jina_fb_secret",
+  });
+  assert.equal(fbBad.ok, false);
+  assert.equal(fbBad.status, 422);
+  assert.equal(fbBad.error, "Compact Facebook response unusable");
+});
+
+test("real route.js fixture routes pinterest-image-grid via proxyAwareFetch", async (t) => {
+  if (!fs.existsSync(FIXTURE_ROUTE)) {
+    t.skip("Requires local fixture .notes/router-fixture/route.js");
+    return;
+  }
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "router-pinterest-test-"));
+  try {
+    const origCopy = path.join(tmpDir, "route.orig.js");
+    const patchedCopy = path.join(tmpDir, "route.js");
+    fs.copyFileSync(FIXTURE_ROUTE, origCopy);
+
+    execFileSync(
+      "python3",
+      [PATCH_SCRIPT, "--target", origCopy, "--output", patchedCopy, "--copy-helpers"],
+      { encoding: "utf8" },
+    );
+
+    const relayCalls = [];
+    const globalCalls = [];
+    const patchedVm = loadRouteBundleInVm(patchedCopy, {
+      accountHooks: {
+        c1: async (_provider, triedSet) =>
+          triedSet.has("acct-1")
+            ? null
+            : {
+                connectionId: "acct-1",
+                connectionName: "Jina 01",
+                apiKey: "jina_pin_vm_key",
+                providerSpecificData: {
+                  connectionProxyPoolId: "pool-cf-1",
+                  vercelRelayUrl: "https://relay.example.workers.dev/relay",
+                  strictProxy: true,
+                },
+              },
+        checkAndRefreshToken: async (_p, acct) => ({
+          apiKey: acct.apiKey,
+          providerSpecificData: acct.providerSpecificData,
+        }),
+      },
+      fetchMock: async (url, options) => {
+        globalCalls.push({ url, options });
+        return new Response("unexpected", { status: 500 });
+      },
+      proxyAwareFetchMock: async (url, options, proxyConfig) => {
+        relayCalls.push({ url, options, proxyConfig });
+        return new Response(
+          JSON.stringify({
+            code: 200,
+            status: 20000,
+            data: {
+              title: "F1 Board",
+              content: "![Image 1: Pin](https://i.pinimg.com/236x/e7/9c/91/e79c91.jpg)",
+              usage: { tokens: 985 },
+            },
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      },
+    });
+
+    const res = await patchedVm.handler86139.P(
+      new Request("http://localhost/api/v1/web/fetch", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          url: "https://www.pinterest.com/f1fan/f1-cars/",
+          provider: "jina-reader",
+          format: "pinterest-image-grid",
+        }),
+      }),
+    );
+    assert.equal(res.status, 200);
+    assert.equal(globalCalls.length, 0);
+    assert.equal(relayCalls.length, 1);
+    assert.equal(relayCalls[0].proxyConfig.vercelRelayUrl, "https://relay.example.workers.dev/relay");
+    const json = await res.json();
+    assert.equal(json.content.format, "pinterest-image-grid");
+    assert.equal(json.usage.tokens, 985);
+    assert.match(json.content.text, /https:\/\/i\.pinimg\.com\//);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});

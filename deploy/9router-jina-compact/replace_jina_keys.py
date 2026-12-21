@@ -19,6 +19,7 @@ import os
 import re
 import sqlite3
 import sys
+import urllib.parse
 import uuid
 from typing import Any
 
@@ -31,6 +32,7 @@ SAFE_PROXY_BASE_KEYS = (
 )
 SAFE_PROXY_KEYS = SAFE_PROXY_BASE_KEYS + ("proxyPoolId",)
 ALLOWED_RELAY_TYPES = frozenset({"vercel", "cloudflare"})
+CLOUDFLARE_USABLE_STATUSES = frozenset({"active", "unknown", None})
 KEY_PATTERN = re.compile(r"^jina_[A-Za-z0-9._-]{11,507}$")
 
 
@@ -122,23 +124,42 @@ def extract_base_proxy_config(old_rows: list[dict[str, Any]]) -> dict[str, Any]:
     return {"connectionProxyEnabled": False}
 
 
+def is_usable_https_url(raw_url: Any) -> str | None:
+    """Return normalized HTTPS URL string if usable, else None."""
+    if not isinstance(raw_url, str):
+        return None
+    cleaned = raw_url.strip()
+    if not cleaned or any(ch.isspace() for ch in cleaned):
+        return None
+    try:
+        parsed = urllib.parse.urlparse(cleaned)
+    except ValueError:
+        return None
+    if parsed.scheme.lower() != "https":
+        return None
+    if not parsed.netloc or not parsed.hostname:
+        return None
+    return cleaned
+
+
 def select_healthy_relay_pools(conn: sqlite3.Connection) -> list[str]:
-    """Read active, healthy vercel/cloudflare relay pool IDs in deterministic order."""
+    """Select active usable HTTPS relay pool IDs (Cloudflare first, Vercel fallback)."""
     rows = conn.execute(
         """
         SELECT id, isActive, testStatus, data
         FROM proxyPools
-        WHERE isActive = 1 AND testStatus = 'active'
+        WHERE isActive = 1
         ORDER BY createdAt ASC, id ASC
         """
     ).fetchall()
 
-    healthy_pools: list[str] = []
+    cloudflare_pools: list[str] = []
+    vercel_pools: list[str] = []
     for row in rows:
         pool_id = row["id"]
         if not isinstance(pool_id, str) or not pool_id:
             continue
-        if row["isActive"] != 1 or row["testStatus"] != "active":
+        if row["isActive"] != 1:
             continue
         raw_data = row["data"]
         if not isinstance(raw_data, str):
@@ -149,18 +170,29 @@ def select_healthy_relay_pools(conn: sqlite3.Connection) -> list[str]:
             continue
         if not isinstance(parsed, dict):
             continue
-        if parsed.get("type") not in ALLOWED_RELAY_TYPES:
+        pool_type = parsed.get("type")
+        if pool_type not in ALLOWED_RELAY_TYPES:
             continue
-        proxy_url = parsed.get("proxyUrl")
-        if not isinstance(proxy_url, str) or not proxy_url.strip():
+        if is_usable_https_url(parsed.get("proxyUrl")) is None:
             continue
-        healthy_pools.append(pool_id)
 
-    if not healthy_pools:
-        raise SafeCliError(
-            "No healthy active relay pools (type vercel/cloudflare, non-empty proxyUrl, testStatus=active, isActive=1) found."
-        )
-    return healthy_pools
+        test_status = row["testStatus"]
+        if pool_type == "cloudflare":
+            if test_status in CLOUDFLARE_USABLE_STATUSES:
+                cloudflare_pools.append(pool_id)
+        elif pool_type == "vercel":
+            if test_status == "active":
+                vercel_pools.append(pool_id)
+
+    if cloudflare_pools:
+        return cloudflare_pools
+    if vercel_pools:
+        return vercel_pools
+
+    raise SafeCliError(
+        "No healthy active relay pools (cloudflare with testStatus active/unknown/NULL "
+        "or fallback vercel with testStatus active, usable https proxyUrl, isActive=1) found."
+    )
 
 
 def write_restricted_backup(backup_path: str, old_rows: list[dict[str, Any]]) -> None:
@@ -259,7 +291,7 @@ def replace_keys(
                     str(uuid.uuid4()),
                     PROVIDER,
                     AUTH_TYPE,
-                    f"Jina Reader {idx:02d}",
+                    api_key,
                     None,
                     idx,
                     0,

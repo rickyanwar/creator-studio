@@ -2760,6 +2760,9 @@ def vision_check_pin_description(image_bytes: bytes, description: str, niche: st
         raw = _vision_chat(content, max_tokens=1500, context="vision_check_pin_description")
         m = re.search(r"\{.*\}", raw, re.DOTALL)
         if not m:
+            from app.services import ai_doubt
+
+            ai_doubt.note_failure()
             return {"valid": False, "title": "", "description": ""}
         import json as _json
         d = _json.loads(m.group(0))
@@ -2769,6 +2772,9 @@ def vision_check_pin_description(image_bytes: bytes, description: str, niche: st
             "description": str(d.get("description") or "").strip(),
         }
     except Exception as exc:
+        from app.services import ai_doubt
+
+        ai_doubt.note_failure()
         logger.warning("vision_check_pin_description failed (treating as invalid): %s", exc)
         return {"valid": False, "title": "", "description": ""}
 
@@ -2808,6 +2814,9 @@ def vision_identify_pin_subject(image_bytes: bytes, niche: str = "", custom_prom
         raw = _vision_chat(content, max_tokens=1500, context="vision_identify_pin_subject")
         m = re.search(r"\{.*\}", raw, re.DOTALL)
         if not m:
+            from app.services import ai_doubt
+
+            ai_doubt.note_failure()
             return {"identified": False, "title": "", "description": ""}
         import json as _json
         d = _json.loads(m.group(0))
@@ -2817,6 +2826,9 @@ def vision_identify_pin_subject(image_bytes: bytes, niche: str = "", custom_prom
             "description": str(d.get("description") or "").strip(),
         }
     except Exception as exc:
+        from app.services import ai_doubt
+
+        ai_doubt.note_failure()
         logger.warning("vision_identify_pin_subject failed (treating as unidentified): %s", exc)
         return {"identified": False, "title": "", "description": ""}
 
@@ -2880,11 +2892,17 @@ def vision_check_photo_quality(image_bytes: bytes) -> bool:
         raw = _vision_chat(content, max_tokens=800, context="vision_check_photo_quality")
         m = re.search(r"\{.*\}", raw, re.DOTALL)
         if not m:
+            from app.services import ai_doubt
+
+            ai_doubt.note_failure()
             return False
         import json as _json
         d = _json.loads(m.group(0))
         return bool(d.get("good_quality", False))
     except Exception as exc:
+        from app.services import ai_doubt
+
+        ai_doubt.note_failure()
         logger.warning("vision_check_photo_quality failed (treating as low quality): %s", exc)
         return False
 
@@ -2925,10 +2943,16 @@ def vision_has_watermark(image_bytes: bytes) -> bool:
         raw = _vision_chat(content, max_tokens=200, context="vision_has_watermark")
         m = re.search(r"\{.*\}", raw, re.DOTALL)
         if not m:
+            from app.services import ai_doubt
+
+            ai_doubt.note_failure()
             return True
         import json as _json
         d = _json.loads(m.group(0))
         if not isinstance(d.get("has_watermark"), bool):
+            from app.services import ai_doubt
+
+            ai_doubt.note_failure()
             return True
         result = d["has_watermark"]
         try:
@@ -2937,6 +2961,9 @@ def vision_has_watermark(image_bytes: bytes) -> bool:
             pass
         return result
     except Exception as exc:
+        from app.services import ai_doubt
+
+        ai_doubt.note_failure()
         logger.warning("vision_has_watermark failed (treating as watermarked): %s", exc)
         return True
 

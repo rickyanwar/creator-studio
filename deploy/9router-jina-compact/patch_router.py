@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """Deterministic, anchored patcher for 9Router 0.6.3 /api/v1/web/fetch/route.js.
 
-Adds compact public Facebook Jina Reader formats ("facebook-compact-post" and
-"facebook-compact-grid") by patching only functions j() and m() in webpack
-module 16514 while leaving provider routing/fallback loop r() untouched.
+Adds compact Jina Reader formats ("facebook-compact-post",
+"facebook-compact-grid", and "pinterest-image-grid") by patching only
+functions j() and m() in webpack module 16514 while leaving provider
+routing/fallback loop r() untouched.
 """
 
 from __future__ import annotations
@@ -16,11 +17,17 @@ import shutil
 import sys
 from pathlib import Path
 
-PATCH_VERSION = "1.1.0"
+PATCH_VERSION = "1.2.0"
 PACKAGE_VERSION = "9router@0.6.3"
 
 EXPECTED_ORIGINAL_SHA256 = "919f7d9595f1fd89991c9df29f0e75cde33e3a6f2466802ad88b1ceb0cc22e00"
-EXPECTED_PATCHED_SHA256 = "b124d26e2d5d4138a0ede2f426df5b53de6a4013a19ca20e607b8b3308f5237e"
+PREVIOUS_PATCHED_SHA256 = "b124d26e2d5d4138a0ede2f426df5b53de6a4013a19ca20e607b8b3308f5237e"
+EXPECTED_PATCHED_SHA256 = "47708892078518d954a28144994456e05f23fcfad6360f6ee66e6cba424cf51d"
+
+_FORMAT_COND_J_120 = '"facebook-compact-post"===q||"facebook-compact-grid"===q||"pinterest-image-grid"===q'
+_FORMAT_COND_J_110 = '"facebook-compact-post"===q||"facebook-compact-grid"===q'
+_FORMAT_COND_M_120 = '"facebook-compact-post"===b||"facebook-compact-grid"===b||"pinterest-image-grid"===b'
+_FORMAT_COND_M_110 = '"facebook-compact-post"===b||"facebook-compact-grid"===b'
 
 HELPER_FILES = ("compact_jina.cjs", "compact_reader.js")
 
@@ -57,7 +64,7 @@ ANCHOR_R_FN = 'async function r(a,b,c,d,f){'
 
 PATCHED_M = (
     'async function m({url:a,fmt:b,timeoutMs:c,apiKey:d,maxCharacters:e,costPerQuery:i,startedAt:j,providerSpecificData:t}){'
-    'let q="facebook-compact-post"===b||"facebook-compact-grid"===b?_loadCompactJina():null;'
+    f'let q={_FORMAT_COND_M_120}?_loadCompactJina():null;'
     'if(q){'
     'let k=q.buildCompactJinaRequest({url:a,format:b,apiKey:d});'
     'if(!k.ok)return{success:!1,status:400,error:k.error};'
@@ -106,7 +113,7 @@ def build_patched_j(helper_path: str | None = None) -> str:
         'if(!a||"string"!=typeof a)return{success:!1,status:400,error:"url is required"};'
         'if(!f)return{success:!1,status:400,error:"provider is required"};'
         'let q=b||"markdown",r="firecrawl"===f?e.A.fetchConfig.formats:g?.formats,'
-        'w="jina-reader"===f&&("facebook-compact-post"===q||"facebook-compact-grid"===q);'
+        f'w="jina-reader"===f&&({_FORMAT_COND_J_120});'
         'if(!w&&Array.isArray(r)&&r.length&&!r.includes(q))return{success:!1,status:d.gx.BAD_REQUEST,error:`Unsupported format for ${f}. Supported: ${r.join(", ")}`};'
         'let s=g?.timeoutMs||15e3,t=h?.apiKey||h?.key||h?.token||"",u=g?.costPerQuery??null,v=Date.now();'
         'try{'
@@ -122,10 +129,17 @@ def build_patched_j(helper_path: str | None = None) -> str:
     )
 
 
+def _derive_v110(text_120: str, cond_120: str, cond_110: str) -> str:
+    """Derive the 1.1.0 patched function string from the 1.2.0 string."""
+    if text_120.count(cond_120) != 1:
+        raise PatchError("Internal error: 1.2.0 format condition count mismatch")
+    return text_120.replace(cond_120, cond_110, 1)
+
+
 def _assert_not_readonly_fixture(path: Path) -> None:
     resolved = path.resolve()
-    if resolved.name == "route.js" and resolved.parent.name == "router-fixture":
-        raise PatchError(f"Refusing to modify read-only fixture in place: {resolved}")
+    if resolved.parent.name == "router-fixture":
+        raise PatchError(f"Refusing to modify read-only fixture path: {resolved}")
 
 
 def _atomic_write_bytes(dest: Path, data: bytes) -> None:
@@ -145,6 +159,7 @@ def _atomic_write_bytes(dest: Path, data: bytes) -> None:
 
 
 def _write_backup_exclusive(backup_path: Path, data: bytes) -> None:
+    _assert_not_readonly_fixture(backup_path)
     backup_path.parent.mkdir(parents=True, exist_ok=True)
     try:
         fd = os.open(backup_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
@@ -187,17 +202,38 @@ def compute_patched_content(raw_bytes: bytes, helper_path: str | None = None) ->
                 "patched_bytes": raw_bytes,
             }
 
-    if actual_sha != EXPECTED_ORIGINAL_SHA256:
+    upgraded_from: str | None = None
+    original_bytes = raw_bytes
+    work_text = text
+    work_sha = actual_sha
+
+    if helper_path is None and actual_sha == PREVIOUS_PATCHED_SHA256:
+        prev_patched_j = _derive_v110(patched_j, _FORMAT_COND_J_120, _FORMAT_COND_J_110)
+        prev_patched_m = _derive_v110(PATCHED_M, _FORMAT_COND_M_120, _FORMAT_COND_M_110)
+        if text.count(prev_patched_j) != 1 or text.count(prev_patched_m) != 1:
+            raise PatchError("1.1.0 anchor mismatch while rebuilding original route.js")
+        rebuilt_text = text.replace(prev_patched_j, ANCHOR_J, 1).replace(prev_patched_m, ANCHOR_M, 1)
+        rebuilt_bytes = rebuilt_text.encode("utf-8")
+        rebuilt_sha = sha256_bytes(rebuilt_bytes)
+        if rebuilt_sha != EXPECTED_ORIGINAL_SHA256:
+            raise PatchError(
+                f"Rebuilt original SHA256 {rebuilt_sha} does not match expected {EXPECTED_ORIGINAL_SHA256}"
+            )
+        upgraded_from = "1.1.0"
+        original_bytes = rebuilt_bytes
+        work_text = rebuilt_text
+        work_sha = rebuilt_sha
+    elif actual_sha != EXPECTED_ORIGINAL_SHA256:
         raise PatchError(
             f"Unknown route.js SHA256 {actual_sha} (expected original {EXPECTED_ORIGINAL_SHA256})"
         )
 
     for label, anchor in (("j()", ANCHOR_J), ("m()", ANCHOR_M), ("module 86139", ANCHOR_R_MARKER), ("r()", ANCHOR_R_FN)):
-        count = text.count(anchor)
+        count = work_text.count(anchor)
         if count != 1:
             raise PatchError(f"Anchor {label} count mismatch: expected 1, found {count}")
 
-    patched = text.replace(ANCHOR_J, patched_j, 1).replace(ANCHOR_M, PATCHED_M, 1)
+    patched = work_text.replace(ANCHOR_J, patched_j, 1).replace(ANCHOR_M, PATCHED_M, 1)
 
     if patched.count(patched_j) != 1 or patched.count(PATCHED_M) != 1:
         raise PatchError("Post-patch verification failed: patched function count != 1")
@@ -205,7 +241,7 @@ def compute_patched_content(raw_bytes: bytes, helper_path: str | None = None) ->
         raise PatchError("Post-patch verification failed: original anchor still present")
 
     # Confirm module 86139 (which holds r()) is byte-for-byte untouched.
-    if text.split(ANCHOR_R_MARKER, 1)[1] != patched.split(ANCHOR_R_MARKER, 1)[1]:
+    if work_text.split(ANCHOR_R_MARKER, 1)[1] != patched.split(ANCHOR_R_MARKER, 1)[1]:
         raise PatchError("Post-patch verification failed: module 86139 (r) changed unexpectedly")
 
     patched_bytes = patched.encode("utf-8")
@@ -215,13 +251,17 @@ def compute_patched_content(raw_bytes: bytes, helper_path: str | None = None) ->
             f"Unexpected patched SHA256 {patched_sha} (expected {EXPECTED_PATCHED_SHA256})"
         )
 
-    return {
+    result = {
         "status": "patched",
-        "original_sha256": actual_sha,
+        "original_sha256": work_sha,
         "current_sha256": actual_sha,
         "patched_sha256": patched_sha,
         "patched_bytes": patched_bytes,
+        "original_bytes": original_bytes,
     }
+    if upgraded_from is not None:
+        result["upgraded_from"] = upgraded_from
+    return result
 
 
 def _copy_helpers_to(dest_dir: Path, source_dir: Path) -> list[str]:
@@ -287,6 +327,8 @@ def run_patch(args: argparse.Namespace) -> dict:
         "helper_mode": "absolute" if args.helper_path else "adjacent",
         "dry_run": bool(args.dry_run or args.check),
     }
+    if "upgraded_from" in result:
+        report["upgraded_from"] = result["upgraded_from"]
 
     if args.dry_run or args.check:
         return report
@@ -304,7 +346,7 @@ def run_patch(args: argparse.Namespace) -> dict:
         _assert_not_readonly_fixture(target)
         if result["status"] == "patched":
             if args.backup:
-                _write_backup_exclusive(Path(args.backup), raw_bytes)
+                _write_backup_exclusive(Path(args.backup), result["original_bytes"])
                 report["backup"] = str(args.backup)
             _atomic_write_bytes(target, result["patched_bytes"])
         if args.copy_helpers:

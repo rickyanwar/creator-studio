@@ -275,16 +275,13 @@ class ReplaceJinaKeysTest(unittest.TestCase):
         self.assertEqual(summary["duplicates"], 1)
         self.assertEqual(summary["active"], 0)
         self.assertEqual(summary["backup"], str(self.backup_path))
-        self.assertEqual(summary["relayPoolsSelected"], 6)
+        self.assertEqual(summary["relayPoolsSelected"], 3)
         self.assertEqual(
             summary["relayAssignments"],
             {
-                "pool-1": 4,
-                "pool-2": 3,
-                "pool-3": 3,
-                "pool-4": 3,
-                "pool-5": 3,
-                "pool-6": 3,
+                "pool-2": 7,
+                "pool-4": 6,
+                "pool-6": 6,
             },
         )
 
@@ -316,7 +313,7 @@ class ReplaceJinaKeysTest(unittest.TestCase):
         assigned_pools: list[str] = []
         for idx, row in enumerate(jina_rows, start=1):
             self.assertEqual(row["authType"], "apikey")
-            self.assertEqual(row["name"], f"Jina Reader {idx:02d}")
+            self.assertEqual(row["name"], keys[idx - 1])
             self.assertIsNone(row["email"])
             self.assertEqual(row["priority"], idx)
             self.assertEqual(row["isActive"], 0)
@@ -335,7 +332,7 @@ class ReplaceJinaKeysTest(unittest.TestCase):
                 self.assertNotIn(forbidden_key, data_obj)
 
             psd = data_obj["providerSpecificData"]
-            expected_pool = f"pool-{((idx - 1) % 6) + 1}"
+            expected_pool = f"pool-{(((idx - 1) % 3) + 1) * 2}"
             assigned_pools.append(psd["proxyPoolId"])
             self.assertEqual(psd["proxyPoolId"], expected_pool)
             self.assertEqual(psd["connectionProxyEnabled"], False)
@@ -578,7 +575,7 @@ class ReplaceJinaKeysTest(unittest.TestCase):
 
     def test_zero_healthy_relays_fails_atomically(self) -> None:
         conn = sqlite3.connect(str(self.db_path))
-        conn.execute("UPDATE proxyPools SET testStatus = 'unknown' WHERE testStatus = 'active'")
+        conn.execute("UPDATE proxyPools SET testStatus = 'error' WHERE testStatus = 'active'")
         conn.commit()
         conn.close()
 
@@ -604,6 +601,275 @@ class ReplaceJinaKeysTest(unittest.TestCase):
         ).fetchone()[0]
         conn.close()
         self.assertEqual(count, 32)
+
+    def test_cloudflare_preferred_with_active_unknown_null_and_http_rejected(self) -> None:
+        conn = sqlite3.connect(str(self.db_path))
+        conn.execute("DELETE FROM proxyPools")
+        conn.executemany(
+            """
+            INSERT INTO proxyPools (id, isActive, testStatus, data, createdAt, updatedAt)
+            VALUES (?, ?, ?, ?, ?, ?)
+            """,
+            [
+                (
+                    "cf-active",
+                    1,
+                    "active",
+                    json.dumps({"type": "cloudflare", "proxyUrl": "https://cf-1.example.invalid/r"}),
+                    "2026-01-01T00:00:00.000Z",
+                    "2026-12-20T00:00:00.000Z",
+                ),
+                (
+                    "cf-unknown",
+                    1,
+                    "unknown",
+                    json.dumps({"type": "cloudflare", "proxyUrl": "https://cf-2.example.invalid/r"}),
+                    "2026-01-02T00:00:00.000Z",
+                    "2026-12-20T00:00:00.000Z",
+                ),
+                (
+                    "cf-null",
+                    1,
+                    None,
+                    json.dumps({"type": "cloudflare", "proxyUrl": "https://cf-3.example.invalid/r"}),
+                    "2026-01-03T00:00:00.000Z",
+                    "2026-12-20T00:00:00.000Z",
+                ),
+                (
+                    "cf-error",
+                    1,
+                    "error",
+                    json.dumps({"type": "cloudflare", "proxyUrl": "https://cf-err.example.invalid/r"}),
+                    "2026-01-04T00:00:00.000Z",
+                    "2026-12-20T00:00:00.000Z",
+                ),
+                (
+                    "cf-http",
+                    1,
+                    "active",
+                    json.dumps({"type": "cloudflare", "proxyUrl": "http://cf-http.example.invalid/r"}),
+                    "2026-01-05T00:00:00.000Z",
+                    "2026-12-20T00:00:00.000Z",
+                ),
+                (
+                    "cf-off",
+                    0,
+                    "active",
+                    json.dumps({"type": "cloudflare", "proxyUrl": "https://cf-off.example.invalid/r"}),
+                    "2026-01-06T00:00:00.000Z",
+                    "2026-12-20T00:00:00.000Z",
+                ),
+                (
+                    "vc-active",
+                    1,
+                    "active",
+                    json.dumps({"type": "vercel", "proxyUrl": "https://vc-1.example.invalid/r"}),
+                    "2026-01-07T00:00:00.000Z",
+                    "2026-12-20T00:00:00.000Z",
+                ),
+            ],
+        )
+        conn.commit()
+        conn.close()
+
+        keys = [fake_key(i) for i in range(1, 7)]
+        proc = self.run_cli(
+            [
+                "--database",
+                str(self.db_path),
+                "--backup",
+                str(self.backup_path),
+                "--expected-count",
+                "6",
+            ],
+            stdin_text="\n".join(keys) + "\n",
+        )
+        self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+        summary = json.loads(proc.stdout)
+        self.assertEqual(summary["relayPoolsSelected"], 3)
+        self.assertEqual(
+            summary["relayAssignments"],
+            {"cf-active": 2, "cf-unknown": 2, "cf-null": 2},
+        )
+
+        conn = sqlite3.connect(str(self.db_path))
+        conn.row_factory = sqlite3.Row
+        rows = conn.execute(
+            "SELECT name, data FROM providerConnections WHERE provider = 'jina-reader' ORDER BY priority ASC"
+        ).fetchall()
+        conn.close()
+        self.assertEqual(
+            [json.loads(r["data"])["providerSpecificData"]["proxyPoolId"] for r in rows],
+            ["cf-active", "cf-unknown", "cf-null", "cf-active", "cf-unknown", "cf-null"],
+        )
+        self.assertEqual([r["name"] for r in rows], keys)
+
+    def test_vercel_fallback_only_when_no_usable_cloudflare_pool(self) -> None:
+        conn = sqlite3.connect(str(self.db_path))
+        conn.execute("DELETE FROM proxyPools")
+        conn.executemany(
+            """
+            INSERT INTO proxyPools (id, isActive, testStatus, data, createdAt, updatedAt)
+            VALUES (?, ?, ?, ?, ?, ?)
+            """,
+            [
+                (
+                    "cf-error",
+                    1,
+                    "error",
+                    json.dumps({"type": "cloudflare", "proxyUrl": "https://cf-err.example.invalid/r"}),
+                    "2026-01-01T00:00:00.000Z",
+                    "2026-12-20T00:00:00.000Z",
+                ),
+                (
+                    "cf-off",
+                    0,
+                    "active",
+                    json.dumps({"type": "cloudflare", "proxyUrl": "https://cf-off.example.invalid/r"}),
+                    "2026-01-02T00:00:00.000Z",
+                    "2026-12-20T00:00:00.000Z",
+                ),
+                (
+                    "vc-active-1",
+                    1,
+                    "active",
+                    json.dumps({"type": "vercel", "proxyUrl": "https://vc-1.example.invalid/r"}),
+                    "2026-01-03T00:00:00.000Z",
+                    "2026-12-20T00:00:00.000Z",
+                ),
+                (
+                    "vc-unknown",
+                    1,
+                    "unknown",
+                    json.dumps({"type": "vercel", "proxyUrl": "https://vc-unk.example.invalid/r"}),
+                    "2026-01-04T00:00:00.000Z",
+                    "2026-12-20T00:00:00.000Z",
+                ),
+                (
+                    "vc-null",
+                    1,
+                    None,
+                    json.dumps({"type": "vercel", "proxyUrl": "https://vc-null.example.invalid/r"}),
+                    "2026-01-05T00:00:00.000Z",
+                    "2026-12-20T00:00:00.000Z",
+                ),
+                (
+                    "vc-active-2",
+                    1,
+                    "active",
+                    json.dumps({"type": "vercel", "proxyUrl": "https://vc-2.example.invalid/r"}),
+                    "2026-01-06T00:00:00.000Z",
+                    "2026-12-20T00:00:00.000Z",
+                ),
+            ],
+        )
+        conn.commit()
+        conn.close()
+
+        keys = [fake_key(i) for i in range(1, 5)]
+        proc = self.run_cli(
+            [
+                "--database",
+                str(self.db_path),
+                "--backup",
+                str(self.backup_path),
+                "--expected-count",
+                "4",
+            ],
+            stdin_text="\n".join(keys) + "\n",
+        )
+        self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+        summary = json.loads(proc.stdout)
+        self.assertEqual(summary["relayPoolsSelected"], 2)
+        self.assertEqual(summary["relayAssignments"], {"vc-active-1": 2, "vc-active-2": 2})
+
+    def test_fake_key_as_name_and_apikey_never_leaked_including_errors(self) -> None:
+        old_secret = "jina_old_secret_name_and_key_0001"
+        new_secret_1 = "jina_new_secret_name_and_key_0001"
+        new_secret_2 = "jina_new_secret_name_and_key_0002"
+        all_secrets = (old_secret, new_secret_1, new_secret_2)
+
+        conn = sqlite3.connect(str(self.db_path))
+        conn.execute(
+            "UPDATE providerConnections SET name = ?, data = ? WHERE id = 'old-jina-01'",
+            (old_secret, json.dumps({"apiKey": old_secret, "testStatus": "active"})),
+        )
+        conn.commit()
+        conn.close()
+
+        # Success replace
+        proc = self.run_cli(
+            [
+                "--database",
+                str(self.db_path),
+                "--backup",
+                str(self.backup_path),
+                "--expected-count",
+                "2",
+            ],
+            stdin_text=f"{new_secret_1}\n{new_secret_2}\n",
+        )
+        self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+        for secret in all_secrets:
+            self.assertNotIn(secret, proc.stdout)
+            self.assertNotIn(secret, proc.stderr)
+
+        # Success activate
+        act_proc = self.run_cli(
+            [
+                "--database",
+                str(self.db_path),
+                "--expected-count",
+                "2",
+                "--activate",
+            ]
+        )
+        self.assertEqual(act_proc.returncode, 0, msg=act_proc.stderr)
+        for secret in all_secrets:
+            self.assertNotIn(secret, act_proc.stdout)
+            self.assertNotIn(secret, act_proc.stderr)
+
+        # Error paths: backup collision, count mismatch, activation mismatch, corrupt DB, missing DB
+        error_runs = [
+            (
+                ["--database", str(self.db_path), "--backup", str(self.backup_path), "--expected-count", "2"],
+                f"{new_secret_1}\n{new_secret_2}\n",
+            ),
+            (
+                ["--database", str(self.db_path), "--backup", str(self.root / "b2.json"), "--expected-count", "99"],
+                f"{new_secret_1}\n{new_secret_2}\n",
+            ),
+            (
+                ["--database", str(self.db_path), "--expected-count", "99", "--activate"],
+                None,
+            ),
+        ]
+        for args, stdin_text in error_runs:
+            err_proc = self.run_cli(args, stdin_text=stdin_text)
+            self.assertNotEqual(err_proc.returncode, 0)
+            for secret in all_secrets:
+                self.assertNotIn(secret, err_proc.stdout)
+                self.assertNotIn(secret, err_proc.stderr)
+
+        self.db_path.write_text("not-sqlite", encoding="utf-8")
+        corrupt_proc = self.run_cli(
+            ["--database", str(self.db_path), "--backup", str(self.root / "b3.json"), "--expected-count", "1"],
+            stdin_text=f"{new_secret_1}\n",
+        )
+        self.assertNotEqual(corrupt_proc.returncode, 0)
+        for secret in all_secrets:
+            self.assertNotIn(secret, corrupt_proc.stdout)
+            self.assertNotIn(secret, corrupt_proc.stderr)
+
+        self.db_path.unlink()
+        missing_proc = self.run_cli(
+            ["--database", str(self.db_path), "--backup", str(self.root / "b4.json"), "--expected-count", "1"],
+            stdin_text=f"{new_secret_1}\n",
+        )
+        self.assertNotEqual(missing_proc.returncode, 0)
+        for secret in all_secrets:
+            self.assertNotIn(secret, missing_proc.stdout)
+            self.assertNotIn(secret, missing_proc.stderr)
 
     def test_empty_or_missing_proxy_url_relays_rejected(self) -> None:
         conn = sqlite3.connect(str(self.db_path))

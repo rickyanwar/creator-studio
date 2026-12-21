@@ -5,6 +5,7 @@ pacing. See image_downloader.py's Mode 5 section for what each Pinterest URL
 shape (profile/board/pin) actually returns.
 """
 
+import hashlib
 import logging
 from datetime import datetime, timezone
 from pathlib import Path
@@ -19,6 +20,53 @@ logger = logging.getLogger(__name__)
 # gallery floor would reject too many genuinely usable pins.
 _MIN_SIZE = (400, 400)
 _CANDIDATES_PER_TICK = 3
+_CURATED_SOURCES_PER_CALL = 3
+_FETCH_CANDIDATES_LIMIT = 100
+_REJECTED_PIN_KEY_PREFIX = "pinterest:rejected:v1"
+_REJECTED_PIN_TTL_SECONDS = 24 * 60 * 60
+
+
+def _rejected_pin_key(fanpage_id: int, dedup_url: str) -> str:
+    digest = hashlib.sha256(dedup_url.encode("utf-8")).hexdigest()
+    return f"{_REJECTED_PIN_KEY_PREFIX}:{fanpage_id}:{digest}"
+
+
+def _rejected_pin_urls(fanpage_id: int, image_urls: list[str]) -> set[str]:
+    """Return _dedup_key(url) values currently marked rejected in Redis for this
+    fanpage using a single MGET. Fails open when Redis is unavailable or errors."""
+    if not image_urls:
+        return set()
+    from app.services import image_downloader
+
+    r = image_downloader._redis()
+    if r is None:
+        return set()
+    dedup_urls = [image_downloader._dedup_key(u) for u in image_urls]
+    keys = [_rejected_pin_key(fanpage_id, d) for d in dedup_urls]
+    try:
+        values = r.mget(keys)
+    except Exception as exc:
+        logger.debug("Pinterest: Redis rejected-pin MGET failed: %s", exc)
+        return set()
+    if not values:
+        return set()
+    return {dedup for dedup, val in zip(dedup_urls, values) if val}
+
+
+def _mark_rejected_pin(fanpage_id: int, image_url: str) -> None:
+    """Remember a rejected pin for 24 h per fanpage unless the vision breaker is open."""
+    from app.services import image_downloader, vision_breaker
+
+    if vision_breaker.is_open():
+        return
+    r = image_downloader._redis()
+    if r is None:
+        return
+    dedup = image_downloader._dedup_key(image_url)
+    try:
+        r.set(_rejected_pin_key(fanpage_id, dedup), "1", ex=_REJECTED_PIN_TTL_SECONDS)
+    except Exception as exc:
+        logger.debug("Pinterest: Redis rejected-pin SET failed: %s", exc)
 
 
 def _existing_pinterest_urls(db) -> set[str]:
@@ -77,11 +125,21 @@ def _recent_pinterest_topics(db, fanpage) -> list[str]:
     return out[:_RECENT_TOPICS_LIMIT]
 
 
-def collect_new_candidates(db, fanpage, mode: str, limit: int = _CANDIDATES_PER_TICK):
+def collect_new_candidates(
+    db,
+    fanpage,
+    mode: str,
+    limit: int = _CANDIDATES_PER_TICK,
+    attempted: set[str] | frozenset[str] | None = None,
+):
     """Returns list[(PinCandidate, source_type, source_ref)] not already in
-    gallery_images. "both" tries ai_keyword first, falling back to the
-    curated PinterestSource rotation only when that yields nothing new —
-    mirrors Mode 4's own "both" ordering (discussion.py's _create_one)."""
+    gallery_images (or in the sweep-local `attempted` set). "both" tries
+    ai_keyword first, falling back to the curated PinterestSource rotation only
+    when that yields nothing new — mirrors Mode 4's own "both" ordering
+    (discussion.py's _create_one)."""
+    if limit <= 0:
+        return []
+
     from app.services.image_downloader import (
         classify_pinterest_url, fetch_profile_boards, fetch_board_pins, fetch_pin,
         search_pinterest_candidates, _dedup_key,
@@ -89,18 +147,38 @@ def collect_new_candidates(db, fanpage, mode: str, limit: int = _CANDIDATES_PER_
     from app.services.news_copywriter import generate_pinterest_search_keyword
     from app.config import get_settings
 
-    def _dedup(cands):
-        seen = _existing_pinterest_urls(db)
-        out = []
+    def _base_seen() -> set[str]:
+        seen = {_dedup_key(u) for u in _existing_pinterest_urls(db) if u}
+        if attempted:
+            seen.update(_dedup_key(u) for u in attempted if u)
+        return seen
+
+    def _filter_candidates(cands, seen: set[str], max_take: int):
+        if max_take <= 0 or not cands:
+            return []
+        unique_unseen = []
         for c in cands:
+            if c is None or not getattr(c, "image_url", None):
+                continue
             key = _dedup_key(c.image_url)
             if key in seen:
                 continue
             seen.add(key)
+            unique_unseen.append(c)
+        if not unique_unseen:
+            return []
+        rejected = _rejected_pin_urls(fanpage.id, [c.image_url for c in unique_unseen])
+        out = []
+        for c in unique_unseen:
+            if _dedup_key(c.image_url) in rejected:
+                continue
             out.append(c)
-            if len(out) >= limit:
+            if len(out) >= max_take:
                 break
         return out
+
+    def _dedup(cands):
+        return _filter_candidates(cands, _base_seen(), limit)
 
     def _try_ai_keyword():
         try:
@@ -112,7 +190,7 @@ def collect_new_candidates(db, fanpage, mode: str, limit: int = _CANDIDATES_PER_
         s = get_settings()
         search_url = s.pinterest_search_url_template.format(query=quote(keyword))
         try:
-            cands = search_pinterest_candidates(search_url)
+            cands = search_pinterest_candidates(search_url, limit=_FETCH_CANDIDATES_LIMIT)
         except Exception as exc:
             logger.warning("Pinterest: AI-keyword search failed for %r (fanpage %d): %s", keyword, fanpage.id, exc)
             return []
@@ -121,35 +199,39 @@ def collect_new_candidates(db, fanpage, mode: str, limit: int = _CANDIDATES_PER_
     def _try_curated():
         from app.models.pinterest_sources import PinterestSource
 
-        source = (
+        sources = (
             db.query(PinterestSource)
             .filter_by(fanpage_id=fanpage.id, is_active=True)
             .order_by(PinterestSource.last_used_at.asc().nullsfirst(), PinterestSource.id.asc())
-            .first()
+            .limit(_CURATED_SOURCES_PER_CALL)
+            .all()
         )
-        if not source:
-            return []
-        try:
-            kind = classify_pinterest_url(source.source_url)
-            if kind == "pin":
-                pin = fetch_pin(source.source_url)
-                cands = [pin] if pin else []
-            elif kind == "profile":
-                cands = []
-                for board_url in fetch_profile_boards(source.source_url)[:3]:
-                    cands.extend(fetch_board_pins(board_url))
-                    if len(cands) >= limit * 2:
-                        break
-            else:
-                cands = fetch_board_pins(source.source_url)
-        except Exception as exc:
-            logger.warning("Pinterest: curated fetch failed for source %d (%s): %s", source.id, source.source_url, exc)
-            return []
+        for source in sources:
+            try:
+                kind = classify_pinterest_url(source.source_url)
+                if kind == "pin":
+                    pin = fetch_pin(source.source_url)
+                    cands = _dedup([pin] if pin else [])
+                elif kind == "profile":
+                    seen = _base_seen()
+                    cands = []
+                    for board_url in fetch_profile_boards(source.source_url)[:3]:
+                        board_cands = fetch_board_pins(board_url, limit=_FETCH_CANDIDATES_LIMIT)
+                        cands.extend(_filter_candidates(board_cands, seen, limit - len(cands)))
+                        if len(cands) >= limit:
+                            break
+                else:
+                    cands = _dedup(fetch_board_pins(source.source_url, limit=_FETCH_CANDIDATES_LIMIT))
+            except Exception as exc:
+                logger.warning("Pinterest: curated fetch failed for source %d (%s): %s", source.id, source.source_url, exc)
+                return []
 
-        source.last_used_at = datetime.now(timezone.utc).replace(tzinfo=None)
-        source.times_used = (source.times_used or 0) + 1
-        db.commit()
-        return [(c, "curated", source.source_url) for c in _dedup(cands)]
+            source.last_used_at = datetime.now(timezone.utc).replace(tzinfo=None)
+            source.times_used = (source.times_used or 0) + 1
+            db.commit()
+            if cands:
+                return [(c, "curated", source.source_url) for c in cands]
+        return []
 
     if mode == "ai_keyword":
         return _try_ai_keyword()
@@ -167,6 +249,13 @@ def build_idea_from_candidate(db, fanpage, candidate, source_type: str):
     on any rejection — download failure, usability-gate rejection
     (_fetch_and_store's classify_and_gate_image), a failed description
     fact-check, or an unidentifiable photo."""
+    from app.services import ai_doubt
+
+    with ai_doubt.track() as doubt:
+        return _build_idea_from_candidate(db, fanpage, candidate, source_type, doubt)
+
+
+def _build_idea_from_candidate(db, fanpage, candidate, source_type: str, doubt):
     from app.config import get_settings
     from app.models.gallery import GalleryImage
     from app.models.pinterest_content_ideas import PinterestContentIdea
@@ -194,6 +283,8 @@ def build_idea_from_candidate(db, fanpage, candidate, source_type: str):
     def _reject(reason: str):
         logger.info("Pinterest: candidate %s dropped: %s", candidate.image_url, reason)
         Path(item.local_path).unlink(missing_ok=True)
+        if not doubt.failed:
+            _mark_rejected_pin(fanpage.id, candidate.image_url)
         return None
 
     if not allow_low_quality and _is_low_quality_photo(image_bytes):
