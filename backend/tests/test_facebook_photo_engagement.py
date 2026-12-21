@@ -152,6 +152,47 @@ def _html_for(**payload_kwargs) -> str:
     return _make_html(canonical, [_wrap_sjs(_gpfans_payload(**payload_kwargs))], og_url=og_url, title=title)
 
 
+def _wrap_compact_post(
+    canonical_url: str | None,
+    story_items: list[dict],
+    *,
+    post_id: str = POST_ID_1,
+    og_url: str | None = None,
+    og_image: str | None = None,
+    title: str = "GPfans | Facebook",
+    outer_comment: str = "",
+) -> str:
+    envelope = {
+        "title": title,
+        "canonical": canonical_url,
+        "og_url": og_url,
+        "og_image": og_image,
+        "payload": {"post_id": post_id, "story": story_items},
+    }
+    encoded = json.dumps(envelope).replace("<", r"\u003c")
+    return f'<html><body>{outer_comment}<pre id="studio-compact-reader-result">{encoded}</pre></body></html>'
+
+
+def _compact_html_for(**payload_kwargs) -> str:
+    canonical = payload_kwargs.pop("canonical_url", CANONICAL_1)
+    og_url = payload_kwargs.pop("og_url", None)
+    og_image = payload_kwargs.pop("og_image", None)
+    title = payload_kwargs.pop("title", "GPfans | Facebook")
+    outer_comment = payload_kwargs.pop("outer_comment", "")
+    post_id = payload_kwargs.get("post_id", POST_ID_1)
+    payload = _gpfans_payload(**payload_kwargs)
+    node_v2 = payload["require"][0][3][0]["__bbox"]["result"]["data"]["node_v2"]
+    return _wrap_compact_post(
+        canonical,
+        [node_v2],
+        post_id=post_id,
+        og_url=og_url,
+        og_image=og_image,
+        title=title,
+        outer_comment=outer_comment,
+    )
+
+
 class _FakeRedis:
     def __init__(self) -> None:
         self.store: dict[str, str] = {}
@@ -427,7 +468,7 @@ def test_integer_bounds_and_strict_typing_in_parse_and_cache(monkeypatch):
     fake_redis.store[cache_key] = json.dumps({
         "status": "ok", "post_url": CANONICAL_1, "likes": max_pg, "comments": max_pg, "reactions": max_pg,
     })
-    fetch_mock = MagicMock(return_value=_html_for())
+    fetch_mock = MagicMock(return_value=_compact_html_for())
     monkeypatch.setattr("app.services.image_downloader._9router_fetch", fetch_mock)
     assert fetch_photo_engagement("GPfanscom", PHOTO_ID_1) == max_entry
     assert fetch_mock.call_count == 0
@@ -487,7 +528,7 @@ def test_missing_login_and_invalid_canonical_or_ownership():
     ],
 )
 def test_supported_source_routes_construct_expected_post_url(monkeypatch, source_ref, expected_route):
-    fetch_mock = MagicMock(return_value=_html_for())
+    fetch_mock = MagicMock(return_value=_compact_html_for())
     monkeypatch.setattr("app.services.image_downloader._9router_fetch", fetch_mock)
     monkeypatch.setattr(svc, "_redis_client", lambda: _FakeRedis())
 
@@ -496,7 +537,7 @@ def test_supported_source_routes_construct_expected_post_url(monkeypatch, source
     assert fetch_mock.call_args.args[0] == expected_route
     assert fetch_mock.call_args.kwargs == {
         "context": "facebook_photo_engagement",
-        "response_format": "html",
+        "response_format": "facebook-compact-post",
         "provider": "jina-reader",
         "timeout": svc._FETCH_TIMEOUT_SECONDS,
     }
@@ -569,7 +610,7 @@ def test_positive_and_negative_cache_and_cross_client_reuse(monkeypatch):
     monkeypatch.setattr(svc, "_redis_client", lambda: fake_redis)
 
     secret = "jina_secret_should_not_persist"
-    html = _make_html(CANONICAL_1, [_wrap_sjs(_gpfans_payload()), f"<!-- {secret} -->"])
+    html = _compact_html_for(outer_comment=f"<!-- {secret} -->")
     fetch_mock = MagicMock(return_value=html)
     monkeypatch.setattr("app.services.image_downloader._9router_fetch", fetch_mock)
 
@@ -596,7 +637,8 @@ def test_positive_and_negative_cache_and_cross_client_reuse(monkeypatch):
     assert fetch_mock.call_count == 2
 
     # Negative cache (15 minutes)
-    fetch_neg = MagicMock(return_value="<html>Login required</html>")
+    neg_compact = '<html><body><pre id="studio-compact-reader-result">{"error": "Expected public Facebook payload not available"}</pre></body></html>'
+    fetch_neg = MagicMock(return_value=neg_compact)
     monkeypatch.setattr("app.services.image_downloader._9router_fetch", fetch_neg)
     assert fetch_photo_engagement("GPfanscom", PHOTO_ID_2) is None
     assert fetch_photo_engagement("https://m.facebook.com/gpfanscom", PHOTO_ID_2) is None
@@ -619,7 +661,7 @@ def test_single_flight_claim_skips_without_polling_and_uses_token_lua_release(mo
         calls += 1
         entered.set()
         release_fetch.wait(timeout=2.0)
-        return _html_for()
+        return _compact_html_for()
 
     monkeypatch.setattr("app.services.image_downloader._9router_fetch", slow_fetch)
     t1_out: list[FacebookPhotoEngagement | None] = []
@@ -674,7 +716,7 @@ def test_transient_fetch_errors_redis_errors_and_programming_errors(monkeypatch)
 
     # Redis unavailability (ConnectionError / RedisError) still degrades safely to live fetch.
     monkeypatch.setattr(svc, "_redis_client", MagicMock(side_effect=RedisError("redis down")))
-    monkeypatch.setattr("app.services.image_downloader._9router_fetch", MagicMock(return_value=_html_for()))
+    monkeypatch.setattr("app.services.image_downloader._9router_fetch", MagicMock(return_value=_compact_html_for()))
     assert fetch_photo_engagement("GPfanscom", PHOTO_ID_1) == (
         FacebookPhotoEngagement(post_url=CANONICAL_1, likes=77, comments=3, reactions=102)
     )
@@ -684,7 +726,7 @@ def test_timeout_is_retried_once_and_other_errors_are_not(monkeypatch):
     monkeypatch.setattr(svc, "_redis_client", lambda: _FakeRedis())
     req = httpx.Request("POST", "https://router.example/v1/web/fetch")
 
-    slow_then_ok = MagicMock(side_effect=[httpx.ReadTimeout("timed out", request=req), _html_for()])
+    slow_then_ok = MagicMock(side_effect=[httpx.ReadTimeout("timed out", request=req), _compact_html_for()])
     monkeypatch.setattr("app.services.image_downloader._9router_fetch", slow_then_ok)
     assert fetch_photo_engagement("GPfanscom", PHOTO_ID_1).likes == 77
     assert slow_then_ok.call_count == 2
@@ -703,3 +745,57 @@ def test_timeout_is_retried_once_and_other_errors_are_not(monkeypatch):
 
 def test_claim_outlives_all_fetch_attempts():
     assert svc._CLAIM_TTL_SECONDS > svc._FETCH_ATTEMPTS * svc._FETCH_TIMEOUT_SECONDS
+
+
+def test_provider_balance_error_is_propagated_without_caching_a_miss(monkeypatch):
+    from app.services.image_downloader import WebFetchBalanceUnavailable
+
+    fake = _FakeRedis()
+    monkeypatch.setattr(svc, "_redis_client", lambda: fake)
+    monkeypatch.setattr("app.services.image_downloader._9router_fetch", MagicMock(
+        side_effect=WebFetchBalanceUnavailable("HTTP 402 Payment Required"),
+    ))
+    with pytest.raises(WebFetchBalanceUnavailable):
+        fetch_photo_engagement("GPfanscom", PHOTO_ID_1, fresh=True)
+    assert fake.store == {}
+
+
+def test_provider_unavailable_propagates_with_or_without_redis(monkeypatch):
+    from app.services.image_downloader import WebFetchUnavailable
+
+    fake = _FakeRedis()
+    monkeypatch.setattr(svc, "_redis_client", lambda: fake)
+    monkeypatch.setattr("app.services.image_downloader._9router_fetch", MagicMock(
+        side_effect=WebFetchUnavailable("HTTP 400 web_fetch_no_credentials"),
+    ))
+    with pytest.raises(WebFetchUnavailable):
+        fetch_photo_engagement("GPfanscom", PHOTO_ID_1, fresh=True)
+    assert fake.store == {}
+
+    # Redis down still propagates WebFetchUnavailable (e.g. 503) without caching or hiding outage
+    monkeypatch.setattr(svc, "_redis_client", MagicMock(side_effect=RedisError("redis down")))
+    monkeypatch.setattr("app.services.image_downloader._9router_fetch", MagicMock(
+        side_effect=WebFetchUnavailable("HTTP 503 web_fetch_upstream_unavailable"),
+    ))
+    with pytest.raises(WebFetchUnavailable):
+        fetch_photo_engagement("GPfanscom", PHOTO_ID_1, fresh=True)
+
+
+def test_422_from_9router_fetch_is_per_photo_miss_without_retry(monkeypatch):
+    from app.services import image_downloader
+
+    fake = _FakeRedis()
+    monkeypatch.setattr(svc, "_redis_client", lambda: fake)
+    monkeypatch.setattr(
+        "app.services.nine_router.get_nine_router_config",
+        lambda: SimpleNamespace(base_url="https://router.example/v1", api_key="k"),
+    )
+    monkeypatch.setattr(image_downloader, "_redis", lambda: None)
+    monkeypatch.setattr(image_downloader, "_log_fetch_event", MagicMock())
+    req = httpx.Request("POST", "https://router.example/v1/web/fetch")
+    post_422 = MagicMock(return_value=httpx.Response(422, json={"error": "Compact Facebook response unusable"}, request=req))
+    monkeypatch.setattr(image_downloader.httpx, "post", post_422)
+
+    assert fetch_photo_engagement("GPfanscom", PHOTO_ID_1, fresh=True) is None
+    assert post_422.call_count == 1
+    assert fake.store == {}

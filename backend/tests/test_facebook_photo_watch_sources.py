@@ -107,56 +107,45 @@ class _FakeRedis:
             return 0
 
 
-def _engagement_html(*, post_id: str, photo_id: str, likes: int, reactions: int, comments: int = 4) -> str:
-    payload = {
-        "__bbox": {
-            "result": {
-                "data": {
-                    "node_v2": {
-                        "__typename": "Story",
-                        "post_id": post_id,
-                        "actors": [{"id": "100064538800001", "url": "https://www.facebook.com/GPfanscom"}],
-                        "attachments": [{"media": {"id": photo_id, "__typename": "Photo"}}],
-                        "story_ufi_container": {
-                            "story": {
-                                "feedback_context": {
-                                    "feedback_target_with_context": {
-                                        "comet_ufi_summary_and_actions_renderer": {
-                                            "feedback": {
-                                                "reaction_count": {"count": reactions},
-                                                "top_reactions": {
-                                                    "edges": [
-                                                        {
-                                                            "reaction_count": likes,
-                                                            "node": {
-                                                                "id": "1635855486666999",
-                                                                "reaction_type": "LIKE",
-                                                                "localized_name": "Like",
-                                                            },
-                                                        }
-                                                    ]
-                                                },
-                                                "comment_rendering_instance": {
-                                                    "comments": {"total_count": comments}
-                                                },
-                                            }
-                                        }
-                                    }
-                                }
+def _engagement_compact_html(*, post_id: str, photo_id: str, likes: int, reactions: int, comments: int = 4) -> str:
+    story_node = {
+        "__typename": "Story",
+        "post_id": post_id,
+        "actors": [{"id": "100064538800001", "url": "https://www.facebook.com/GPfanscom"}],
+        "attachments": [{"media": {"id": photo_id, "__typename": "Photo"}}],
+        "feedback_target_with_context": {
+            "comet_ufi_summary_and_actions_renderer": {
+                "feedback": {
+                    "reaction_count": {"count": reactions},
+                    "top_reactions": {
+                        "edges": [
+                            {
+                                "reaction_count": likes,
+                                "node": {
+                                    "id": "1635855486666999",
+                                    "reaction_type": "LIKE",
+                                    "localized_name": "Like",
+                                },
                             }
-                        },
-                    }
+                        ]
+                    },
+                    "comment_rendering_instance": {
+                        "comments": {"total_count": comments}
+                    },
                 }
             }
-        }
+        },
     }
-    encoded = json.dumps(payload).replace("&", r"\u0026")
     canonical = f"https://www.facebook.com/GPfanscom/posts/{post_id}"
-    return (
-        f"<html><head><title>GPfans | Facebook</title>"
-        f'<link rel="canonical" href="{canonical}">'
-        f'</head><body><script type="application/json" data-sjs>{encoded}</script></body></html>'
-    )
+    envelope = {
+        "title": "GPfans | Facebook",
+        "canonical": canonical,
+        "og_url": canonical,
+        "og_image": None,
+        "payload": {"post_id": post_id, "story": [story_node]},
+    }
+    encoded = json.dumps(envelope).replace("<", r"\u003c")
+    return f'<html><body><pre id="studio-compact-reader-result">{encoded}</pre></body></html>'
 
 
 # 8. a source with minimum_likes None writes no watch rows and reads no engagement
@@ -375,8 +364,8 @@ def test_fetch_photo_engagement_fresh_ignores_cached_value_and_updates_cache(mon
     canonical = f"https://www.facebook.com/GPfanscom/posts/{post_id}"
 
     fetch_mock = MagicMock(side_effect=[
-        _engagement_html(post_id=post_id, photo_id=photo_id, likes=25, reactions=40),
-        _engagement_html(post_id=post_id, photo_id=photo_id, likes=210, reactions=275),
+        _engagement_compact_html(post_id=post_id, photo_id=photo_id, likes=25, reactions=40),
+        _engagement_compact_html(post_id=post_id, photo_id=photo_id, likes=210, reactions=275),
     ])
     monkeypatch.setattr("app.services.image_downloader._9router_fetch", fetch_mock)
 

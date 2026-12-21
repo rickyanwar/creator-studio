@@ -250,6 +250,69 @@ def _log_fetch_event(
         logger.debug("Gallery: fetch-event logging failed (non-fatal)", exc_info=True)
 
 
+class WebFetchUnavailable(RuntimeError):
+    """The configured web-fetch provider or router is unavailable."""
+
+
+class WebFetchBalanceUnavailable(WebFetchUnavailable):
+    """The configured web-fetch provider has returned HTTP 402."""
+
+
+_COMPACT_UNAVAILABLE_400_PATTERNS = (
+    ("unsupported format", "web_fetch_unsupported_format"),
+    ("no credentials", "web_fetch_no_credentials"),
+)
+
+
+def _response_error_text(resp: httpx.Response) -> str:
+    """Extract lowercase error text from an HTTP error response for fixed-code classification."""
+    try:
+        body = resp.json()
+    except Exception:
+        body = None
+    if isinstance(body, dict):
+        err = body.get("error")
+        if isinstance(err, dict):
+            msg = err.get("message")
+            if isinstance(msg, str):
+                return msg.lower()
+        elif isinstance(err, str):
+            return err.lower()
+        for key in ("message", "detail"):
+            val = body.get(key)
+            if isinstance(val, str):
+                return val.lower()
+    try:
+        return (resp.text or "").lower()
+    except Exception:
+        return ""
+
+
+def _compact_unavailable_code(resp: httpx.Response) -> str | None:
+    """Return a safe fixed error code when a compact web-fetch response reflects a router/provider outage."""
+    status = getattr(resp, "status_code", None)
+    if not isinstance(status, int) or isinstance(status, bool):
+        return None
+    if status == 400:
+        err_text = _response_error_text(resp)
+        for needle, code in _COMPACT_UNAVAILABLE_400_PATTERNS:
+            if needle in err_text:
+                return code
+        return None
+    if status == 401:
+        return "web_fetch_unauthorized"
+    if status == 403:
+        return "web_fetch_forbidden"
+    if status == 429:
+        return "web_fetch_rate_limited"
+    if 500 <= status <= 599:
+        return "web_fetch_upstream_unavailable"
+    return None
+
+
+WEB_FETCH_BALANCE_PAUSE_SECONDS = 15 * 60
+
+
 class SourceBlocked(RuntimeError):
     """Raised when an upstream photo source serves an anti-bot challenge page."""
 
@@ -530,6 +593,9 @@ def _9router_fetch_markdown(
     return _9router_fetch(search_url, context=context, keyword=keyword, niche=niche)
 
 
+_COMPACT_TOKEN_LIMIT = 30_000
+
+
 def _9router_fetch(
     search_url: str, context: str = "unknown", keyword: str | None = None, niche: str | None = None,
     *, response_format: str | None = None, provider: str | None = None, timeout: float = 60.0,
@@ -542,6 +608,7 @@ def _9router_fetch(
     (gallery search, editorial fact-check, event date/time detection, ...)."""
     import time
 
+    from app.services.facebook_photo_compact import COMPACT_FORMATS
     from app.services.nine_router import get_nine_router_config
 
     jina_keys = (GETTY_BLOCK_KEY, GETTY_PAUSE_KEY)
@@ -557,7 +624,17 @@ def _9router_fetch(
 
     started = time.monotonic()
     error_message: str | None = None
-    payload = {"url": search_url, "provider": provider or settings.gallery_fetch_provider}
+    fetch_provider = provider or settings.gallery_fetch_provider
+    balance_key = f"webfetch:balance:{hashlib.sha256(base.encode()).hexdigest()}:{fetch_provider}"
+    redis_client = _redis()
+    if redis_client is not None:
+        try:
+            paused = bool(redis_client.exists(balance_key))
+        except Exception:
+            paused = False
+        if paused:
+            raise WebFetchBalanceUnavailable(f"HTTP 402 Payment Required: {fetch_provider} balance cooldown")
+    payload = {"url": search_url, "provider": fetch_provider}
     if response_format:
         payload["format"] = response_format
     try:
@@ -570,11 +647,44 @@ def _9router_fetch(
             json=payload,
             timeout=timeout,
         )
+        if resp.status_code == 402:
+            if redis_client is not None:
+                try:
+                    redis_client.set(balance_key, "1", ex=WEB_FETCH_BALANCE_PAUSE_SECONDS)
+                except Exception:
+                    logger.debug("Web fetch: could not store balance cooldown", exc_info=True)
+            logger.warning("Web fetch: provider %s returned HTTP 402; retry in %d min",
+                           fetch_provider, WEB_FETCH_BALANCE_PAUSE_SECONDS // 60)
+            raise WebFetchBalanceUnavailable(f"HTTP 402 Payment Required: {fetch_provider} balance unavailable")
+        is_compact = response_format in COMPACT_FORMATS
+        if is_compact:
+            unavailable_code = _compact_unavailable_code(resp)
+            if unavailable_code is not None:
+                raise WebFetchUnavailable(f"HTTP {resp.status_code} {unavailable_code}")
         resp.raise_for_status()
         data = resp.json()
         if isinstance(data, dict) and data.get("error"):
             raise RuntimeError(f"Router web-fetch error: {data['error']}")
-        text = (data.get("content") or {}).get("text", "") if isinstance(data, dict) else ""
+        if is_compact:
+            if not isinstance(data, dict):
+                raise RuntimeError("Compact web fetch returned malformed response")
+            usage = data.get("usage")
+            tokens = usage.get("tokens") if isinstance(usage, dict) else None
+            if isinstance(tokens, int) and not isinstance(tokens, bool) and tokens >= 0:
+                logger.info("Web fetch: context=%s provider=%s tokens=%d", context, fetch_provider, tokens)
+                if tokens > _COMPACT_TOKEN_LIMIT:
+                    raise RuntimeError("Compact web fetch exceeded 30,000 token limit")
+            content = data.get("content")
+            if content is not None and not isinstance(content, dict):
+                raise RuntimeError("Compact web fetch returned malformed content")
+            raw_text = content.get("text", "") if isinstance(content, dict) else ""
+            if raw_text is None:
+                raw_text = ""
+            elif not isinstance(raw_text, str):
+                raise RuntimeError("Compact web fetch returned malformed content")
+            text = raw_text
+        else:
+            text = (data.get("content") or {}).get("text", "") if isinstance(data, dict) else ""
         if is_getty:
             if _is_bot_check_page(text):
                 _mark_getty_blocked(jina_keys)

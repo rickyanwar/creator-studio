@@ -50,9 +50,9 @@ _MAX_COUNT_DIGITS = len(str(_PG_INT_MAX))
 
 _POSITIVE_CACHE_TTL_SECONDS = 60 * 60
 _NEGATIVE_CACHE_TTL_SECONDS = 15 * 60
-_CLAIM_TTL_SECONDS = 75  # must outlive every fetch attempt below
+_CLAIM_TTL_SECONDS = 110  # must outlive two 50s fetch attempts below
 _REDIS_SOCKET_TIMEOUT_SECONDS = 1.0
-_FETCH_TIMEOUT_SECONDS = 30.0
+_FETCH_TIMEOUT_SECONDS = 50.0
 _FETCH_ATTEMPTS = 2  # a timeout is retried once: the page is usually ready by then
 _CACHE_KEY_PREFIX = "fb_photo_engagement:v1"
 _CLAIM_KEY_PREFIX = "fb_photo_engagement:lock:v1"
@@ -541,18 +541,20 @@ def _release_claim(client, lock_key: str, token: str) -> None:
 
 
 def _fetch_post_html(post_route: str) -> str:
-    """Fetch the post page; only a timeout is retried, any other error goes to the caller."""
+    """Fetch the compact post page; only a timeout is retried, any other error goes to the caller."""
+    from app.services.facebook_photo_compact import COMPACT_POST_FORMAT, decode_compact_post_html
     from app.services.image_downloader import _9router_fetch
 
     for attempt in range(1, _FETCH_ATTEMPTS + 1):
         try:
-            return _9router_fetch(
+            raw = _9router_fetch(
                 post_route,
                 context="facebook_photo_engagement",
-                response_format="html",
+                response_format=COMPACT_POST_FORMAT,
                 provider="jina-reader",
                 timeout=_FETCH_TIMEOUT_SECONDS,
             )
+            return decode_compact_post_html(raw)
         except httpx.TimeoutException:
             if attempt == _FETCH_ATTEMPTS:
                 raise
@@ -564,6 +566,8 @@ def fetch_photo_engagement(page_url: str, photo_id: str, *, fresh: bool = False)
     """Fetch public Facebook photo engagement with bounded Redis cache and single-flight claim.
 
     `fresh` ignores the cached value (a re-check needs the current number) but still stores the new one."""
+    from app.services.image_downloader import WebFetchUnavailable
+
     target = _parse_input_target(page_url, photo_id)
     if target is None:
         return None
@@ -603,6 +607,8 @@ def fetch_photo_engagement(page_url: str, photo_id: str, *, fresh: bool = False)
     try:
         try:
             html = _fetch_post_html(post_route)
+        except WebFetchUnavailable:
+            raise
         except _TRANSIENT_FETCH_ERRORS as exc:
             logger.warning(
                 "Facebook photo engagement: live fetch failed for %s/%s (%s)",

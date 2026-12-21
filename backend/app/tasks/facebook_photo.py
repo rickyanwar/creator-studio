@@ -129,12 +129,13 @@ def _fetch_grid(db, source: _Source, limit: int) -> list:
     """The source's unseen grid photos; the source moves to the end of the rotation."""
     from app.models.facebook_photo_sources import FacebookPhotoSource
     from app.services.facebook_photo_source import fetch_photo_candidates, _seen_fbids
+    from app.services.image_downloader import WebFetchUnavailable
 
     seen_fbids = _seen_fbids(db, source.fanpage_id)
     release_read_tx(db)
     try:
         candidates = fetch_photo_candidates(source.page_url, limit=limit, skip_fbids=seen_fbids)
-    except SoftTimeLimitExceeded:
+    except (SoftTimeLimitExceeded, WebFetchUnavailable):
         raise
     except Exception as exc:
         logger.error("Facebook photo: candidate fetch failed for source %d (%s): %s", source.id, source.page_url, exc)
@@ -166,11 +167,12 @@ def _build_idea(db, fanpage, source: _Source, candidate, **kwargs) -> bool:
 
 def _read_engagement(db, source: _Source, fbid: str, **kwargs):
     from app.services.facebook_photo_engagement import fetch_photo_engagement
+    from app.services.image_downloader import WebFetchUnavailable
 
     release_read_tx(db)
     try:
         return fetch_photo_engagement(source.page_url, fbid, **kwargs)
-    except SoftTimeLimitExceeded:
+    except (SoftTimeLimitExceeded, WebFetchUnavailable):
         raise
     except Exception as exc:
         logger.warning("Facebook photo: engagement fetch failed for source %d fbid=%s: %s", source.id, fbid, exc)
@@ -181,6 +183,7 @@ def _check_watched(db, source: _Source, deadline: float) -> dict:
     """Read new counts for the source's due photos; returns the engagements by fbid."""
     from app.services.facebook_photo_source import _seen_fbids
     from app.services.facebook_photo_watch import due_for_check, record_check, watched
+    from app.services.image_downloader import WebFetchUnavailable
 
     now = _utcnow()
     due = due_for_check(watched(db, source.id, _seen_fbids(db, source.fanpage_id), now), source.minimum, now)
@@ -189,7 +192,11 @@ def _check_watched(db, source: _Source, deadline: float) -> dict:
     for watch_id, fbid in planned:
         if time.monotonic() >= deadline:
             break
-        engagement = _read_engagement(db, source, fbid, fresh=True)
+        try:
+            engagement = _read_engagement(db, source, fbid, fresh=True)
+        except WebFetchUnavailable as exc:
+            logger.warning("Facebook photo: source %d re-check deferred (%s)", source.id, exc)
+            raise
         record_check(db, watch_id, _engagement_count(engagement), _utcnow())
         checked += 1
         if engagement is not None:
@@ -211,26 +218,40 @@ def _ready_photos(db, source: _Source) -> list[tuple]:
     ]
 
 
-def _topup_watched(db, fanpage, room: int, deadline: float) -> int:
+def _topup_watched(db, fanpage, room: int, deadline: float) -> tuple[int, bool]:
     """Sources with a minimum: check every due photo, then stage the photos with the most reactions of all sources.
 
     The checks also run while the idea queue is full (`room` 0), otherwise the 30 hours would pass unseen.
+    Returns `(created_count, provider_unavailable)`.
     """
     from app.services.facebook_photo_watch import remember
+    from app.services.image_downloader import WebFetchUnavailable
 
     ready, engagements = [], {}
-    for source in _sources_in_rotation(db, fanpage.id, with_minimum=True):
-        remember(db, source.id, _fetch_grid(db, source, _GRID_LIMIT))
-        engagements[source.id] = _check_watched(db, source, deadline)
-        ready += _ready_photos(db, source)
+    try:
+        for source in _sources_in_rotation(db, fanpage.id, with_minimum=True):
+            remember(db, source.id, _fetch_grid(db, source, _GRID_LIMIT))
+            engagements[source.id] = _check_watched(db, source, deadline)
+            ready += _ready_photos(db, source)
+    except WebFetchUnavailable as exc:
+        logger.warning("Facebook photo: fanpage %d watched fetch deferred (%s)", fanpage.id, exc)
+        return 0, True
+
     created = 0
     for _count, source, candidate in sorted(ready, key=lambda item: -item[0]):
         if created >= room:
             break
         # Counted in an earlier sweep that had no room left: read the counters again for the idea row.
-        engagement = engagements[source.id].get(candidate.fbid) or _read_engagement(db, source, candidate.fbid)
+        try:
+            engagement = engagements[source.id].get(candidate.fbid) or _read_engagement(db, source, candidate.fbid)
+        except WebFetchUnavailable as exc:
+            logger.warning(
+                "Facebook photo: fanpage %d ready photo %s deferred (%s)",
+                fanpage.id, candidate.fbid, exc,
+            )
+            return created, True
         created += _build_idea(db, fanpage, source, candidate, engagement=engagement)
-    return created
+    return created, False
 
 
 def _topup_queue(db, fanpage, deadline: float | None = None) -> int:
@@ -239,6 +260,7 @@ def _topup_queue(db, fanpage, deadline: float | None = None) -> int:
     how many were added. Sources with a minimum go first: their photos expire."""
     from sqlalchemy import func
     from app.models.facebook_photo_ideas import FacebookPhotoIdea
+    from app.services.image_downloader import WebFetchUnavailable
 
     fanpage_id = fanpage.id
     pending_count = (
@@ -248,14 +270,21 @@ def _topup_queue(db, fanpage, deadline: float | None = None) -> int:
     ) or 0
     room = max(_MIN_QUEUE_SIZE - pending_count, 0)
     own_deadline = time.monotonic() + _CHECK_BUDGET_SECONDS
-    created = _topup_watched(db, fanpage, room, min(own_deadline, deadline) if deadline else own_deadline)
+    created, provider_unavailable = _topup_watched(
+        db, fanpage, room, min(own_deadline, deadline) if deadline else own_deadline,
+    )
 
-    if created >= room:
+    if provider_unavailable or created >= room:
         return created
     for source in _sources_in_rotation(db, fanpage_id, with_minimum=False):
         if created >= room:
             break
-        for candidate in _fetch_grid(db, source, _TOPUP_BATCH):
+        try:
+            candidates = _fetch_grid(db, source, _TOPUP_BATCH)
+        except WebFetchUnavailable as exc:
+            logger.warning("Facebook photo: source %d fetch deferred (%s)", source.id, exc)
+            break
+        for candidate in candidates:
             if created >= room:
                 break
             created += _build_idea(db, fanpage, source, candidate)

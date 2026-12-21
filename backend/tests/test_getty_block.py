@@ -163,17 +163,19 @@ def test_getty_since_is_kept_on_second_detection_and_cleared_on_normal_page():
         assert getty_paused() is False
 
 
-def test_non_getty_host_with_bot_check_text_returns_unchanged_and_touches_no_redis():
+def test_non_getty_host_with_bot_check_text_returns_unchanged_and_sets_no_pause_keys():
+    fake = FakeRedis()
     wall = "Title: Just a moment...\nPerforming security verification"
     flickr_url = "https://www.flickr.com/search/?text=test"
 
-    with patch("app.services.image_downloader._redis", side_effect=AssertionError("Redis must not be called")), \
+    with patch("app.services.image_downloader._redis", return_value=fake), \
          patch("app.services.nine_router.get_nine_router_config", return_value=_router_cfg()), \
          patch("app.services.image_downloader.httpx.post", return_value=_fake_router_response(wall)), \
          patch("app.services.image_downloader._log_fetch_event") as mock_log:
         text = _9router_fetch(flickr_url, context="gallery", keyword="test")
 
     assert text == wall
+    assert fake.data == {}
     assert mock_log.call_args[0][4] is None
 
 
@@ -357,3 +359,29 @@ def test_gallery_source_status_endpoint(client, db_session, tmp_path):
         "getty_blocked_since": since_iso,
         "last_getty_photo_at": getty_dt.replace(tzinfo=timezone.utc).isoformat(),
     }
+
+
+def test_web_fetch_payment_required_cools_down_only_the_affected_provider():
+    import httpx
+    from app.services.image_downloader import WebFetchBalanceUnavailable, WEB_FETCH_BALANCE_PAUSE_SECONDS
+
+    fake = FakeRedis()
+    request = httpx.Request("POST", "http://router.local/v1/web/fetch")
+    payment_required = httpx.Response(402, request=request)
+    url = "https://example.com/photos"
+    with patch("app.services.image_downloader._redis", return_value=fake), \
+         patch("app.services.nine_router.get_nine_router_config", return_value=_router_cfg()), \
+         patch("app.services.image_downloader.httpx.post", side_effect=[payment_required, _fake_router_response("other"), _fake_router_response("recovered")]) as post, \
+         patch("app.services.image_downloader._log_fetch_event") as fetch_log:
+        with pytest.raises(WebFetchBalanceUnavailable, match="402"):
+            _9router_fetch(url, provider="jina-reader")
+        assert len(fake.data) == 1
+        key = next(iter(fake.data))
+        assert fake.ttls[key] == WEB_FETCH_BALANCE_PAUSE_SECONDS
+        with pytest.raises(WebFetchBalanceUnavailable, match="402"):
+            _9router_fetch(url, provider="jina-reader")
+        assert post.call_count == fetch_log.call_count == 1
+        assert _9router_fetch(url, provider="tinyfish") == "other"
+        fake.delete(key)  # Redis expires the cooldown automatically in production.
+        assert _9router_fetch(url, provider="jina-reader") == "recovered"
+        assert post.call_count == fetch_log.call_count == 3

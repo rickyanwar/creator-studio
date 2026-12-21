@@ -229,7 +229,8 @@ def _parse_grid_candidates(html: str) -> list[FacebookPhotoCandidate]:
 def fetch_photo_candidates(
     page_url: str, limit: int = _CANDIDATES_PER_TICK, skip_fbids: set[str] | None = None,
 ) -> list[FacebookPhotoCandidate]:
-    """Fetch public grid HTML via Jina and return up to `limit` unseen viewer images."""
+    """Fetch compact public grid data via Jina and return up to `limit` unseen viewer images."""
+    from app.services.facebook_photo_compact import COMPACT_GRID_FORMAT, decode_compact_grid_html
     from app.services.image_downloader import _9router_fetch
 
     if limit <= 0:
@@ -237,10 +238,13 @@ def fetch_photo_candidates(
     base = _photos_url(page_url)
     separator = "&" if "?" in base else "?"
     for attempt in range(1, _FETCH_ATTEMPTS + 1):
-        html = _9router_fetch(
+        raw = _9router_fetch(
             f"{base}{separator}_cb={uuid.uuid4().hex[:10]}",
-            context="facebook_photo_source", response_format="html",
+            context="facebook_photo_source",
+            provider="jina-reader",
+            response_format=COMPACT_GRID_FORMAT,
         )
+        html = decode_compact_grid_html(raw)
         candidates = _parse_grid_candidates(html)
         if candidates:
             break

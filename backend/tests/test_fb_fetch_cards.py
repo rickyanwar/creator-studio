@@ -30,14 +30,20 @@ def test_bad_photos_url(raw):
         service._photos_url(raw)
 
 
+def _wrap_compact_grid(payload_obj: object) -> str:
+    encoded = json.dumps(payload_obj).replace("<", r"\u003c")
+    return f'<html><body><pre id="studio-compact-reader-result">{encoded}</pre></body></html>'
+
+
 def test_cache_busting_query_separator(monkeypatch):
-    fetch = MagicMock(return_value="<html>Login required</html>")
+    fetch = MagicMock(return_value=_wrap_compact_grid({"error": "Expected public Facebook payload not available"}))
     monkeypatch.setattr("app.services.image_downloader._9router_fetch", fetch)
     assert service.fetch_photo_candidates("https://m.facebook.com/profile.php?id=123") == []
     assert fetch.call_count == 3
     assert all("?id=123&sk=photos&_cb=" in call.args[0] for call in fetch.call_args_list)
     assert len({call.args[0] for call in fetch.call_args_list}) == 3
-    assert all(call.kwargs["response_format"] == "html" for call in fetch.call_args_list)
+    assert all(call.kwargs["provider"] == "jina-reader" for call in fetch.call_args_list)
+    assert all(call.kwargs["response_format"] == "facebook-compact-grid" for call in fetch.call_args_list)
 
 
 def test_grid_prefers_signed_viewer_url_and_skips_unusable_photos(monkeypatch):
@@ -62,15 +68,9 @@ def test_grid_prefers_signed_viewer_url_and_skips_unusable_photos(monkeypatch):
             {"node": {"node": node, "image": {"uri": thumbnail}}} for node in nodes
         ]}},
     }
-    payload = {"require": [["ScheduledServerJS", "handle", None, [
-        {"__bbox": {"profilePhoto": photo("100"), "style_renderer": collection}}
-    ]]]}
-    payload_json = json.dumps(payload).replace("&", r"\u0026")
-    html = f"""
-<script type="application/json" data-sjs>{{"viewer_image": invalid}}</script>
-<script type="application/json" data-sjs>{payload_json}</script>
-"""
-    fetch = MagicMock(side_effect=["<html>Login required</html>", html])
+    compact_html = _wrap_compact_grid({"payload": [{"profilePhoto": photo("100")}, collection]})
+    error_html = _wrap_compact_grid({"error": "Expected public Facebook payload not available"})
+    fetch = MagicMock(side_effect=[error_html, compact_html])
     monkeypatch.setattr("app.services.image_downloader._9router_fetch", fetch)
     candidates = service.fetch_photo_candidates("gpfansglobal", limit=2, skip_fbids={"201"})
     assert [(c.fbid, c.image_url, c.alt_text, c.viewer_size) for c in candidates] == [
