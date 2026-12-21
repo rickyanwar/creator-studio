@@ -326,25 +326,55 @@ def _caption_inputs(idea, title: str) -> tuple[str, str | None]:
     return title, None
 
 
+def _next_consumable_idea(db, fanpage_id: int):
+    """Return the oldest pending idea, marking any quote repeated by a recent job as used."""
+    from app.models.facebook_photo_ideas import FacebookPhotoIdea
+    from app.services.quote_dedup import find_repeated_quote
+
+    while True:
+        idea = (
+            db.query(FacebookPhotoIdea)
+            .filter(FacebookPhotoIdea.fanpage_id == fanpage_id, FacebookPhotoIdea.status == "pending")
+            .order_by(FacebookPhotoIdea.created_at.asc(), FacebookPhotoIdea.id.asc())
+            .first()
+        )
+        if not idea:
+            return None
+        if idea.category == "quote":
+            now = datetime.now(timezone.utc).replace(tzinfo=None)
+            match = find_repeated_quote(
+                db,
+                fanpage_id,
+                (idea.design_title,),
+                now=now,
+                exclude_idea_id=idea.id,
+                include_ideas=False,
+            )
+            if match:
+                idea.status = "used"
+                idea.used_at = now
+                db.commit()
+                logger.info(
+                    "Facebook photo: fanpage %d skipped repeated quote idea %d (matches %s)",
+                    fanpage_id, idea.id, match,
+                )
+                continue
+        return idea
+
+
 def _consume_one(db, fanpage) -> bool:
     """Pop the oldest pending idea into a PublishJob. Returns True if one
     was created. The idea's text is already final (rewritten into the
     fanpage's language at topup, then possibly hand-edited in the queue),
     so only the FB caption is written here. An AI failure leaves the idea
     pending for a later tick."""
-    from app.models.facebook_photo_ideas import FacebookPhotoIdea
     from app.models.publish_jobs import PublishJob, PublishJobStatus, ContentType, AIProvider
     from app.models.target_fanpages import PublishMode
     from app.services.ai_caption import build_caption_prompt, generate_caption
     from app.services.design_images import resolve_template
     from app.services.fanpage_caption import strip_credit_lines
 
-    idea = (
-        db.query(FacebookPhotoIdea)
-        .filter(FacebookPhotoIdea.fanpage_id == fanpage.id, FacebookPhotoIdea.status == "pending")
-        .order_by(FacebookPhotoIdea.created_at.asc(), FacebookPhotoIdea.id.asc())
-        .first()
-    )
+    idea = _next_consumable_idea(db, fanpage.id)
     if not idea:
         return False
 

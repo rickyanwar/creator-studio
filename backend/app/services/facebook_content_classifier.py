@@ -13,8 +13,9 @@ subject instead). Categories, matching the existing template pools:
                     Mode 4 discussion template's render contract
                     (design_title=question, design_subtitle=label,
                     design_caption=subject_name)
-  - "other"      → anything else (memes, plain photos, promos, schedules) →
-                    the caller rejects the candidate entirely, no idea row.
+  - "other"      → anything else (memes, plain photos, promos, schedules,
+                    statistics cards — owner 2026-12-21) → the caller rejects
+                    the candidate entirely, no idea row.
 """
 
 import json
@@ -36,6 +37,7 @@ class Classification(TypedDict):
     label: str              # "discussion" only: "DISCUSSION" | "HOT TAKE", else ""
     subject_name: str       # "discussion" only, else ""
     on_topic: bool          # always True unless a topic filter was given (see _TOPIC_FILTER)
+    statistics_card: bool   # True when graphic is mainly numbers/records to read or compare
 
 
 _PROMPT = (
@@ -50,19 +52,21 @@ _PROMPT = (
     "no speaker name, no surrounding quotation marks.\n"
     "  - `speaker`: the full name of the person who said it.\n"
     "  A nickname in quotes inside a name (e.g. Jon \"Bones\" Jones) is NOT a quote.\n"
-    '- "discussion": a debate/hot-take/ranking graphic meant to spark disagreement or opinions — '
-    "usually phrased as a question or a bold ranking claim. Extract:\n"
+    '- "discussion": a debate/hot-take graphic meant to spark disagreement or opinions — '
+    "usually phrased as a question or a bold opinion. Extract:\n"
     '  - `question`: the debate framed as a punchy question (rewrite a bold claim into a question '
-    'if the image itself isn\'t phrased as one, e.g. "MOST F1 SPRINT WINS" -> "WHO HAS THE MOST F1 '
-    'SPRINT WINS OF ALL TIME?").\n'
+    'if the image itself isn\'t phrased as one, e.g. "SENNA WAS BETTER THAN SCHUMACHER" -> "WAS '
+    'SENNA BETTER THAN SCHUMACHER?").\n'
     '  - `label`: either "DISCUSSION" (an open question with no implied answer) or "HOT TAKE" (a '
-    "bold, arguable claim/ranking).\n"
+    "bold, arguable claim).\n"
     '  - `subject_name`: the driver/team/person/entity this is actually about, if identifiable from '
     "the image, else empty string.\n"
-    '- "other": memes, plain photos, promos, schedules, merchandise, or anything without a clear '
+    '- "other": memes, plain photos, promos, schedules, merchandise, statistics cards, or anything without a clear '
     "headline, quote or debate angle. All extracted fields empty.\n\n"
+    "Also return `statistics_card`: true when the main content of the graphic is numbers or records to read or compare (a table, a list of drivers with counts, win rates, percentages, ratios, 'most wins' or 'since 2002' lists, a head-to-head score), even when it is styled as a question or a tweet. A headline that reports one event and contains a number (a lap time, a fine, a title count), and a spoken quote with a number in it, are NOT statistics cards: false.\n\n"
     'Respond with ONLY a JSON object: {{"type": "news|quote|discussion|other", "headline": "...", '
-    '"quote": "...", "speaker": "...", "question": "...", "label": "...", "subject_name": "..."}} '
+    '"quote": "...", "speaker": "...", "question": "...", "label": "...", "subject_name": "...", '
+    '"statistics_card": true|false}} '
     "— no markdown, no explanation. Keep extracted text in its original language."
 )
 
@@ -90,21 +94,34 @@ def _parse(raw: str, strict_topic: bool = False) -> Classification:
     t = str(data.get("type", "")).lower().strip()
     if t not in ("news", "quote", "discussion", "other"):
         t = "other"
-    label = str(data.get("label") or "").strip().upper()
-    if label not in ("DISCUSSION", "HOT TAKE"):
-        label = "DISCUSSION" if t == "discussion" else ""
-    quote = str(data.get("quote") or "").strip().strip('"“”').strip()
+    raw_stats = data.get("statistics_card")
+    statistics_card = raw_stats is True
+    if (t == "news" and statistics_card) or (t == "discussion" and raw_stats is not False):
+        t = "other"
+        logger.info("Facebook photo classify: statistics card, rejected")
+    if t == "other":
+        headline = quote = speaker = question = label = subject_name = ""
+    else:
+        label = str(data.get("label") or "").strip().upper()
+        if label not in ("DISCUSSION", "HOT TAKE"):
+            label = "DISCUSSION" if t == "discussion" else ""
+        headline = str(data.get("headline") or "").strip()
+        quote = str(data.get("quote") or "").strip().strip('"“”').strip()
+        speaker = str(data.get("speaker") or "").strip()
+        question = str(data.get("question") or "").strip()
+        subject_name = str(data.get("subject_name") or "").strip()
     return {
         "type": t,
-        "headline": str(data.get("headline") or "").strip(),
+        "headline": headline,
         "quote": quote,
-        "speaker": str(data.get("speaker") or "").strip(),
-        "question": str(data.get("question") or "").strip(),
+        "speaker": speaker,
+        "question": question,
         "label": label,
-        "subject_name": str(data.get("subject_name") or "").strip(),
+        "subject_name": subject_name,
         # With a filter, only an explicit true counts (fail-closed — a
         # missing/garbled answer must not let off-topic content through).
         "on_topic": data.get("on_topic") is True if strict_topic else True,
+        "statistics_card": statistics_card,
     }
 
 

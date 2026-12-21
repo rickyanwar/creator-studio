@@ -510,6 +510,19 @@ def build_idea_from_candidate(
         Path(item.local_path).unlink(missing_ok=True)
 
 
+def _reject_if_repeated_quote(db, fanpage_id: int, candidate, item, texts) -> bool:
+    """Record the photo as seen and return True when any text repeats a recent quote."""
+    from app.services.quote_dedup import find_repeated_quote
+
+    match = find_repeated_quote(db, fanpage_id, texts)
+    if not match:
+        return False
+    gi = _record_seen(db, fanpage_id, candidate, item)
+    if gi is not None:
+        logger.info("Facebook photo: fbid=%s repeats the quote of %s, skipped", candidate.fbid, match)
+    return True
+
+
 def _build_downloaded_idea(
     db, fanpage, candidate, source_id, item, niche, settings, direct: bool = False, engagement=None,
 ):
@@ -535,22 +548,27 @@ def _build_downloaded_idea(
             if gi is not None:
                 logger.info("Facebook photo: quote incomplete or longer than %d characters, skipped (raw)", _QUOTE_MAX_CHARS)
             return None
+        if _reject_if_repeated_quote(db, fanpage.id, candidate, item, (raw_quote,)):
+            return None
 
     if fields:
         try:
             localized_title = _localize_title(ctype, fields["design_title"], fanpage)
-            if ctype == "quote" and is_incomplete_quote(localized_title):
-                gi = _record_seen(db, fanpage.id, candidate, item)
-                if gi is not None:
-                    logger.info("Facebook photo: quote incomplete, skipped (localized)")
-                return None
-            fields = {**fields, "design_title": localized_title}
         except Exception as exc:
             logger.warning(
                 "Facebook photo: rewrite failed fbid=%s fanpage %d: %s — left unseen, retried next tick",
                 candidate.fbid, fanpage.id, exc,
             )
             return None
+        if ctype == "quote" and is_incomplete_quote(localized_title):
+            gi = _record_seen(db, fanpage.id, candidate, item)
+            if gi is not None:
+                logger.info("Facebook photo: quote incomplete, skipped (localized)")
+            return None
+        if ctype == "quote" and localized_title != cls["quote"]:
+            if _reject_if_repeated_quote(db, fanpage.id, candidate, item, (cls["quote"], localized_title)):
+                return None
+        fields = {**fields, "design_title": localized_title}
 
     if not fields and direct and cls["on_topic"]:
         from app.services.caption_grounding import describe_image_for_caption

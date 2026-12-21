@@ -236,9 +236,10 @@ Comprehensive architecture and implementation map covering content discovery, de
 ### 6.2 Vision Classification & Filtering
 - **Classifier** (`backend/app/services/facebook_content_classifier.py:110` `classify_facebook_photo`):
   - Single vision prompt categorizes photo into `"news"`, `"quote"`, `"discussion"`, or `"other"`.
-  - Reject Gate: `"other"` (memes, raw photos, promos, schedules) rejected immediately (`facebook_content_classifier.py:16, 61`).
+  - Reject Gate: `"other"` (memes, raw photos, promos, schedules, statistics cards) rejected immediately (`facebook_content_classifier.py:16, 61`); `statistics_card: true` also rejects `"news"` and `"discussion"` (failing closed on `"discussion"` unless explicitly `false`), while leaving `"quote"` unchanged.
   - Topic Filter: If `facebook_photo_topic_filter` set, prompt enforces strict topic matching; fails closed if `on_topic` is not explicitly `True` (`facebook_content_classifier.py:74-80, 106`).
   - Incomplete Quote Gate: `facebook_photo_source.py:is_incomplete_quote` rejects empty text, trailing comma/dash/colon/semicolon or a final connector word; `_build_downloaded_idea` checks both extracted and localized quotes.
+  - Repeated Quote Gate (`backend/app/services/quote_dedup.py`, owner 2026-12-21): a quote that shares 8 words in a row with (or is fully contained in) a card of the same fanpage from the last 3 days, or with a pending Facebook idea, is skipped. Failed, skipped and deleted jobs do not count. Checked when a Facebook photo becomes an idea, when an idea becomes a job, and in `ig_recreate.recreate_post_for_fanpage` (Viral Radar decision -> `skipped_dedup`).
   - Localization: Rewrites headline/quote/discussion into fanpage language (`_localize_title`, `facebook_photo_source.py:309`).
   - `facebook_photo_source.py:_build_downloaded_idea` stages pending `FacebookPhotoIdea` rows with `source_id`, `gallery_image_id` and `image_local_path`, retaining accepted originals at `facebook_photos/<fanpage_id>/<fbid>.jpg`. Rejected temporary downloads are removed; download/classify/rewrite failures remain unseen for retry. Template rendering still sources a clean subject photo.
 - **Consumption, Queue Routing & UI** (`backend/app/tasks/facebook_photo.py:_consume_one`, `generate_facebook_photo_content`):

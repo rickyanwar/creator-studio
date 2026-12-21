@@ -384,7 +384,66 @@ def _ig_text_roles(analysis: Any, post: Any) -> TextRoles:
     sec_subj = (getattr(analysis, "secondary", "").strip() or None) if getattr(analysis, "secondary_kind", "none") == "person" else None
     people = tuple(p.strip() for p in (getattr(analysis, "people", ()) or ()) if isinstance(p, str) and p.strip())
     text = "\n".join(p.strip() for p in (getattr(analysis, "text", ""), getattr(post, "original_caption", "") or "") if isinstance(p, str) and p.strip())
-    return TextRoles(main=main_subj, second=sec_subj, people=people, text=text)
+    raw_speaker = getattr(analysis, "speaker", None)
+    speaker = raw_speaker.strip() if getattr(analysis, "type", None) == "quote" and isinstance(raw_speaker, str) else ""
+    return TextRoles(main=main_subj, second=sec_subj, people=people, text=text, speaker=speaker)
+
+
+def _merge_plan_speaker_photo(
+    db: Any, orig_plan: Any, decision: RoleDecision, second_photos: list[SourcePhoto], main_paths: set[str], sport: str,
+) -> list[SourcePhoto]:
+    if not decision.second or not _is_person_name(decision.second):
+        return second_photos
+    from_plan = [p for p in _ig_main_photos(orig_plan, decision, decision.second, db=db, sport=sport) if p.path not in main_paths]
+    if not from_plan:
+        return second_photos
+    plan_paths = {p.path for p in from_plan}
+    return photo_usage.approved_photos_first(db, [*from_plan, *(p for p in second_photos if p.path not in plan_paths)])
+
+
+def _ig_quote_pair_photos(
+    db: Any, analysis: Any, decision: RoleDecision, orig_plan: Any, orig_has_plan_photo: bool, plan: Any,
+    plan_hero: str, people: Sequence[str], src_bytes: bytes, text_roles: TextRoles, sport: str, used_keys: Collection[str],
+) -> tuple[RoleDecision, list[SourcePhoto], list[SourcePhoto], Any] | None:
+    def _fallback() -> tuple[RoleDecision, list[SourcePhoto], list[SourcePhoto], Any] | None:
+        rejected = roles._rejected(decision.vehicle_kind, "seen main not supported by text")
+        fb_dec = _single_when_unsure(rejected, plan_hero, people) if orig_has_plan_photo else rejected
+        if not fb_dec.confident:
+            return None
+        m, s = _ig_people_photos(db, orig_plan, analysis, fb_dec, fb_dec.main or plan_hero, sport, used_keys)
+        s, fb_dec = with_source_circle_first(s, fb_dec, src_bytes, text_roles, sport)
+        return fb_dec, m, with_source_inset(s, fb_dec, src_bytes), orig_plan
+
+    if not decision.main or _same_person(decision.main, plan_hero):
+        return _fallback()
+    work_plan = replace(plan, hero=None)
+    main_photos, second_photos = _ig_people_photos(db, work_plan, analysis, decision, decision.main, sport, used_keys)
+    if main_photos:
+        if orig_has_plan_photo and _same_person(plan_hero, decision.second):
+            second_photos = _merge_plan_speaker_photo(db, orig_plan, decision, second_photos, {p.path for p in main_photos}, sport)
+        second_photos, decision = with_source_circle_first(second_photos, decision, src_bytes, text_roles, sport)
+        second_photos = with_source_inset(second_photos, decision, src_bytes)
+    if not main_photos or not second_photos:
+        return _fallback()
+    return decision, main_photos, second_photos, work_plan
+
+
+def _ig_photos_for_card(
+    db: Any, analysis: Any, decision: RoleDecision, orig_plan: Any, orig_has_plan_photo: bool, plan: Any,
+    has_plan_photo: bool, plan_hero: str, people: Sequence[str], src_bytes: bytes, text_roles: TextRoles,
+    sport: str, used_keys: Collection[str], job_id: Any,
+) -> tuple[RoleDecision, list[SourcePhoto], list[SourcePhoto], Any] | None:
+    if decision.reason == roles.QUOTE_PAIR_REASON:
+        return _ig_quote_pair_photos(
+            db, analysis, decision, orig_plan, orig_has_plan_photo, plan, plan_hero, people,
+            src_bytes, text_roles, sport, used_keys,
+        )
+    if has_plan_photo and not decision.vehicle_only and decision.main and plan_hero and not _same_person(decision.main, plan_hero):
+        logger.info("local_layout skipped for ig job=%s: decision main %r != plan hero %r", job_id, decision.main, plan_hero)
+        return None
+    main_photos, second_photos = _ig_people_photos(db, plan, analysis, decision, decision.main or plan_hero, sport, used_keys)
+    second_photos, decision = with_source_circle_first(second_photos, decision, src_bytes, text_roles, sport)
+    return decision, main_photos, with_source_inset(second_photos, decision, src_bytes), plan
 
 
 def source_repeats_main(db: Any, fanpage: Any, analysis: Any, post: Any, source_image_bytes: bytes, sport: str) -> bool:
@@ -428,7 +487,9 @@ def prepare_ig_redesign_edit(
         plan_hero, job_id = (getattr(analysis, "speaker", "") or getattr(analysis, "main_subject", "") or "").strip(), getattr(job, "id", None)
         release_read_tx(db)
         decision = roles.resolve_roles(mode="ig_recreate", text=text_roles, source_image=source_image_bytes, sport=eff_sport)
-        has_plan_photo = _pick_path(getattr(plan, "hero", None)) is not None
+        orig_plan = plan
+        orig_has_plan_photo = _pick_path(getattr(plan, "hero", None)) is not None
+        has_plan_photo = orig_has_plan_photo
         if has_plan_photo:  # without one there was no card before either: that stays so
             decision = _single_when_unsure(decision, plan_hero, people)
         if not decision.confident:
@@ -439,13 +500,13 @@ def prepare_ig_redesign_edit(
             # "Lance Stroll and Yael" or "McLaren": the plan photo was not checked for the main person alone, so only portraits count.
             plan, has_plan_photo = replace(plan, hero=None), False
         decision = _settle_ig_main(db, analysis, decision, plan_hero, has_plan_photo=has_plan_photo)
-        if has_plan_photo and not decision.vehicle_only and decision.main and plan_hero and not _same_person(decision.main, plan_hero):
-            logger.info("local_layout skipped for ig job=%s: decision main %r != plan hero %r", job_id, decision.main, plan_hero)
+        if (gathered := _ig_photos_for_card(
+            db, analysis, decision, orig_plan, orig_has_plan_photo, plan, has_plan_photo, plan_hero,
+            people, source_image_bytes, text_roles, eff_sport, used_photo_keys, job_id,
+        )) is None:
             return None
+        decision, main_photos, second_photos, plan = gathered
         main_name = decision.main or plan_hero
-        main_photos, second_photos = _ig_people_photos(db, plan, analysis, decision, main_name, eff_sport, used_photo_keys)
-        second_photos, decision = with_source_circle_first(second_photos, decision, source_image_bytes, text_roles, eff_sport)
-        second_photos = with_source_inset(second_photos, decision, source_image_bytes)
         main_paths = {p.path for p in main_photos}
         others = _other_people(decision.second, people, main_name)
         vk = service.resolve_vehicle_kind(decision, eff_sport)
@@ -487,6 +548,57 @@ def _gather_speaker_photos(
     return main_photos, second_photos, vehicle_photos, gallery_by_path
 
 
+def _gather_with_source(
+    db: Any, job_id: Any, speaker: str, decision: RoleDecision, mood: str, verified: Sequence[Any], candidates: Sequence[Any],
+    *, is_facebook: bool, src_bytes: bytes | None, text_roles: TextRoles, sport: str,
+) -> tuple[list[SourcePhoto], list[SourcePhoto], dict[str, Any], RoleDecision] | None:
+    if (gathered := _gather_speaker_photos(
+        db, job_id, speaker, decision, mood, verified, candidates, include_vehicles=False, allow_missing_main=is_facebook,
+    )) is None:
+        return None
+    main_photos, second_photos, _, gallery_by_path = gathered
+    if is_facebook:  # never for News: a publisher's photo is not ours to reuse
+        main_photos = with_source_main(main_photos, decision, src_bytes, text_roles, sport)
+        second_photos, decision = with_source_circle_first(second_photos, decision, src_bytes, text_roles, sport)
+    second_photos = with_source_inset(second_photos, decision, src_bytes, beside_main=is_facebook)
+    return main_photos, second_photos, gallery_by_path, decision
+
+
+def _speaker_photos_for_card(
+    db: Any, job_id: Any, speaker: str, decision: RoleDecision, people: Sequence[str], mood: str,
+    verified: Sequence[Any], candidates: Sequence[Any], *, is_facebook: bool, src_bytes: bytes | None, text_roles: TextRoles, sport: str,
+) -> tuple[list[SourcePhoto], list[SourcePhoto], dict[str, Any], RoleDecision] | None:
+    orig_decision = decision
+    gathered = _gather_with_source(
+        db, job_id, speaker, decision, mood, verified, candidates,
+        is_facebook=is_facebook, src_bytes=src_bytes, text_roles=text_roles, sport=sport,
+    )
+    if gathered is None or orig_decision.reason != roles.QUOTE_PAIR_REASON:
+        return gathered
+    main_photos, second_photos, gallery_by_path, decision = gathered
+    if not second_photos:
+        if is_facebook and verified:
+            fallback = _single_when_unsure(roles._rejected(orig_decision.vehicle_kind, "seen main not supported by text"), speaker, people)
+            if fallback.confident:
+                return _gather_with_source(
+                    db, job_id, speaker, fallback, mood, verified, candidates,
+                    is_facebook=is_facebook, src_bytes=src_bytes, text_roles=text_roles, sport=sport,
+                )
+        return None
+    if not main_photos:
+        swapped = replace(orig_decision, main=orig_decision.second, second=orig_decision.main)
+        again = _gather_with_source(
+            db, job_id, speaker, swapped, mood, verified, candidates,
+            is_facebook=is_facebook, src_bytes=src_bytes, text_roles=text_roles, sport=sport,
+        )
+        if again is None:
+            return None
+        main_photos, second_photos, gallery_by_path, decision = again
+        if not second_photos:
+            decision = replace(decision, second=None)
+    return main_photos, second_photos, gallery_by_path, decision
+
+
 def prepare_speaker_edit(
     db: Any, fanpage: Any, job: Any, *, speaker: str, subjects: Sequence[str], article_text: str, sport: str,
     mood: str, content_kind: str, source_image_path: str | None, source_text: str, verified_speakers: Sequence[Any], candidate_speakers: Sequence[Any],
@@ -498,9 +610,15 @@ def prepare_speaker_edit(
         second = subjects[0] if subjects else None
         people = tuple(dict.fromkeys(p.strip() for p in (speaker, *subjects) if isinstance(p, str) and p.strip()))
         text = "\n".join(p.strip() for p in (source_text, article_text) if isinstance(p, str) and p.strip())
+        # Read the job before releasing the transaction: a later read would hold a new one open during the vision calls.
+        raw_sub = getattr(job, "design_subtitle", None)
         job_id, src_bytes = getattr(job, "id", None), _read_bytes_safe(source_image_path)
         release_read_tx(db)
-        is_facebook, text_roles = content_kind == "facebook", TextRoles(main=speaker, second=second, people=people, text=text)
+        is_facebook = content_kind == "facebook"
+        quote_speaker = (
+            speaker if (is_facebook and isinstance(speaker, str) and isinstance(raw_sub, str) and _same_person(raw_sub, speaker)) else ""
+        )
+        text_roles = TextRoles(main=speaker, second=second, people=people, text=text, speaker=quote_speaker)
         decision = roles.resolve_roles(mode="facebook_recreate" if is_facebook else "news", text=text_roles, source_image=src_bytes, sport=sport)
         if is_facebook and verified_speakers:
             decision = _single_when_unsure(decision, speaker, people)
@@ -509,15 +627,12 @@ def prepare_speaker_edit(
             return None
         if decision.vehicle_only and not candidate_speakers:
             return None  # a car post without a person: vehicle_story makes that card
-        if (gathered := _gather_speaker_photos(
-            db, job_id, speaker, decision, mood, verified_speakers, candidate_speakers, include_vehicles=False, allow_missing_main=is_facebook,
+        if (gathered := _speaker_photos_for_card(
+            db, job_id, speaker, decision, people, mood, verified_speakers, candidate_speakers,
+            is_facebook=is_facebook, src_bytes=src_bytes, text_roles=text_roles, sport=sport,
         )) is None:
             return None
-        main_photos, second_photos, _, gallery_by_path = gathered
-        if is_facebook:  # never for News: a publisher's photo is not ours to reuse
-            main_photos = with_source_main(main_photos, decision, src_bytes, text_roles, sport)
-            second_photos, decision = with_source_circle_first(second_photos, decision, src_bytes, text_roles, sport)
-        second_photos = with_source_inset(second_photos, decision, src_bytes, beside_main=is_facebook)
+        main_photos, second_photos, gallery_by_path, decision = gathered
         main_paths, main_name = {p.path for p in main_photos}, decision.main or speaker
         others = _other_people(decision.second, people, main_name)
         vk = service.resolve_vehicle_kind(decision, sport)

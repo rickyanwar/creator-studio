@@ -381,3 +381,79 @@ def test_equal_side_by_side_picture_takes_the_main_person_from_the_text(main, co
     people = (_p(names[0], source="caption", area=0.38), _p(names[1], source="caption", role="second", area=0.35))
     decision = decide("ig_recreate", text, SeenImage(people, False, "none", "", "background", style, conf))
     assert (decision.confident, decision.main, decision.second) == ((True, *expected) if expected else (False, None, None))
+
+
+HAMILTON_QUOTE_TEXT = TextRoles(
+    main="Jeremy Clarkson",
+    people=("Jeremy Clarkson",),
+    text="He only cares about the lifestyle now. JEREMY CLARKSON",
+    speaker="Jeremy Clarkson",
+)
+
+
+@pytest.mark.parametrize("mode", ("ig_recreate", "facebook_recreate"))
+@pytest.mark.parametrize("extra_people", [(), (_p("Marshal", role="background", face=False, area=0.05),)])
+def test_quote_signed_by_other_keeps_both_people(mode, extra_people):
+    """Job 28487: quote signed by Clarkson over a clear photo of Hamilton keeps Hamilton main and Clarkson in the circle."""
+    seen = _s(_p("Lewis Hamilton", area=0.65), *extra_people, confidence=0.95)
+    decision = decide(mode, HAMILTON_QUOTE_TEXT, seen)
+    assert (decision.confident, decision.main, decision.second, decision.vehicle_only, decision.reason) == (
+        True, "Lewis Hamilton", "Jeremy Clarkson", False, roles.QUOTE_PAIR_REASON,
+    )
+
+
+@pytest.mark.parametrize("mode", ("ig_recreate", "facebook_recreate"))
+@pytest.mark.parametrize("text, seen", [
+    (HAMILTON_QUOTE_TEXT, _s(_p("Lewis Hamilton", area=0.65), confidence=0.85)),
+    (HAMILTON_QUOTE_TEXT, _s(_p("Lewis Hamilton", source="number_or_livery", area=0.65), confidence=0.95)),
+    (HAMILTON_QUOTE_TEXT, _s(_p("Lewis Hamilton", face=False, area=0.65), confidence=0.95)),
+    (HAMILTON_QUOTE_TEXT, _s(_p("Hamilton", area=0.65), confidence=0.95)),
+    (replace(HAMILTON_QUOTE_TEXT, main="Clarkson", people=("Clarkson",), speaker="Clarkson"),
+     _s(_p("Lewis Hamilton", area=0.65), confidence=0.95)),
+    (HAMILTON_QUOTE_TEXT, _s(_p("Lewis Hamilton", area=0.65), _p("Toto Wolff", role="inset", area=0.1), confidence=0.95)),
+    (replace(HAMILTON_QUOTE_TEXT, speaker=""), _s(_p("Lewis Hamilton", area=0.65), confidence=0.95)),
+], ids=[
+    "confidence_0.85", "name_source_number_or_livery", "face_hidden",
+    "one_word_seen_name", "one_word_speaker", "second_non_bg_person", "no_speaker",
+])
+def test_quote_signed_by_other_stays_closed(mode, text, seen):
+    decision = decide(mode, text, seen)
+    assert (decision.confident, decision.main, decision.second, decision.reason) == (
+        False, None, None, "seen main not supported by text",
+    )
+
+
+@pytest.mark.parametrize("mode", ("ig_recreate", "facebook_recreate"))
+def test_quote_speaker_is_seen_person_gives_single_card(mode):
+    text = TextRoles(main="Lewis Hamilton", people=("Lewis Hamilton",), text="We keep pushing.", speaker="Lewis Hamilton")
+    seen = _s(_p("Lewis Hamilton", area=0.65), confidence=0.95)
+    decision = decide(mode, text, seen)
+    assert (decision.confident, decision.main, decision.second, decision.reason) == (
+        True, "Lewis Hamilton", None, "image confirmed by text",
+    )
+    mismatch = TextRoles(main="Toto Wolff", people=("Toto Wolff",), text="We keep pushing.", speaker="Lewis Hamilton")
+    assert decide(mode, mismatch, seen).confident is False
+
+
+@pytest.mark.parametrize("text, seen", [
+    (TextRoles("Lewis Hamilton", text="Hamilton speaks"), _s(_p("Lewis Hamilton", area=0.65), confidence=0.95)),
+    (TextRoles("Lewis Hamilton", text="Hamilton speaks"), _s(_p("Max Verstappen", area=0.65), confidence=0.95)),
+    (TextRoles("Lewis Hamilton", "Jeremy Clarkson", text="Hamilton and Clarkson"), None),
+    (TextRoles("Lewis Hamilton", text="Hamilton and Clarkson"), _s(_p("Lewis Hamilton", area=0.65), _p("Jeremy Clarkson", role="inset", area=0.15), confidence=0.95)),
+])
+def test_news_mode_gives_same_decision_with_and_without_speaker(text, seen):
+    assert decide("news", text, seen) == decide("news", replace(text, speaker="Jeremy Clarkson"), seen)
+
+
+def test_read_source_image_ignores_speaker_in_prompt_and_cache(isolated_vision_cache):
+    base = TextRoles(main="Jeremy Clarkson", people=("Jeremy Clarkson",), text="He only cares about the lifestyle.")
+    with_speaker = replace(base, speaker="Martin Brundle")
+    assert roles._build_prompt(base, "Formula 1") == roles._build_prompt(with_speaker, "Formula 1")
+    assert "Martin Brundle" not in roles._build_prompt(with_speaker, "Formula 1")
+    payload = '{"people": [{"name": "Lewis Hamilton", "name_source": "face", "role": "main", "face_visible": true, "area": 0.65}], "vehicle": {"present": false, "kind": "none", "race_number": "", "role": "background"}, "style": "single", "confidence": 0.95}'
+    with patch("app.services.design_images._vision_datauri", return_value="data:image/jpeg;base64,abc"), \
+         patch("app.services.design_images._vision_chat", return_value=payload) as mock_chat:
+        s1 = read_source_image(b"quote-pair-img", base, "Formula 1")
+        s2 = read_source_image(b"quote-pair-img", with_speaker, "Formula 1")
+    assert s1 == s2
+    assert mock_chat.call_count == 1

@@ -19,7 +19,9 @@ logger = logging.getLogger(__name__)
 CONF_MIN = 0.6
 # A main person the text never names is only taken from the source picture when the vision answer is this sure.
 PAIR_CONF_MIN = 0.8
+QUOTE_PAIR_CONF_MIN = 0.9
 EQUAL_SPLIT_CONF_MIN = 0.4
+QUOTE_PAIR_REASON = "quote signed by somebody else than the person in the picture"
 # Who is who in the source picture decides the whole card: strongest vision models first, then the usual chain.
 # They reason before answering, hence the budget.
 ROLE_MODELS = design_images.STRONG_VISION_MODELS
@@ -47,6 +49,7 @@ class TextRoles:
     second: str | None = None        # second PERSON according to the text
     people: tuple[str, ...] = ()     # all people named in the text
     text: str = ""                   # headline + story, or on-image text + caption
+    speaker: str = ""                # who signed the quote; set only for a quote card
 
 
 @dataclass(frozen=True)
@@ -393,6 +396,22 @@ def _source_pairs_subject(seen: SeenImage, text: TextRoles, seen_main: SeenPerso
     return max(partners, key=lambda p: p.area).name.strip() if partners else None
 
 
+def _quote_signed_by_other(seen: SeenImage, text: TextRoles, seen_main: SeenPerson) -> str | None:
+    """Return the quote speaker when a clear single-person photo shows someone the quote never names.
+
+    A quote signed by one person over a photo of another keeps the pictured person main and puts the speaker
+    in the circle (owner 2026-12-21, job 28487).
+    """
+    speaker = (text.speaker or "").strip()
+    if len(speaker.split()) < 2 or seen.confidence < QUOTE_PAIR_CONF_MIN:
+        return None
+    if seen_main.name_source != "face" or not seen_main.face_visible or len(seen_main.name.strip().split()) < 2:
+        return None
+    if sum(1 for p in seen.people if p.role != "background") != 1 or _same_person(speaker, seen_main.name):
+        return None
+    return speaker
+
+
 def _equal_split_pair(seen: SeenImage, text: TextRoles) -> tuple[str, str] | None:
     """(main, second) of a side by side picture whose two people are both named in the text.
 
@@ -436,6 +455,8 @@ def _decide_recreate(text: TextRoles, seen: SeenImage | None, vehicle_kind: str)
             if partner is None and text_main and _first_name_supported(seen_main, text, seen):
                 partner = text_main  # "typical Christian" signed Johnny Herbert, over a photo of Christian Horner
             if partner is None:
+                if (quote_speaker := _quote_signed_by_other(seen, text, seen_main)) is not None:
+                    return RoleDecision(True, seen_main.name.strip(), quote_speaker, False, vehicle_kind, QUOTE_PAIR_REASON)
                 return _rejected(vehicle_kind, "seen main not supported by text")
             return RoleDecision(True, seen_main.name.strip(), partner, False, vehicle_kind, "source pairs the named speaker with the main person")
         agrees = (

@@ -154,6 +154,24 @@ def _recreate_niche(ig_source, fanpage) -> str:
     return (gallery_niches or [None])[0] or fanpage.name
 
 
+def _skip_if_repeated_quote(db, post_id: int, fanpage_id: int, decision, texts) -> bool:
+    """Mark radar decision skipped_dedup (when present) and return True on a repeated quote."""
+    from app.models.radar import DecisionStatus
+    from app.services.quote_dedup import find_repeated_quote
+
+    match = find_repeated_quote(
+        db, fanpage_id, texts, now=datetime.now(timezone.utc).replace(tzinfo=None),
+    )
+    if not match:
+        return False
+    if decision is not None:
+        decision.status = DecisionStatus.SKIPPED_DEDUP
+        decision.reason = f"same quote as {match}"
+        db.commit()
+    logger.info("IG-recreate: post %d fp %d skipped — same quote as %s", post_id, fanpage_id, match)
+    return True
+
+
 @celery_app.task(name="app.tasks.ig_recreate.recreate_post_for_fanpage", bind=True, max_retries=3)
 def recreate_post_for_fanpage(self, post_id: int, fanpage_id: int, radar_decision_id: int | None = None):
     db = SessionLocal()
@@ -272,6 +290,9 @@ def recreate_post_for_fanpage(self, post_id: int, fanpage_id: int, radar_decisio
             logger.info("IG-recreate: post %d fp %d classified '%s' → skipped", post_id, fanpage_id, ctype)
             return
 
+        if ctype == "quote" and _skip_if_repeated_quote(db, post_id, fanpage_id, decision, (analysis.text,)):
+            return
+
         from app.services.design_images import resolve_template
 
         other_jobs = []
@@ -287,6 +308,12 @@ def recreate_post_for_fanpage(self, post_id: int, fanpage_id: int, radar_decisio
                 design_title = _translate_quote(analysis.text, fanpage)
             except GroqRateLimitError:
                 raise self.retry(countdown=120)
+            if (
+                ctype == "quote"
+                and design_title != analysis.text
+                and _skip_if_repeated_quote(db, post_id, fanpage_id, decision, (analysis.text, design_title))
+            ):
+                return
         else:  # news, other
             other_titles = [j.design_title for j in other_jobs if j.design_title]
             try:
