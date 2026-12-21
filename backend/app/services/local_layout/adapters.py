@@ -17,7 +17,7 @@ from app.services.local_layout.photo_sources import (
     _rows_to_source_photos, _same_person, _speaker_rows, _text_mentions_person, add_verified_portraits, select_poster_people,
 )
 from app.services.local_layout.roles import RoleDecision, TextRoles
-from app.services.local_layout.types import LocalEdit, SourcePhoto
+from app.services.local_layout.types import SOURCE_CIRCLE_LABEL, LocalEdit, SourcePhoto
 from app.services.local_layout.vehicle_check import VehicleCandidate
 
 logger = logging.getLogger(__name__)
@@ -150,7 +150,7 @@ def _inset_shows_person(inst: Any, analysis: Any, second_name: str, main_name: s
 
 
 def _ig_second_photos(plan: Any, analysis: Any, decision: RoleDecision, exclude_paths: set[str], *, db: Any = None, sport: str = "") -> list[SourcePhoto]:
-    if decision.vehicle_only or not decision.second:
+    if decision.vehicle_only or not decision.second or not _is_person_name(decision.second):
         return []
     out, seen = [], set(exclude_paths)
     for inst in getattr(plan, "insets", ()) or ():
@@ -210,11 +210,36 @@ def _ig_people_photos(
         return [], []
     main_paths = {p.path for p in main}
     second = _ig_second_photos(plan, analysis, decision, main_paths, db=db, sport=sport)
-    if decision.second and len(second) < IG_MIN_SECOND_PHOTOS:
+    if decision.second and _is_person_name(decision.second) and len(second) < IG_MIN_SECOND_PHOTOS:
         second = add_verified_portraits(
             db, decision.second, second, limit=IG_SECOND_EXTRA_PHOTOS, exclude_paths=plan_paths | main_paths, used_keys=used_keys,
         )
     return photo_usage.approved_photos_first(db, main), photo_usage.approved_photos_first(db, second)
+
+
+def _is_person_name(name: str | None) -> bool:
+    return bool(isinstance(name, str) and name.strip() and name.strip() != SOURCE_CIRCLE_LABEL)
+
+
+def _other_people(second: str | None, people: Sequence[str], main_name: str) -> tuple[str, ...]:
+    return tuple(p for p in (second, *people) if _is_person_name(p) and not _same_person(p, main_name))
+
+
+def _cut_source_circle(
+    src_bytes: bytes, person: str | None, *, beside_main: bool = False, main: str | None = None,
+) -> str | None:
+    from pathlib import Path
+
+    from app.config import get_settings
+    from app.services.source_inset import crop_source_inset
+
+    out_dir = Path(get_settings().storage_base_path) / "source_insets"
+    path = crop_source_inset(src_bytes, person, out_dir)
+    if path is None and beside_main and person:
+        from app.services.source_person import crop_source_companion
+
+        path = crop_source_companion(src_bytes, person, out_dir, others=(main,) if main else ())
+    return path
 
 
 def with_source_inset(
@@ -224,18 +249,9 @@ def with_source_inset(
 
     `beside_main` also allows a portrait cut from a source photo that shows him next to the main person.
     """
-    if second_photos or decision.vehicle_only or not decision.second or not src_bytes:
+    if second_photos or decision.vehicle_only or not decision.second or not _is_person_name(decision.second) or not src_bytes:
         return second_photos
-    from pathlib import Path
-
-    from app.config import get_settings
-    from app.services.source_inset import crop_source_inset
-    from app.services.source_person import crop_source_companion
-
-    out_dir = Path(get_settings().storage_base_path) / "source_insets"
-    path = crop_source_inset(src_bytes, decision.second, out_dir)
-    if path is None and beside_main:
-        path = crop_source_companion(src_bytes, decision.second, out_dir, others=(decision.main,) if decision.main else ())
+    path = _cut_source_circle(src_bytes, decision.second, beside_main=beside_main, main=decision.main)
     if path is None:
         return second_photos
     logger.info("local_layout: circle photo of %r taken from the source picture", decision.second)
@@ -251,6 +267,20 @@ def _source_circle_repeats(seen: roles.SeenImage, main: str) -> bool:
     return seen.confidence >= roles.CONF_MIN and _seen_as(seen, "main", main) and _seen_as(seen, "inset", main)
 
 
+def _circle_subject(seen: roles.SeenImage, decision: RoleDecision, text: TextRoles) -> str:
+    """Subject shown in the source circle: second, main, largest supported inset, or generic label."""
+    if decision.second and _is_person_name(decision.second) and _seen_as(seen, "inset", decision.second):
+        return decision.second
+    if decision.main and _seen_as(seen, "inset", decision.main):
+        return decision.main
+    insets = [p for p in seen.people if p.role == "inset"]
+    if insets:
+        person = max(insets, key=lambda p: p.area)
+        if person.name.strip() and roles._is_supported(person, text):
+            return person.name.strip()
+    return SOURCE_CIRCLE_LABEL
+
+
 def with_source_circle_first(
     second_photos: list[SourcePhoto], decision: RoleDecision, src_bytes: bytes | None, text: TextRoles, sport: str,
 ) -> tuple[list[SourcePhoto], RoleDecision]:
@@ -259,6 +289,8 @@ def with_source_circle_first(
     Owner 2026-12-19 (job 28289): "Verstappen couldn't hold back tears" had him crying in the circle and the
     card lost it. The circle shows the moment of the story, so it is kept even when it repeats the main person;
     only the source's own circle photo may do that, never a second gallery photo of him.
+    Owner 2026-12-21 (job 28367): whenever the source post has its own circle, use that circle whatever it shows
+    (object, unknown face, group or the main person), dropping gallery photos of any different person.
     """
     if decision.vehicle_only or not decision.main or not src_bytes:
         return second_photos, decision
@@ -269,16 +301,17 @@ def with_source_circle_first(
     except Exception as exc:
         logger.warning("local_layout: source circle not read: %s", exc)
         return second_photos, decision
-    person = decision.second or decision.main
-    if decision.second:
-        in_circle = seen.confidence >= roles.CONF_MIN and _seen_as(seen, "inset", person)
-    else:
-        in_circle = _source_circle_repeats(seen, person)
-    if not in_circle:
+    if seen.confidence < roles.CONF_MIN:
         return second_photos, decision
-    with_circle = replace(decision, second=person)
-    circle = with_source_inset([], with_circle, src_bytes)
-    return ([*circle, *second_photos], with_circle) if circle else (second_photos, decision)
+    if seen.style != "inset" and not any(p.role == "inset" for p in seen.people):
+        return second_photos, decision
+    path = _cut_source_circle(src_bytes, None)
+    if path is None:
+        return second_photos, decision
+    subject = _circle_subject(seen, decision, text)
+    kept = list(second_photos) if (_is_person_name(decision.second) and subject == decision.second) else []
+    logger.info("local_layout: source circle used with subject %r", subject)
+    return [SourcePhoto(path, subject=subject), *kept], replace(decision, second=subject)
 
 
 def with_source_main(
@@ -414,7 +447,7 @@ def prepare_ig_redesign_edit(
         second_photos, decision = with_source_circle_first(second_photos, decision, source_image_bytes, text_roles, eff_sport)
         second_photos = with_source_inset(second_photos, decision, source_image_bytes)
         main_paths = {p.path for p in main_photos}
-        others = tuple(p for p in (decision.second, *people) if p and not _same_person(p, main_name))
+        others = _other_people(decision.second, people, main_name)
         vk = service.resolve_vehicle_kind(decision, eff_sport)
         edit = service.make_local_edit(
             db, fmt, decision, main_photos=main_photos, second_photos=second_photos, job_id=job_id, sport=eff_sport,
@@ -444,7 +477,7 @@ def _gather_speaker_photos(
             return None
         main_photos = _rows_to_source_photos(main_rows, main_name, gallery_by_path)
     main_paths, second_photos = {p.path for p in main_photos}, []
-    if not decision.vehicle_only and decision.second:
+    if not decision.vehicle_only and decision.second and _is_person_name(decision.second):
         sec_rows = _speaker_rows(db, speaker, decision.second, mood, verified, candidates, limit=SECOND_PHOTO_LIMIT)
         second_photos = _rows_to_source_photos(sec_rows, decision.second, gallery_by_path, exclude_paths=main_paths)
     # speaker_design.pick_bike_photos trusts the gallery keyword and runs no vision check.
@@ -486,7 +519,7 @@ def prepare_speaker_edit(
             second_photos, decision = with_source_circle_first(second_photos, decision, src_bytes, text_roles, sport)
         second_photos = with_source_inset(second_photos, decision, src_bytes, beside_main=is_facebook)
         main_paths, main_name = {p.path for p in main_photos}, decision.main or speaker
-        others = tuple(p for p in (decision.second, *people) if p and not _same_person(p, main_name))
+        others = _other_people(decision.second, people, main_name)
         vk = service.resolve_vehicle_kind(decision, sport)
         edit = service.make_local_edit(
             db, fmt, decision, main_photos=main_photos, second_photos=second_photos, job_id=job_id, sport=sport, budget_s=service.DEFAULT_BUDGET_S,

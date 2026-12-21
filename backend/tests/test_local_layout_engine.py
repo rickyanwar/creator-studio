@@ -9,13 +9,14 @@ import os
 from dataclasses import replace
 from pathlib import Path
 import threading
+from types import SimpleNamespace
 import weakref
 
 import cv2
 import numpy as np
 import pytest
 
-from app.services.local_layout import checks, closeups, formats, geometry, mattes, model_files
+from app.services.local_layout import checks, closeups, engine, formats, geometry, mattes, model_files
 from app.services.local_layout.engine import build_layout
 from app.services.local_layout.mattes import Face
 from app.services.local_layout.types import LayoutRejected, LayoutRequest, LocalLayoutError, SourcePhoto
@@ -634,3 +635,265 @@ def test_manifest_inset_top_must_be_a_positive_integer(value: object) -> None:
         formats._validate_geometry({"inset_top": value})
     formats._validate_geometry({})
     formats._validate_geometry({"inset_top": 150})
+
+
+def _marked_circle_scene(w: int = 500, h: int = 500) -> np.ndarray:
+    """Square scene with distinct BGR markers near all four ends of its inscribed diameter."""
+    img = np.full((h, w, 3), 30, np.uint8)
+    img[15:35, 240:260] = (0, 0, 255)        # top (red)
+    img[465:485, 240:260] = (0, 255, 0)      # bottom (green)
+    img[240:260, 15:35] = (255, 0, 0)        # left (blue)
+    img[240:260, 445:465] = (0, 255, 255)    # right (yellow), inside the un-overlapped disc
+    return img
+
+
+def test_whole_circle_keeps_markers_near_all_four_diameter_ends_and_uses_source_margin(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fmt = _standin_format()
+    p_main = _write_photo(tmp_path / "main.png", 600, 450, (30, 80, 160))
+    p_circle = tmp_path / "c2l_source_1.png"
+    assert cv2.imwrite(str(p_circle), _marked_circle_scene())
+    corner_face = _stub_face(x=60, y=60, w=100, h=120)
+
+    monkeypatch.setattr(
+        mattes,
+        "faces_of",
+        lambda bgr, **kw: (corner_face,) if bgr.shape[:2] == (500, 500) else (_stub_face(),),
+    )
+    monkeypatch.setattr(mattes, "person_alpha", _stub_person_alpha)
+
+    res = build_layout(
+        LayoutRequest("inset", (SourcePhoto(p_main),), (SourcePhoto(str(p_circle)),), None, fmt.key, str(tmp_path / "whole")),
+        fmt,
+    )
+    assert res.side == "right"  # c2l_ places the circle on the left (cx = source_circle_margin = 40)
+    layout = cv2.imread(res.layout_path)
+    top_y = fmt.geometry["inset_top"]
+    cx = fmt.geometry["source_circle_margin"]
+    assert int(layout[top_y + 275, cx + 2].min()) > 200   # white ring sits at source_circle_margin (40)
+
+    # All four diameter-end markers remain visible in the layout and in the saved third closeup panel.
+    assert layout[top_y + 27, cx + 275, 2] > 200 and layout[top_y + 27, cx + 275, 1] < 40
+    assert layout[top_y + 522, cx + 275, 1] > 200 and layout[top_y + 522, cx + 275, 2] < 40
+    assert layout[top_y + 275, cx + 27, 0] > 200 and layout[top_y + 275, cx + 27, 2] < 40
+    assert layout[top_y + 275, cx + 500, 1] > 200 and layout[top_y + 275, cx + 500, 2] > 200
+    saved_cu = cv2.imread(res.closeups_path)
+    assert saved_cu.shape == (900, 2700, 3)
+    assert saved_cu[855, 1800 + 450, 1] > 200 and saved_cu[855, 1800 + 450, 2] < 40
+
+    # Without whole-circle mode, normal face zoom loses the far markers.
+    main_bgr = cv2.imread(p_main)
+    zoomed, _ = geometry.layout_inset(
+        main_bgr, _stub_person_alpha(main_bgr), _stub_face(), cv2.imread(str(p_circle)), corner_face, "right", fmt,
+    )
+    zoomed_cx = fmt.geometry["circle_margin"]
+    assert zoomed[top_y + 522, zoomed_cx + 275, 1] < 80
+
+    # Rectangular second photo uses the centred min(h, w) square; without source_circle keys it falls back cleanly.
+    rect = np.zeros((400, 600, 3), np.uint8)
+    rect[:, :100] = (255, 0, 0)
+    rect[:, 100:500] = (0, 180, 0)
+    fmt_fallback = replace(
+        fmt,
+        geometry={k: v for k, v in fmt.geometry.items() if k not in ("source_circle_margin", "source_circle_overlap")},
+    )
+    rect_out, _ = geometry.layout_inset(
+        main_bgr, _stub_person_alpha(main_bgr), _stub_face(), rect, None, "right", fmt_fallback, is_whole_circle=True,
+    )
+    assert rect_out[top_y + 275, fmt.geometry["circle_margin"] + 275, 1] > 150
+    assert rect_out[top_y + 275, fmt.geometry["circle_margin"] + 27, 1] > 150
+
+
+def test_non_source_circle_layout_is_pixel_identical_with_source_circle_keys() -> None:
+    fmt = _standin_format()
+    fmt_without = replace(
+        fmt,
+        geometry={k: v for k, v in fmt.geometry.items() if k not in ("source_circle_margin", "source_circle_overlap")},
+    )
+    main = np.full((450, 600, 3), 40, np.uint8)
+    second = np.full((450, 600, 3), 120, np.uint8)
+    second[60:220, 220:370] = (40, 160, 220)
+    out_with, info_with = geometry.layout_inset(main, _stub_person_alpha(main), _stub_face(), second, _stub_face(), "left", fmt)
+    out_without, info_without = geometry.layout_inset(main, _stub_person_alpha(main), _stub_face(), second, _stub_face(), "left", fmt_without)
+    assert np.array_equal(out_with, out_without)
+    assert info_with == info_without
+
+
+@pytest.mark.parametrize("name, turn, expected_side", [
+    ("c2l_left_circle.png", 0.08, "right"),
+    ("c2r_right_circle.png", 0.08, "left"),
+    ("c2_unknown_turn_left.png", 0.08, "left"),
+    ("c2_unknown_turn_right.png", -0.08, "right"),
+])
+def test_source_circle_side_choice_for_c2l_c2r_and_c2(
+    name: str, turn: float, expected_side: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fmt = _standin_format()
+    p_main = _write_photo(tmp_path / "main.png", 600, 450)
+    p_circle = _write_photo(tmp_path / name, 500, 500)
+    monkeypatch.setattr(
+        mattes,
+        "faces_of",
+        lambda bgr, **kw: () if bgr.shape[:2] == (500, 500) else (_stub_face(turn=turn),),
+    )
+    monkeypatch.setattr(mattes, "person_alpha", _stub_person_alpha)
+    res = build_layout(
+        LayoutRequest("inset", (SourcePhoto(p_main),), (SourcePhoto(p_circle),), None, fmt.key, str(tmp_path / "side")),
+        fmt,
+    )
+    assert res.side == expected_side
+
+
+def test_source_circle_both_sides_hidden_picks_less_hidden_up_to_scene_limit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    assert checks.MAX_HIDDEN_SCENE_FACE == 0.6
+    prep = SimpleNamespace(photo=SimpleNamespace(bgr=None), alpha=None, face=None)
+    second = SimpleNamespace(bgr=None)
+
+    cases = [
+        ({"right": 0.45, "left": 0.25}, "left"),    # both > 0.15, other side hides less
+        ({"right": 0.30, "left": 0.50}, "right"),   # both > 0.15, source side hides less
+        ({"right": 0.40, "left": 0.40}, "right"),   # tie keeps preferred source side
+        ({"right": 0.60, "left": 0.70}, "right"),   # boundary 0.6 accepted
+    ]
+    for hidden, expected in cases:
+        monkeypatch.setattr(
+            engine.geometry,
+            "layout_inset",
+            lambda m, a, f, s, sf, side, fmt, **_kw: (side, {"second_face_hidden": hidden[side]}),
+        )
+        _, _, chosen = engine._inset_on_free_side(
+            prep, second, None, "left", None, is_whole_circle=True, circle_side="left",  # type: ignore[arg-type]
+        )
+        assert chosen == expected
+
+    # Above MAX_HIDDEN_SCENE_FACE on both sides is rejected.
+    monkeypatch.setattr(
+        engine.geometry,
+        "layout_inset",
+        lambda m, a, f, s, sf, side, fmt, **_kw: (side, {"second_face_hidden": {"right": 0.61, "left": 0.75}[side]}),
+    )
+    with pytest.raises(LayoutRejected, match="second_face_hidden"):
+        engine._inset_on_free_side(
+            prep, second, None, "left", None, is_whole_circle=True, circle_side="left",  # type: ignore[arg-type]
+        )
+
+    # Normal photos keep the stricter MAX_HIDDEN_SECOND_FACE limit.
+    monkeypatch.setattr(
+        engine.geometry,
+        "layout_inset",
+        lambda m, a, f, s, sf, side, fmt, **_kw: (side, {"second_face_hidden": 0.20}),
+    )
+    with pytest.raises(LayoutRejected, match="second_face_hidden"):
+        engine._inset_on_free_side(prep, second, None, "left", None)  # type: ignore[arg-type]
+
+
+def test_whole_circle_second_face_hidden_uses_worst_scene_face() -> None:
+    fmt = _standin_format()
+    main = np.full((450, 600, 3), 40, np.uint8)
+    second = np.full((500, 500, 3), 90, np.uint8)
+    uncovered = _stub_face(x=40, y=40, w=80, h=90)
+    covered = _stub_face(x=460, y=200, w=35, h=45)
+    _, info_none = geometry.layout_inset(
+        main, _stub_person_alpha(main), _stub_face(), second, None, "right", fmt, is_whole_circle=True,
+    )
+    assert info_none["second_face_hidden"] == 0.0
+    _, info_multi = geometry.layout_inset(
+        main, _stub_person_alpha(main), _stub_face(), second, uncovered, "right", fmt,
+        is_whole_circle=True, scene_faces=(uncovered, covered),
+    )
+    assert info_multi["second_face_hidden"] > 0.3
+
+
+def test_dark_small_and_faceless_circles_accepted_only_for_source_circle(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fmt = _standin_format()
+    p_main = _write_photo(tmp_path / "main.png", 600, 450)
+    _stub_rooms(monkeypatch, {})
+
+    # 1. No face in circle
+    p_src_no_face = _write_photo(tmp_path / "c2l_obj.png", 500, 500)
+    p_gal_no_face = _write_photo(tmp_path / "gal_obj.png", 500, 500)
+    monkeypatch.setattr(
+        mattes,
+        "faces_of",
+        lambda bgr, **kw: () if bgr.shape[:2] == (500, 500) else (_stub_face(),),
+    )
+    res_obj = build_layout(
+        LayoutRequest("inset", (SourcePhoto(p_main),), (SourcePhoto(p_src_no_face),), None, fmt.key, str(tmp_path / "obj")),
+        fmt,
+    )
+    assert res_obj.info["second_face_hidden"] == 0.0
+    with pytest.raises(LayoutRejected, match="no_face"):
+        build_layout(
+            LayoutRequest("inset", (SourcePhoto(p_main),), (SourcePhoto(p_gal_no_face),), None, fmt.key, str(tmp_path / "g_obj")),
+            fmt,
+        )
+
+    # 2. Dark and tiny face in circle
+    p_src_dark_small = _write_photo(tmp_path / "c2r_dark_small.png", 500, 500)
+    p_gal_dark = _write_photo(tmp_path / "gal_dark.png", 500, 500)
+    p_gal_small = _write_photo(tmp_path / "gal_small.png", 500, 500)
+    _darken(SourcePhoto(p_src_dark_small))
+    _darken(SourcePhoto(p_gal_dark))
+
+    small_face = _stub_face(x=200, y=200, w=20, h=24)
+    normal_face = _stub_face(x=180, y=120, w=120, h=140)
+
+    monkeypatch.setattr(
+        mattes,
+        "faces_of",
+        lambda bgr, **kw: (normal_face,) if bgr.shape[:2] == (500, 500) else (_stub_face(),),
+    )
+    assert build_layout(
+        LayoutRequest("inset", (SourcePhoto(p_main),), (SourcePhoto(p_src_dark_small),), None, fmt.key, str(tmp_path / "d_ok")),
+        fmt,
+    ).second == SourcePhoto(p_src_dark_small)
+    with pytest.raises(LayoutRejected, match="face_dark"):
+        build_layout(
+            LayoutRequest("inset", (SourcePhoto(p_main),), (SourcePhoto(p_gal_dark),), None, fmt.key, str(tmp_path / "gd")),
+            fmt,
+        )
+
+    monkeypatch.setattr(
+        mattes,
+        "faces_of",
+        lambda bgr, **kw: (small_face,) if bgr.shape[:2] == (500, 500) else (_stub_face(),),
+    )
+    assert build_layout(
+        LayoutRequest("inset", (SourcePhoto(p_main),), (SourcePhoto(p_src_dark_small),), None, fmt.key, str(tmp_path / "ds")),
+        fmt,
+    ).second == SourcePhoto(p_src_dark_small)
+    with pytest.raises(LayoutRejected, match="face_too_small"):
+        build_layout(
+            LayoutRequest("inset", (SourcePhoto(p_main),), (SourcePhoto(p_gal_small),), None, fmt.key, str(tmp_path / "gs")),
+            fmt,
+        )
+
+
+def test_closeups_whole_circle_shows_whole_scene_as_third_panel() -> None:
+    main = np.full((450, 600, 3), 80, np.uint8)
+    scene = np.full((400, 400, 3), 30, np.uint8)
+    scene[10:30, 190:210] = (0, 0, 255)
+    scene[370:390, 190:210] = (0, 255, 0)
+    scene[190:210, 10:30] = (255, 0, 0)
+    scene[190:210, 370:390] = (0, 255, 255)
+
+    sheet = closeups.build_closeups(
+        "inset", main, main_face=_stub_face(), second_bgr=scene, second_face=None, is_whole_circle=True,
+    )
+    assert sheet.shape == (900, 2700, 3)
+    expected_third = cv2.resize(scene, (900, 900), interpolation=cv2.INTER_LANCZOS4)
+    assert np.array_equal(sheet[:, 1800:], expected_third)
+
+    # Works the same even when a face is detected inside the whole circle.
+    sheet_with_face = closeups.build_closeups(
+        "inset", main, main_face=_stub_face(), second_bgr=scene, second_face=_stub_face(20, 20, 60, 70), is_whole_circle=True,
+    )
+    assert np.array_equal(sheet_with_face[:, 1800:], expected_third)
+
+    with pytest.raises(LocalLayoutError):
+        closeups.build_closeups("inset", main, main_face=_stub_face(), second_bgr=scene, second_face=None)

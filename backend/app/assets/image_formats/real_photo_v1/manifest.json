@@ -14,9 +14,11 @@
     "circle_diameter": 550,
     "circle_rim": 4,
     "circle_margin": 85,
+    "source_circle_margin": 40,
     "face_in_circle": 0.36,
     "head_width_inset": [0.40, 0.46],
     "circle_overlap": [0.18, 0.22],
+    "source_circle_overlap": [0.06, 0.10],
     "face_width_vehicle": [0.30, 0.36],
     "person_width": [0.62, 0.80],
     "vehicle_width": 0.62,
@@ -38,5 +40,6 @@
   },
   "short_body_block": "block_short_body.txt",
   "same_person_block": "block_same_person.txt",
+  "source_circle_block": "block_source_circle.txt",
   "vehicle_blocks": {"motorcycle": "block_motorcycle.txt", "car": "block_car.txt"}
 }

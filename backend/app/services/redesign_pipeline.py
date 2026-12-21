@@ -35,7 +35,7 @@ from app.services import photo_usage
 from app.services.qa_toggles import qa_enabled
 from app.services.local_layout import adapters as local_layout_adapters, service as local_layout_service
 from app.services.local_layout.echo import is_upload_echo
-from app.services.local_layout.types import LocalEdit, LocalLayoutError
+from app.services.local_layout.types import LocalEdit, LocalLayoutError, is_source_circle
 
 
 def _radio_ocr_ok(image_bytes: bytes, expected_header: tuple, expected_lines: tuple) -> tuple[bool, str]:
@@ -339,6 +339,13 @@ def _used_photo_keys(db: Session, plan: PhotoPlan, local_edit: LocalEdit | None)
             url = row.source_image_url if row is not None else next((p.url for p in picks if p.path == photo.path), None)
             pairs.append((photo.path, url))
     return list(dict.fromkeys(k for pair in pairs for k in pair if isinstance(k, str) and k))
+
+
+def _inset_qa_modes(local_edit: LocalEdit) -> list[str]:
+    """Use scene QA for source-circle insets and person-identity QA for all other insets (owner 2026-12-21, job 28367)."""
+    if local_edit.kind == "inset" and local_edit.second is not None:
+        return ["scene"] if is_source_circle(local_edit.second.path) else ["real"]
+    return []
 
 
 def redesign_card(
@@ -723,7 +730,8 @@ def redesign_card(
                 # Vehicle-only layouts have no person hero; skip hero identity QA while keeping branding QA.
                 qa_hero_ref = None if local_edit.kind == "single_vehicle" else local_edit.main.path
                 inset_ref_paths = [local_edit.second.path] if (local_edit.kind == "inset" and local_edit.second is not None) else []
-                inset_modes = ["real"] if inset_ref_paths else []
+                inset_modes = _inset_qa_modes(local_edit)
+                whatif_target_team = None  # real photos: nobody in the circle is supposed to wear the new team's kit
             else:
                 qa_layout = layout
                 qa_hero_ref = refs[0]

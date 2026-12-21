@@ -42,6 +42,12 @@ def _vehicle_squares(photo: np.ndarray, vehicle_alpha: np.ndarray) -> tuple[np.n
     return upper, lower
 
 
+def _whole_square(photo: np.ndarray) -> np.ndarray:
+    """Return the centred full square of a whole circle photo at CLOSEUP_SIDE x CLOSEUP_SIDE."""
+    h, w = photo.shape[:2]
+    return square_crop(photo, w / 2.0, h / 2.0, float(min(h, w)))
+
+
 def build_closeups(
     kind: LayoutKind,
     main_bgr: np.ndarray,
@@ -50,17 +56,23 @@ def build_closeups(
     second_bgr: np.ndarray | None = None,
     second_face: Face | None = None,
     vehicle_alpha: np.ndarray | None = None,
+    is_whole_circle: bool = False,
 ) -> np.ndarray:
-    """Build the close-up sheet matching the prompt's panel order for each layout kind."""
+    """Build the close-up sheet matching the prompt's panel order for each layout kind.
+
+    When `is_whole_circle` is true on an inset layout, the third panel shows the whole circle photo instead of a face
+    crop and does not require `second_face` (owner 2026-12-21, job 28367).
+    """
     if kind == "vehicle":
         if main_face is None or second_bgr is None or vehicle_alpha is None:
             raise LocalLayoutError("vehicle closeups require main_face, second_bgr, and vehicle_alpha")
         upper, lower = _vehicle_squares(second_bgr, vehicle_alpha)
         return np.hstack([_face_square(main_bgr, main_face), upper, lower])
     if kind == "inset":
-        if main_face is None or second_bgr is None or second_face is None:
+        if main_face is None or second_bgr is None or (not is_whole_circle and second_face is None):
             raise LocalLayoutError("inset closeups require main_face, second_bgr, and second_face")
-        return np.hstack([_face_square(main_bgr, main_face), _chest_square(main_bgr, main_face), _face_square(second_bgr, second_face)])
+        third = _whole_square(second_bgr) if is_whole_circle else _face_square(second_bgr, second_face)  # type: ignore[arg-type]
+        return np.hstack([_face_square(main_bgr, main_face), _chest_square(main_bgr, main_face), third])
     if kind == "single_person":
         if main_face is None:
             raise LocalLayoutError("single_person closeups require main_face")

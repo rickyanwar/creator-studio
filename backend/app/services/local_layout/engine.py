@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, Iterator
+from typing import TYPE_CHECKING, Iterator, Sequence
 
 import cv2
 import numpy as np
@@ -11,7 +11,6 @@ import numpy as np
 from app.services.local_layout import checks, closeups, geometry, mattes
 from app.services.local_layout.mattes import Face, LoadedPhoto
 from app.services.local_layout.types import (
-    SOURCE_CIRCLE_PREFIX,
     LayoutKind,
     LayoutRejected,
     LayoutRequest,
@@ -20,6 +19,8 @@ from app.services.local_layout.types import (
     Side,
     SourcePhoto,
     VehicleKind,
+    is_source_circle,
+    source_circle_side,
 )
 
 if TYPE_CHECKING:
@@ -107,9 +108,12 @@ class _PhotoCache:
             return "face_small"
         return checks.check_enlargement(scale, loaded.scale, self._kind)
 
-    def inset_second(self, path: str) -> tuple[LoadedPhoto, Face]:
+    def inset_second(self, path: str) -> tuple[LoadedPhoto, Face | None]:
+        """Load the circle photo; source circles skip face checks because they may show objects, crowds, or small faces."""
         loaded = self.photo(path)
         faces = self.faces(path)
+        if is_source_circle(path):
+            return loaded, (faces[0] if faces else None)
         reason = checks.check_inset_second(
             faces,
             photo_scale=loaded.scale,
@@ -187,19 +191,45 @@ def _build_single_vehicle(req: LayoutRequest, fmt: ImageFormat, cache: _PhotoCac
 
 
 def _inset_on_free_side(
-    prep: _PersonPrep, second: LoadedPhoto, second_face: Face, side: Side, fmt: ImageFormat, *, centre_visible: bool = True,
+    prep: _PersonPrep,
+    second: LoadedPhoto,
+    second_face: Face | None,
+    side: Side,
+    fmt: ImageFormat,
+    *,
+    is_whole_circle: bool = False,
+    scene_faces: Sequence[Face] = (),
+    circle_side: Side | None = None,
 ) -> tuple[np.ndarray, dict, Side]:
-    """Inset layout on the natural side; when the main person hides the circle face there, on the other side.
+    """Inset layout on the preferred side; when the main person hides the circle face there, try the other side.
 
-    A good main photo is not given up for that (Max Verstappen 60077: 18% hidden on the left, 11% on the right).
+    For a whole source circle with a known side, first place the main person on the opposite side so the circle stays
+    where the source had it; when both sides cover more than MAX_HIDDEN_SECOND_FACE, keep the less-hidden side up to
+    MAX_HIDDEN_SCENE_FACE (owner 2026-12-21, job 28367).
     """
-    other: Side = "right" if side == "left" else "left"
-    for used in (side, other):
+    first: Side = ("right" if circle_side == "left" else "left") if is_whole_circle and circle_side is not None else side
+    other: Side = "right" if first == "left" else "left"
+    faces_to_check = scene_faces or ((second_face,) if is_whole_circle and second_face is not None else ())
+    attempts: list[tuple[np.ndarray, dict, Side]] = []
+    for used in (first, other):
         out_bgr, info = geometry.layout_inset(
-            prep.photo.bgr, prep.alpha, prep.face, second.bgr, second_face, used, fmt, centre_visible=centre_visible,
+            prep.photo.bgr,
+            prep.alpha,
+            prep.face,
+            second.bgr,
+            second_face,
+            used,
+            fmt,
+            is_whole_circle=is_whole_circle,
+            scene_faces=faces_to_check,
         )
         if info["second_face_hidden"] <= checks.MAX_HIDDEN_SECOND_FACE:
             return out_bgr, info, used
+        attempts.append((out_bgr, info, used))
+    if is_whole_circle:
+        best = min(attempts, key=lambda item: item[1]["second_face_hidden"])
+        if best[1]["second_face_hidden"] <= checks.MAX_HIDDEN_SCENE_FACE:
+            return best
     raise LayoutRejected("second_face_hidden")
 
 
@@ -214,11 +244,27 @@ def _build_inset(req: LayoutRequest, fmt: ImageFormat, cache: _PhotoCache, skipp
         for sec_c in req.second[:MAX_SECOND_CANDIDATES]:
             try:
                 sec_loaded, sec_face = cache.inset_second(sec_c.path)
+                whole_circle = is_source_circle(sec_c.path)
+                sec_faces = cache.faces(sec_c.path) if whole_circle else ()
+                circle_side = source_circle_side(sec_c.path) if whole_circle else None
                 out_bgr, info, used_side = _inset_on_free_side(
-                    prep, sec_loaded, sec_face, side, fmt,
-                    centre_visible=not Path(sec_c.path).name.startswith(SOURCE_CIRCLE_PREFIX),
+                    prep,
+                    sec_loaded,
+                    sec_face,
+                    side,
+                    fmt,
+                    is_whole_circle=whole_circle,
+                    scene_faces=sec_faces,
+                    circle_side=circle_side,
                 )
-                sheet = closeups.build_closeups("inset", prep.photo.bgr, main_face=prep.face, second_bgr=sec_loaded.bgr, second_face=sec_face)
+                sheet = closeups.build_closeups(
+                    "inset",
+                    prep.photo.bgr,
+                    main_face=prep.face,
+                    second_bgr=sec_loaded.bgr,
+                    second_face=sec_face,
+                    is_whole_circle=whole_circle,
+                )
             except LayoutRejected as exc:
                 skipped.append(exc.reason)
                 continue

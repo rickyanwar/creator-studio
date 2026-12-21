@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import re
 from dataclasses import dataclass
 from functools import lru_cache
@@ -27,6 +28,15 @@ def _is_pos_int(value: object) -> bool:
     return isinstance(value, int) and not isinstance(value, bool) and value > 0
 
 
+def _is_unit_number(value: object) -> bool:
+    return (
+        isinstance(value, (int, float))
+        and not isinstance(value, bool)
+        and math.isfinite(float(value))
+        and 0.0 <= float(value) <= 1.0
+    )
+
+
 @dataclass(frozen=True)
 class ImageFormat:
     key: str
@@ -43,6 +53,7 @@ class ImageFormat:
     vehicle_blocks: dict
     short_body_block: str = ""           # added when the person's photo ends far above the lower edge
     same_person_block: str = ""          # added when the circle shows the main person again
+    source_circle_block: str = ""        # added when the circle was taken whole from the source post
 
 
 def _read_prompt(folder: Path, name: object) -> str:
@@ -80,6 +91,18 @@ def _validate_geometry(geometry: dict) -> None:
     inset_top = geometry.get("inset_top")  # optional: falls back to second_top
     if inset_top is not None and not _is_pos_int(inset_top):
         raise ValueError("geometry.inset_top must be a positive integer")
+    source_margin = geometry.get("source_circle_margin")  # optional: falls back to circle_margin
+    if source_margin is not None and not _is_pos_int(source_margin):
+        raise ValueError("geometry.source_circle_margin must be a positive integer")
+    source_overlap = geometry.get("source_circle_overlap")  # optional: falls back to circle_overlap
+    if source_overlap is not None:
+        if (
+            not isinstance(source_overlap, (list, tuple))
+            or len(source_overlap) != 2
+            or not all(_is_unit_number(v) for v in source_overlap)
+            or float(source_overlap[0]) > float(source_overlap[1])
+        ):
+            raise ValueError("geometry.source_circle_overlap must be two ascending numbers from 0 to 1")
 
 
 def load_format(folder: Path) -> ImageFormat:
@@ -119,6 +142,7 @@ def load_format(folder: Path) -> ImageFormat:
         vehicle_blocks={kind: _read_prompt(folder, fname) for kind, fname in raw_blocks.items()},
         short_body_block=_read_prompt(folder, raw["short_body_block"]) if "short_body_block" in raw else "",
         same_person_block=_read_prompt(folder, raw["same_person_block"]) if "same_person_block" in raw else "",
+        source_circle_block=_read_prompt(folder, raw["source_circle_block"]) if "source_circle_block" in raw else "",
     )
 
 
@@ -153,12 +177,22 @@ def is_known_format(key: str | None) -> bool:
     return bool(key) and key in _formats()
 
 
-def build_prompt(fmt: ImageFormat, kind: LayoutKind, vehicle_kind: VehicleKind | None, *, is_body_short: bool = False, is_same_person: bool = False) -> str:
+def build_prompt(
+    fmt: ImageFormat,
+    kind: LayoutKind,
+    vehicle_kind: VehicleKind | None,
+    *,
+    is_body_short: bool = False,
+    is_same_person: bool = False,
+    is_source_circle: bool = False,
+) -> str:
     text = fmt.prompts[kind]
     if is_body_short and fmt.short_body_block:
         text = f"{text}\n\n{fmt.short_body_block}"
     if is_same_person and kind == "inset" and fmt.same_person_block:
         text = f"{text}\n\n{fmt.same_person_block}"
+    if is_source_circle and kind == "inset" and fmt.source_circle_block:
+        text = f"{text}\n\n{fmt.source_circle_block}"
     if kind in _VEHICLE_KINDS:
         if vehicle_kind not in get_args(VehicleKind) or vehicle_kind not in fmt.vehicle_blocks:
             raise ValueError(f"format {fmt.key} has no text for vehicle kind {vehicle_kind!r}")

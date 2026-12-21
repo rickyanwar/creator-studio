@@ -2,14 +2,35 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from pathlib import Path
+import re
 from typing import Any, Literal
 
 LayoutKind = Literal["inset", "vehicle", "single_person", "single_vehicle"]
 VehicleKind = Literal["motorcycle", "car"]
 Side = Literal["left", "right"]
 
-# File name start of a circle cut from a source post (`source_inset`); the layout keeps its own composition.
+# File name start of a circle cut from a source post (`source_inset`); kept until all callers use `is_source_circle`.
 SOURCE_CIRCLE_PREFIX = "c2_"
+SOURCE_CIRCLE_LABEL = "source circle"
+_SOURCE_CIRCLE_RE = re.compile(r"^c2[lr]?_")
+
+
+def is_source_circle(path: str) -> bool:
+    """True when `path` is a circle cut from a source post (`c2_`, `c2l_`, or `c2r_`)."""
+    return bool(path and _SOURCE_CIRCLE_RE.match(Path(path).name))
+
+
+def source_circle_side(path: str) -> Side | None:
+    """Side of the source picture the circle came from, or None when unknown or not a source circle."""
+    if not path:
+        return None
+    name = Path(path).name
+    if name.startswith("c2l_"):
+        return "left"
+    if name.startswith("c2r_"):
+        return "right"
+    return None
 
 
 class LocalLayoutError(Exception):

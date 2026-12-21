@@ -58,6 +58,7 @@ def evaluate(
     *,
     check_hero_identity: bool = True,
 ) -> tuple[bool, tuple[str, ...]]:
+    """Evaluate vision QA flags into pass/fail and problem codes (owner 2026-12-21, job 28367: scene mode fails closed like real)."""
     problems = []
 
     if check_hero_identity and qa_dict.get("identity_hero") is False:
@@ -74,7 +75,7 @@ def evaluate(
             problems.append("identity_changed")
         if inset_modes:
             for m in inset_modes:
-                if m == 'real' and qa_dict.get("identity_inset") is False:
+                if m in ("real", "scene") and qa_dict.get("identity_inset") is False:
                     problems.append("identity_changed")
                 if m in ('asset', 'imagined') and qa_dict.get("inset_shows_hero"):
                     problems.append("note:inset_shows_hero")
@@ -100,6 +101,7 @@ def check_generated(
     source_branding: tuple[str, ...] = (),
     whatif_target_team: str | None = None
 ) -> QAResult:
+    """Run vision QA on a generated card; scene inset mode judges the whole circle scene (owner 2026-12-21, job 28367)."""
     try:
         has_refs = bool(hero_ref_path or inset_ref_paths)
         intro = (
@@ -151,10 +153,15 @@ def check_generated(
             if hero_ref_path else ""
         )
         hero_example = '\n    "identity_hero": true,' if hero_ref_path else ""
+        inset_line = (
+            '- "identity_inset": bool or null (does the circle in the generated image show the same scene as the INSET reference: the same people and the same objects in the same places? Judge the whole scene, not one face. An arm, sleeve or ring piece at the rim that was removed, and a small part covered by the main person, are fine. Answer false when a person was replaced or their face became another person, or when an object, a held photo or a person of the scene is missing or was added. null only when the generated image has no circle)'
+            if inset_modes and "scene" in inset_modes
+            else '- "identity_inset": bool or null (if there is a real person inset, are they the exact same real person as in the INSET reference? null if no inset)'
+        )
 
         prompt = f"""
 Return STRICT JSON ONLY, no markdown formatting. The JSON must have these exact keys:{hero_line}
-- "identity_inset": bool or null (if there is a real person inset, are they the exact same real person as in the INSET reference? null if no inset){whatif_clause}{plain_suit_line}{inset_shows_hero_line}
+{inset_line}{whatif_clause}{plain_suit_line}{inset_shows_hero_line}
 - "source_branding_visible": bool (Does the image contain the source account's logo/watermark/branding, e.g. {branding_str}, or any other watermark/overlay?)
 
 {{{hero_example}

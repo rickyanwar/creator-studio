@@ -297,3 +297,11 @@ def test_small_face_in_layout_only_matters_for_person_led_layouts():
     assert checks.is_face_small_in_layout(face, 1.3, 1080, "single_person") is True
     assert checks.is_face_small_in_layout(face, 1.7, 1080, "inset") is False
     assert checks.is_face_small_in_layout(face, 1.3, 1080, "vehicle") is False
+
+
+def test_source_circle_constant_leaves_normal_inset_checks_strict() -> None:
+    assert checks.MAX_HIDDEN_SECOND_FACE == pytest.approx(0.15)
+    assert checks.MAX_HIDDEN_SCENE_FACE == pytest.approx(0.6)
+    assert checks.check_inset_second(()) == "no_face"
+    assert checks.check_inset_second((_face(100, 100, 100, 100),), photo_bgr=_lit_photo(30)) == "face_dark"
+    assert checks.check_inset_second((_face(100, 100, 20, 24),), min_face_px=40.0) == "face_too_small"

@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from dataclasses import replace
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Sequence
 
 import cv2
 import numpy as np
@@ -154,6 +154,13 @@ def _ring_mask(circle_d: int, radius: float, ss: int = 4) -> np.ndarray:
     return cv2.resize(big, (circle_d, circle_d), interpolation=cv2.INTER_AREA).astype(np.float32) / 255.0
 
 
+def _whole_circle_crop(second_shape: tuple[int, ...]) -> tuple[int, int, int]:
+    """Return the centred full square (min(h, w)) of a source circle without zooming."""
+    sh, sw = second_shape[:2]
+    side = max(1, min(sh, sw))
+    return (sw - side) // 2, (sh - side) // 2, side
+
+
 def _circle_crop(
     second_shape: tuple[int, ...], face: Face, face_in_circle: float, visible: np.ndarray | None = None,
 ) -> tuple[int, int, int]:
@@ -246,16 +253,18 @@ def layout_inset(
     alpha: np.ndarray,
     main_face: Face,
     second: np.ndarray,
-    second_face: Face,
+    second_face: Face | None,
     side: Side,
     fmt: ImageFormat,
     *,
-    centre_visible: bool = True,
+    is_whole_circle: bool = False,
+    scene_faces: Sequence[Face] = (),
 ) -> tuple[np.ndarray, dict[str, Any]]:
-    """Build the two-person inset composite (main person in front + second person in circle).
+    """Build the two-person inset composite (main person in front + second photo in circle).
 
-    `centre_visible` puts the circle face in the middle of the part the main person leaves free. Off for a circle cut
-    from the source post: its own composition stays (a hand at the rim would be lost).
+    For a normal circle, centres the face in the part the main person leaves free. For a whole source circle
+    (owner 2026-12-21, job 28367), keeps the full centred square without zoom, uses `source_circle_margin` and
+    `source_circle_overlap` when present, and checks hidden share across `scene_faces`.
     """
     w, h = fmt.canvas
     g = fmt.geometry
@@ -263,12 +272,15 @@ def layout_inset(
     # The logo stands in the top corner away from the main head, so above the circle on either side.
     circle_top = int(g.get("inset_top", g["second_top"]))
     circle_d = int(g["circle_diameter"])
-    circle_margin = int(g["circle_margin"])
+    raw_margin = g.get("source_circle_margin") if is_whole_circle else None
+    circle_margin = int(g["circle_margin"] if raw_margin is None else raw_margin)
 
     s, (head_x0, head_x1), by0 = _inset_scale(alpha, main_face, main.shape[0], fmt)
     head_span = max(1, head_x1 - head_x0)
     cx = w - circle_margin - circle_d if side == "left" else circle_margin
-    small_overlap, big_overlap = (float(v) for v in g.get("circle_overlap", DEFAULT_CIRCLE_OVERLAP))
+    raw_overlap = g.get("source_circle_overlap") if is_whole_circle else None
+    overlap_cfg = g.get("circle_overlap", DEFAULT_CIRCLE_OVERLAP) if raw_overlap is None else raw_overlap
+    small_overlap, big_overlap = (float(v) for v in overlap_cfg)
     overlap = (small_overlap if head_span * s <= 0.46 * w else big_overlap) * circle_d
     # The whole head stays on the card: between the circle it overlaps and the far edge (job 28146, a large profile).
     room = w - circle_margin - circle_d + overlap - float(g.get("head_side_margin", 0.03)) * w
@@ -281,9 +293,20 @@ def layout_inset(
     photo_bottom = main.shape[0] * s + oy
     layer, pa = _body_to_bottom(_warp(main, s, ox, oy, w, h, cv2.BORDER_REPLICATE), _warp(alpha, s, ox, oy, w, h), photo_bottom, h)
 
-    free = _ring_mask(circle_d, circle_d / 2.0) * (1.0 - pa[circle_top:circle_top + circle_d, cx:cx + circle_d])
-    crop = _circle_crop(second.shape, second_face, float(g["face_in_circle"]), free if centre_visible else None)
+    if is_whole_circle:
+        crop = _whole_circle_crop(second.shape)
+    else:
+        if second_face is None:
+            raise LayoutRejected("no_face")
+        free = _ring_mask(circle_d, circle_d / 2.0) * (1.0 - pa[circle_top:circle_top + circle_d, cx:cx + circle_d])
+        crop = _circle_crop(second.shape, second_face, float(g["face_in_circle"]), free)
     out = _circle_layer(base, second, crop, cx, circle_top, fmt)
+
+    if is_whole_circle:
+        second_hidden = max((_hidden_face_share(pa, crop, f, cx, circle_top, fmt) for f in scene_faces), default=0.0)
+    else:
+        assert second_face is not None
+        second_hidden = _hidden_face_share(pa, crop, second_face, cx, circle_top, fmt)
 
     disc = np.zeros((h, w), np.float32)
     cv2.circle(disc, (cx + circle_d // 2, circle_top + circle_d // 2), circle_d // 2, 1, -1)
@@ -292,7 +315,7 @@ def layout_inset(
         "head_x": [float(head_x0 * s + ox), float(head_x1 * s + ox)],
         "photo_bottom": float(photo_bottom),
         "circle_covered_pct": 100.0 * float((disc * pa).sum() / max(1.0, float(disc.sum()))),
-        "second_face_hidden": _hidden_face_share(pa, crop, second_face, cx, circle_top, fmt),
+        "second_face_hidden": second_hidden,
     }
     return blend(out, layer, pa), info
 

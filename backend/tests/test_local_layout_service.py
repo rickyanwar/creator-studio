@@ -1,7 +1,9 @@
 """Unit tests for app.services.local_layout.service."""
 from __future__ import annotations
 
+from datetime import datetime, timezone
 import logging
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
@@ -10,6 +12,8 @@ import pytest
 from celery.exceptions import SoftTimeLimitExceeded
 
 from app.config import get_settings
+from app.services import photo_usage
+from app.services import photo_usage
 from app.services.local_layout import formats, service
 from app.services.local_layout.roles import RoleDecision
 from app.services.local_layout.types import (
@@ -440,3 +444,183 @@ def test_make_local_edit_lazy_vehicle_loader_and_soft_limit_propagation(tmp_path
                 main_photos=(main_p,), second_photos=(), job_id=95, sport="MotoGP",
             )
     assert created and not created[0].exists()
+
+
+@pytest.mark.parametrize(
+    ("filename", "expected"),
+    [
+        ("c2_abc_123.jpg", True),
+        ("c2l_abc_123.jpg", True),
+        ("c2r_abc_123.jpg", True),
+        ("gallery_123.jpg", False),
+    ],
+)
+def test_make_local_edit_passes_is_source_circle_to_build_prompt(tmp_path, monkeypatch, filename, expected):
+    monkeypatch.setattr(get_settings(), "storage_base_path", str(tmp_path))
+    fmt = formats.get_format("real_photo_v1")
+    main_p = SourcePhoto(path=str(tmp_path / "main.jpg"), subject="Max Verstappen", gallery_image_id=10)
+    sec_p = SourcePhoto(
+        path=str(tmp_path / "insets" / filename),
+        subject="source circle" if expected else "Oscar Piastri",
+        gallery_image_id=None if expected else 20,
+    )
+
+    def fake_run(req: LayoutRequest, **kwargs) -> LayoutResult:
+        out = Path(req.out_dir)
+        out.mkdir(parents=True, exist_ok=True)
+        lp, cp = out / "layout.png", out / "closeups.png"
+        lp.write_bytes(b"l")
+        cp.write_bytes(b"c")
+        return LayoutResult("inset", str(lp), str(cp), req.main[0], req.second[0], "right")
+
+    with patch("app.services.local_layout.service.run_layout", side_effect=fake_run), \
+         patch("app.services.local_layout.service.formats.build_prompt", wraps=formats.build_prompt) as spy_prompt:
+        edit = service.make_local_edit(
+            _db(True), fmt, _decision(main="Max Verstappen", second=sec_p.subject),
+            main_photos=(main_p,), second_photos=(sec_p,), job_id=501, sport="Formula 1",
+        )
+
+    assert edit is not None
+    assert spy_prompt.call_args.kwargs["is_source_circle"] is expected
+    assert (fmt.source_circle_block in edit.prompt) is expected
+    service.cleanup(edit)
+
+
+def test_make_local_edit_orders_same_person_before_source_circle_block(tmp_path, monkeypatch):
+    monkeypatch.setattr(get_settings(), "storage_base_path", str(tmp_path))
+    fmt = formats.get_format("real_photo_v1")
+    main_p = SourcePhoto(path=str(tmp_path / "main.jpg"), subject="Max Verstappen", gallery_image_id=10)
+    sec_p = SourcePhoto(path=str(tmp_path / "c2l_same_1.jpg"), subject="Max Verstappen")
+
+    def fake_run(req: LayoutRequest, **kwargs) -> LayoutResult:
+        out = Path(req.out_dir)
+        out.mkdir(parents=True, exist_ok=True)
+        lp, cp = out / "layout.png", out / "closeups.png"
+        lp.write_bytes(b"l")
+        cp.write_bytes(b"c")
+        return LayoutResult("inset", str(lp), str(cp), req.main[0], req.second[0], "right")
+
+    with patch("app.services.local_layout.service.run_layout", side_effect=fake_run):
+        edit = service.make_local_edit(
+            _db(True), fmt, _decision(main="Max Verstappen", second="Max Verstappen"),
+            main_photos=(main_p,), second_photos=(sec_p,), job_id=502, sport="Formula 1",
+        )
+
+    assert edit is not None
+    assert fmt.same_person_block in edit.prompt and fmt.source_circle_block in edit.prompt
+    assert edit.prompt.index(fmt.same_person_block) < edit.prompt.index(fmt.source_circle_block)
+    service.cleanup(edit)
+
+
+@pytest.mark.parametrize("circle_name", ["c2_a_1.jpg", "c2l_a_1.jpg", "c2r_a_1.jpg"])
+def test_make_local_edit_keeps_source_circle_first_in_req_second(tmp_path, monkeypatch, circle_name):
+    monkeypatch.setattr(get_settings(), "storage_base_path", str(tmp_path))
+    fmt = formats.get_format("real_photo_v1")
+    main_p = _photo("main", "Max Verstappen", 10)
+    circle = SourcePhoto(path=str(tmp_path / "insets" / circle_name), subject="source circle", gallery_image_id=1)
+    g_recent = SourcePhoto(path=str(tmp_path / "gallery_recent.jpg"), subject="Oscar Piastri", gallery_image_id=2)
+    g_fresh = SourcePhoto(path=str(tmp_path / "gallery_fresh.jpg"), subject="Oscar Piastri", gallery_image_id=3)
+
+    recent_at = datetime.now(timezone.utc).replace(tzinfo=None) - timedelta(days=1)
+    db = _db(True)
+    db.query.return_value.filter.return_value.all.return_value = [
+        (1, recent_at),
+        (2, recent_at),
+        (3, None),
+    ]
+    # Verify fresh_photos_first on its own would move this source circle behind the unused gallery photo.
+    assert photo_usage.fresh_photos_first(db, (circle, g_recent, g_fresh)) == (g_fresh, circle, g_recent)
+
+    captured: list[LayoutRequest] = []
+
+    def fake_run(req: LayoutRequest, **kwargs) -> LayoutResult:
+        captured.append(req)
+        out = Path(req.out_dir)
+        out.mkdir(parents=True, exist_ok=True)
+        lp, cp = out / "layout.png", out / "closeups.png"
+        lp.write_bytes(b"l")
+        cp.write_bytes(b"c")
+        return LayoutResult("inset", str(lp), str(cp), req.main[0], req.second[0], "left")
+
+    with patch("app.services.local_layout.service.run_layout", side_effect=fake_run):
+        edit = service.make_local_edit(
+            db, fmt, _decision(main="Max Verstappen", second="source circle"),
+            main_photos=(main_p,), second_photos=(circle, g_recent, g_fresh), job_id=503, sport="Formula 1",
+        )
+
+    assert edit is not None
+    assert captured[0].second == (circle, g_fresh, g_recent)
+    service.cleanup(edit)
+
+    # Without a source circle, gallery photos still follow freshness rotation.
+    captured.clear()
+    with patch("app.services.local_layout.service.run_layout", side_effect=fake_run):
+        edit_gallery = service.make_local_edit(
+            db, fmt, _decision(main="Max Verstappen", second="Oscar Piastri"),
+            main_photos=(main_p,), second_photos=(g_recent, g_fresh), job_id=504, sport="Formula 1",
+        )
+
+    assert edit_gallery is not None
+    assert captured[0].second == (g_fresh, g_recent)
+    service.cleanup(edit_gallery)
+
+
+def test_make_local_edit_passes_source_circle_prompt_and_keeps_circle_first(tmp_path, monkeypatch):
+    monkeypatch.setattr(get_settings(), "storage_base_path", str(tmp_path))
+    fmt = formats.get_format("real_photo_v1")
+    now = datetime.now(timezone.utc).replace(tzinfo=None)
+
+    main_p = SourcePhoto("/tmp/main.jpg", subject="Max Verstappen", gallery_image_id=1)
+    circle = SourcePhoto("/tmp/c2l_abc_123.jpg", subject="source circle", gallery_image_id=10)
+    same_circle = SourcePhoto("/tmp/c2l_abc_456.jpg", subject="Max Verstappen", gallery_image_id=11)
+    recent_gal = SourcePhoto("/tmp/recent.jpg", subject="Oscar Piastri", gallery_image_id=30)
+    fresh_gal = SourcePhoto("/tmp/fresh.jpg", subject="Oscar Piastri", gallery_image_id=20)
+
+    db = MagicMock()
+    db.query.return_value.filter.return_value.all.return_value = [
+        SimpleNamespace(id=10, last_used_at=now),
+        SimpleNamespace(id=20, last_used_at=None),
+        SimpleNamespace(id=30, last_used_at=now),
+    ]
+    # Prove fresh_photos_first alone would move the source circle behind the unused gallery photo.
+    assert photo_usage.fresh_photos_first(db, (circle, recent_gal, fresh_gal))[0] == fresh_gal
+
+    seen_reqs: list[LayoutRequest] = []
+
+    def fake_run(req: LayoutRequest, **kwargs) -> LayoutResult:
+        seen_reqs.append(req)
+        out = Path(req.out_dir)
+        out.mkdir(parents=True, exist_ok=True)
+        lp, cp = out / "layout.png", out / "closeups.png"
+        lp.write_bytes(b"l")
+        cp.write_bytes(b"c")
+        return LayoutResult(req.kind, str(lp), str(cp), req.main[0], req.second[0], "right")
+
+    with patch("app.services.local_layout.service.release_read_tx", return_value=True), \
+         patch("app.services.local_layout.service.run_layout", side_effect=fake_run):
+        edit_src = service.make_local_edit(
+            db, fmt, _decision(main="Max Verstappen", second="source circle"),
+            main_photos=(main_p,), second_photos=(circle, recent_gal, fresh_gal),
+            job_id=201, sport="Formula 1",
+        )
+        edit_same = service.make_local_edit(
+            db, fmt, _decision(main="Max Verstappen", second="Max Verstappen"),
+            main_photos=(main_p,), second_photos=(same_circle,),
+            job_id=202, sport="Formula 1",
+        )
+        edit_gal = service.make_local_edit(
+            db, fmt, _decision(main="Max Verstappen", second="Oscar Piastri"),
+            main_photos=(main_p,), second_photos=(fresh_gal,),
+            job_id=203, sport="Formula 1",
+        )
+
+    assert seen_reqs[0].second == (circle, fresh_gal, recent_gal)
+    assert edit_src is not None and "CIRCLE IS A SCENE" in edit_src.prompt
+    assert "SAME PERSON TWICE" not in edit_src.prompt
+    assert edit_same is not None and "CIRCLE IS A SCENE" in edit_same.prompt
+    assert "SAME PERSON TWICE" in edit_same.prompt
+    assert edit_same.prompt.index("SAME PERSON TWICE") < edit_same.prompt.index("CIRCLE IS A SCENE")
+    assert edit_gal is not None and "CIRCLE IS A SCENE" not in edit_gal.prompt
+    service.cleanup(edit_src)
+    service.cleanup(edit_same)
+    service.cleanup(edit_gal)

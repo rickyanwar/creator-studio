@@ -31,6 +31,7 @@ from app.services.local_layout.types import (
     LocalLayoutError,
     SourcePhoto,
     VehicleKind,
+    is_source_circle,
 )
 
 logger = logging.getLogger(__name__)
@@ -164,7 +165,15 @@ def _build_local_edit(fmt: ImageFormat, result: LayoutResult, vehicle_kind: Vehi
         and photo_bottom < SHORT_BODY_SHARE * fmt.canvas[1]
     )
     is_same_person = result.second is not None and bool(result.main.subject) and result.second.subject == result.main.subject
-    prompt = formats.build_prompt(fmt, result.kind, prompt_vk, is_body_short=is_body_short, is_same_person=is_same_person)
+    source_circle = result.kind == "inset" and result.second is not None and is_source_circle(result.second.path)
+    prompt = formats.build_prompt(
+        fmt,
+        result.kind,
+        prompt_vk,
+        is_body_short=is_body_short,
+        is_same_person=is_same_person,
+        is_source_circle=source_circle,
+    )
     return LocalEdit(
         format_key=fmt.key,
         kind=result.kind,
@@ -189,6 +198,15 @@ def _load_vehicles(
     return _clean_photos(vehicle_loader())
 
 
+def _order_second_photos(db: Any, photos: tuple[SourcePhoto, ...]) -> tuple[SourcePhoto, ...]:
+    """Keep any source circle first, ahead of gallery rotation (owner 2026-12-21, job 28367)."""
+    circles = tuple(p for p in photos if is_source_circle(p.path))
+    if not circles:
+        return photo_usage.fresh_photos_first(db, photos)
+    gallery = tuple(p for p in photos if not is_source_circle(p.path))
+    return circles + (photo_usage.fresh_photos_first(db, gallery) if gallery else ())
+
+
 def _try_attempt(
     db: Any,
     fmt: ImageFormat,
@@ -205,7 +223,7 @@ def _try_attempt(
     wait_s = min(remaining - MIN_ATTEMPT_REMAINING_S, MAX_WAIT_S)
     timeout_s = min(remaining, MAX_TIMEOUT_S)
     req = LayoutRequest(
-        kind=kind, main=photo_usage.fresh_photos_first(db, req_main), second=photo_usage.fresh_photos_first(db, req_second),
+        kind=kind, main=photo_usage.fresh_photos_first(db, req_main), second=_order_second_photos(db, req_second),
         vehicle_kind=req_vk,
         format_key=fmt.key, out_dir=str(out_dir),
     )

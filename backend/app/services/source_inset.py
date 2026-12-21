@@ -3,6 +3,7 @@
 Owner 2026-12-18: when the gallery has no photo of the inset person, or the inset belongs to that source
 picture, crop the source's own inset and use it. The crop keeps the real face; the ring of the source
 design is cut away.
+Owner 2026-12-21 (job 28367): keep the circle whole whatever it shows and encode its side (`c2l_`/`c2r_`).
 """
 from __future__ import annotations
 
@@ -12,11 +13,9 @@ import json
 import logging
 from pathlib import Path
 
-from app.services.local_layout.types import SOURCE_CIRCLE_PREFIX
-
 logger = logging.getLogger(__name__)
 
-_CACHE_KIND = "source_inset_box"
+_CACHE_KIND = "source_inset_box_v2"
 # Measured on source cards: a circle covers 2-25% of the picture. Smaller is a badge, larger is the photo itself.
 MIN_AREA, MAX_AREA = 0.015, 0.30
 MAX_ASPECT = 1.6
@@ -25,6 +24,7 @@ MAX_ASPECT = 1.6
 RING_TRIM_UNKNOWN = 0.05
 RING_WHITE = 190          # darkest channel of a ring pixel
 RING_MIN_SHARE = 0.55     # visible part of the ring; the main person may stand in front of the rest
+RING_WIDE_REACH = 0.30    # second-pass search reach when the vision box is off by more than 10%
 RING_INNER_SHARE = 0.15   # below this share the ring has ended
 RING_MARGIN = 0.012       # soft edge of the ring, share of the diameter
 EDGE_TOUCH = 0.01         # a box this close to the picture edge may be cut off by it
@@ -36,7 +36,8 @@ _PROMPT = (
     "{who}"
     "Reply with JSON only: {{\"inset\": true|false, \"x0\": 0.0, \"y0\": 0.0, \"x1\": 1.0, \"y1\": 1.0}}.\n"
     "inset=true only when such a separate overlaid photo exists{who_short}. The box is the outer edge of that "
-    "inset photo in fractions of the picture width and height. Never return the main photo itself."
+    "inset photo in fractions of the picture width and height. When there are several insets, return the largest "
+    "one. Never return the main photo itself."
 )
 
 
@@ -101,7 +102,11 @@ def _estimate_circle(box: tuple[float, float, float, float], width: int, height:
 
 
 def _inner_circle(img, box: tuple[float, float, float, float]) -> tuple[float, float, float]:
-    """(cx, cy, radius) of the photo inside the ring."""
+    """(cx, cy, radius) of the photo inside the ring.
+
+    Owner 2026-12-21, job 28367: fall back to a wider 30% ring search when the initial 10% box search misses a
+    shifted vision box, before giving up to the unknown-ring trim.
+    """
     import numpy as np
 
     height, width = img.shape[:2]
@@ -115,12 +120,22 @@ def _inner_circle(img, box: tuple[float, float, float, float]) -> tuple[float, f
         seen = (xs >= 0) & (xs < width) & (ys >= 0) & (ys < height)
         return float((darkest[ys[seen], xs[seen]] > RING_WHITE).mean()) if seen.sum() >= 90 else 0.0
 
-    def best_near(start: tuple[float, float, float], reach: float, steps: int) -> tuple[float, float, float]:
+    def best_near(
+        start: tuple[float, float, float],
+        reach: float,
+        steps: int,
+        r_steps: int | None = None,
+    ) -> tuple[float, float, float]:
         offsets = np.linspace(-reach, reach, steps) * radius
-        spots = [(start[0] + dx, start[1] + dy, start[2] + dr) for dr in offsets for dx in offsets for dy in offsets]
+        r_offsets = offsets if r_steps is None else np.linspace(-reach, reach, r_steps) * radius
+        spots = [(start[0] + dx, start[1] + dy, start[2] + dr) for dr in r_offsets for dx in offsets for dy in offsets]
         return max(spots, key=lambda spot: white_share(*spot))
 
-    ring = best_near(best_near((cx, cy, radius), 0.10, 11), 0.02, 9)
+    start = (cx, cy, radius)
+    ring = best_near(best_near(start, 0.10, 11), 0.02, 9)
+    if white_share(*ring) < RING_MIN_SHARE:
+        # 0.02 centre step (31 points) and 0.04 radius step (16 points) across +-RING_WIDE_REACH
+        ring = best_near(best_near(start, RING_WIDE_REACH, 31, 16), 0.02, 9)
     if white_share(*ring) < RING_MIN_SHARE:
         return cx, cy, radius * (1 - 2 * RING_TRIM_UNKNOWN)
     inner = ring[2]
@@ -160,11 +175,13 @@ def crop_source_inset(image: bytes, person: str | None, out_dir: Path) -> str | 
         from PIL import Image
 
         img = np.asarray(Image.open(io.BytesIO(image)).convert("RGB"))
-        crop = Image.fromarray(_cut_circle(img, *_inner_circle(img, box)))
+        cx, cy, radius = _inner_circle(img, box)
+        crop = Image.fromarray(_cut_circle(img, cx, cy, radius))
         if min(crop.size) < MIN_CROP_PX:
             return None
         out_dir.mkdir(parents=True, exist_ok=True)
-        name = SOURCE_CIRCLE_PREFIX + hashlib.sha256(image).hexdigest()[:16] + "_" + hashlib.sha256((person or "").encode()).hexdigest()[:8]
+        prefix = "c2l_" if cx / img.shape[1] < 0.5 else "c2r_"
+        name = prefix + hashlib.sha256(image).hexdigest()[:16] + "_" + hashlib.sha256((person or "").encode()).hexdigest()[:8]
         path = out_dir / f"{name}.jpg"
         crop.save(path, "JPEG", quality=95)
         return str(path)

@@ -236,3 +236,187 @@ def test_image_formats_endpoint_requires_auth_and_returns_metadata():
     assert real["layouts"] == ["inset", "vehicle", "single_person", "single_vehicle"]
     assert real["name"]
     assert real["description"]
+
+
+def test_source_circle_prompt_block_only_on_inset_and_after_same_person():
+    fmt = formats.get_format("real_photo_v1")
+    assert fmt.geometry["source_circle_margin"] == 40
+    assert fmt.geometry["source_circle_overlap"] == [0.06, 0.10]
+    assert fmt.source_circle_block
+
+    base = formats.build_prompt(fmt, "inset", None)
+    assert fmt.source_circle_block not in base
+    assert fmt.same_person_block not in base
+
+    with_circle = formats.build_prompt(fmt, "inset", None, is_source_circle=True)
+    assert with_circle == f"{base}\n\n{fmt.source_circle_block}"
+
+    with_both = formats.build_prompt(fmt, "inset", None, is_same_person=True, is_source_circle=True)
+    assert with_both == f"{base}\n\n{fmt.same_person_block}\n\n{fmt.source_circle_block}"
+    assert with_both.index(fmt.same_person_block) < with_both.index(fmt.source_circle_block)
+
+    with_all = formats.build_prompt(
+        fmt, "inset", None, is_body_short=True, is_same_person=True, is_source_circle=True
+    )
+    assert with_all == f"{base}\n\n{fmt.short_body_block}\n\n{fmt.same_person_block}\n\n{fmt.source_circle_block}"
+
+    for kind, vk in (("single_person", None), ("vehicle", "motorcycle"), ("single_vehicle", "car")):
+        prompt = formats.build_prompt(fmt, kind, vk, is_source_circle=True)  # type: ignore[arg-type]
+        assert fmt.source_circle_block not in prompt
+
+
+def test_source_circle_block_is_optional_and_rejects_bad_paths_or_tokens(tmp_path):
+    plain_folder = _write_format(
+        tmp_path,
+        "no_circle_block",
+        _valid_manifest("no_circle_block"),
+        _VALID_FILES,
+    )
+    plain_fmt = formats.load_format(plain_folder)
+    assert plain_fmt.source_circle_block == ""
+    assert formats.build_prompt(plain_fmt, "inset", None, is_source_circle=True) == "Two people inset prompt."
+
+    (tmp_path / "outside.txt").write_text("secret", encoding="utf-8")
+    escape_folder = _write_format(
+        tmp_path,
+        "escape_circle_block",
+        _valid_manifest("escape_circle_block", source_circle_block="../outside.txt"),
+        _VALID_FILES,
+    )
+    with pytest.raises(ValueError, match="prompt file"):
+        formats.load_format(escape_folder)
+
+    bad_token_folder = _write_format(
+        tmp_path,
+        "token_circle_block",
+        _valid_manifest("token_circle_block", source_circle_block="block_circle.txt"),
+        {**_VALID_FILES, "block_circle.txt": "Bad {stray_token}"},
+    )
+    token_fmt = formats.load_format(bad_token_folder)
+    with pytest.raises(ValueError, match="unknown token"):
+        formats.build_prompt(token_fmt, "inset", None, is_source_circle=True)
+
+
+@pytest.mark.parametrize("value", [0, -1, 40.5, True, False, "40"])
+def test_manifest_source_circle_margin_must_be_positive_integer(tmp_path, value):
+    with pytest.raises(ValueError, match="source_circle_margin"):
+        formats._validate_geometry({"source_circle_margin": value})
+
+    bad_folder = _write_format(
+        tmp_path,
+        "bad_margin",
+        _valid_manifest("bad_margin", geometry={"head_top": 40, "source_circle_margin": value}),
+        _VALID_FILES,
+    )
+    with pytest.raises(ValueError, match="source_circle_margin"):
+        formats.load_format(bad_folder)
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "0.06,0.10",
+        0.1,
+        {},
+        [],
+        [0.06],
+        [0.06, 0.08, 0.10],
+        [True, 0.5],
+        [0.1, False],
+        [-0.01, 0.5],
+        [0.1, 1.01],
+        [0.10, 0.06],
+        ["0.06", "0.10"],
+        [None, 0.1],
+    ],
+)
+def test_manifest_source_circle_overlap_must_be_two_ascending_unit_numbers(tmp_path, value):
+    with pytest.raises(ValueError, match="source_circle_overlap"):
+        formats._validate_geometry({"source_circle_overlap": value})
+
+    bad_folder = _write_format(
+        tmp_path,
+        "bad_overlap",
+        _valid_manifest("bad_overlap", geometry={"head_top": 40, "source_circle_overlap": value}),
+        _VALID_FILES,
+    )
+    with pytest.raises(ValueError, match="source_circle_overlap"):
+        formats.load_format(bad_folder)
+
+
+@pytest.mark.parametrize("value", [float("nan"), float("inf")])
+def test_manifest_source_circle_overlap_rejects_non_finite_numbers(value):
+    with pytest.raises(ValueError, match="source_circle_overlap"):
+        formats._validate_geometry({"source_circle_overlap": [0.0, value]})
+
+
+def test_manifest_source_circle_geometry_accepts_valid_and_omitted_values():
+    formats._validate_geometry({})
+    formats._validate_geometry({"source_circle_margin": 40, "source_circle_overlap": [0.06, 0.10]})
+    formats._validate_geometry({"source_circle_margin": 1, "source_circle_overlap": [0, 1]})
+    formats._validate_geometry({"source_circle_overlap": (0.05, 0.05)})
+
+
+def test_source_circle_prompt_block_only_for_inset_and_after_same_person(tmp_path):
+    fmt = formats.get_format("real_photo_v1")
+    assert "CIRCLE IS A SCENE" in fmt.source_circle_block
+    inset_source = formats.build_prompt(fmt, "inset", None, is_source_circle=True)
+    assert "CIRCLE IS A SCENE" in inset_source
+    assert "CIRCLE IS A SCENE" not in formats.build_prompt(fmt, "inset", None)
+    assert "CIRCLE IS A SCENE" not in formats.build_prompt(fmt, "inset", None, is_source_circle=False)
+    assert "CIRCLE IS A SCENE" not in formats.build_prompt(fmt, "single_person", None, is_source_circle=True)
+    assert "CIRCLE IS A SCENE" not in formats.build_prompt(fmt, "vehicle", "motorcycle", is_source_circle=True)
+    assert "CIRCLE IS A SCENE" not in formats.build_prompt(fmt, "single_vehicle", "car", is_source_circle=True)
+
+    both = formats.build_prompt(fmt, "inset", None, is_same_person=True, is_source_circle=True)
+    assert "SAME PERSON TWICE" in both and "CIRCLE IS A SCENE" in both
+    assert both.index("SAME PERSON TWICE") < both.index("CIRCLE IS A SCENE")
+
+    # Optional field: formats without source_circle_block keep working.
+    no_block = formats.load_format(_write_format(tmp_path, "plain_fmt", _valid_manifest("plain_fmt"), _VALID_FILES))
+    assert no_block.source_circle_block == ""
+    assert formats.build_prompt(no_block, "inset", None, is_source_circle=True) == _VALID_FILES["inset.txt"]
+
+    # Missing source_circle_block file fails validation.
+    bad_folder = _write_format(
+        tmp_path,
+        "missing_sc",
+        _valid_manifest("missing_sc", source_circle_block="missing.txt"),
+        _VALID_FILES,
+    )
+    with pytest.raises(ValueError, match="missing"):
+        formats.load_format(bad_folder)
+
+
+@pytest.mark.parametrize("margin", [0, -1, 1.5, True, "40"])
+def test_manifest_rejects_invalid_source_circle_margin(margin):
+    with pytest.raises(ValueError, match="source_circle_margin"):
+        formats._validate_geometry({"source_circle_margin": margin})
+
+
+@pytest.mark.parametrize(
+    "overlap",
+    [
+        [0.1],
+        [0.05, 0.1, 0.2],
+        [-0.01, 0.1],
+        [0.1, 1.01],
+        [0.15, 0.10],
+        [True, 0.5],
+        ["0.06", "0.10"],
+        0.1,
+        [float("nan"), 0.5],
+    ],
+)
+def test_manifest_rejects_invalid_source_circle_overlap(overlap):
+    with pytest.raises(ValueError, match="source_circle_overlap"):
+        formats._validate_geometry({"source_circle_overlap": overlap})
+
+
+def test_real_photo_v1_manifest_source_circle_geometry_is_valid():
+    fmt = formats.get_format("real_photo_v1")
+    assert fmt.geometry["source_circle_margin"] == 40
+    assert fmt.geometry["source_circle_overlap"] == [0.06, 0.10]
+    formats._validate_geometry(fmt.geometry)
+    formats._validate_geometry({"source_circle_margin": 40, "source_circle_overlap": [0, 1]})
+    formats._validate_geometry({"source_circle_overlap": [0.1, 0.1]})
