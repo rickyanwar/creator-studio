@@ -8,13 +8,13 @@
   "status": "active",
   "generation": {
     "engine": "Google Flow via gflow-cli (server flow.sh)",
-    "model": "omni-flash",
+    "model": "omni-1.2-flash",
     "aspect": "9:16",
     "clip_seconds": 10,
     "clips": 2,
     "total_seconds": 20,
-    "credits_per_clip": 15,
-    "total_credits": 30,
+    "credits_per_clip": 30,
+    "total_credits": 60,
     "continuity": "clip N>1 uses the last frame of clip N-1 as its initial frame (flow.sh video --from)",
     "join": "flow.sh join (ffmpeg concat of the Flow clips; no external audio)",
     "narration": "spoken by Flow inside the clip; never external TTS"

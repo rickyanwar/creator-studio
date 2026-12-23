@@ -860,6 +860,11 @@ def record_failure(
             job.finished_at = now
             _fail_idea()
 
+    elif reason == "config":
+        job.status = "failed"
+        job.finished_at = now
+        _fail_idea()
+
     elif reason == "out_of_credits":
         if account:
             account.credits = 0

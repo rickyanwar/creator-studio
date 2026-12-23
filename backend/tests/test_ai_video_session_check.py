@@ -493,3 +493,86 @@ def test_heartbeat_phase_stored_on_worker(client, db_session, worker_token):
 
     db_session.refresh(worker)
     assert worker.phase == "keepalive_renew"
+
+
+def test_job_fail_config(client, db_session, test_fanpage, worker_token):
+    worker = GflowWorker(worker_id="w1", running_job_ids=[1])
+    account = GflowAccount(worker_id="w1", profile="p1", status="ok", authenticated=True)
+    idea = VideoIdea(fanpage_id=test_fanpage.id, template_key="motorsport_tech_explainer", topic="Config fail", status="queued")
+    db_session.add_all([worker, account, idea])
+    db_session.flush()
+
+    job = VideoJob(
+        id=1,
+        fanpage_id=test_fanpage.id,
+        idea_id=idea.id,
+        template_key="motorsport_tech_explainer",
+        title="Test Job",
+        caption="Test Caption",
+        model="omni-1.2-flash",
+        aspect="9:16",
+        clip_seconds=10,
+        clips=[{"index": 1, "prompt": "p"}],
+        credits_per_clip=30,
+        credits_estimate=30,
+        status="generating",
+        worker_id="w1",
+        account_id=account.id,
+        generation=1,
+    )
+    db_session.add(job)
+    db_session.commit()
+
+    res = client.post(
+        f"/worker/gflow/jobs/{job.id}/fail",
+        headers={"Authorization": f"Bearer {worker_token}"},
+        json={
+            "worker_id": "w1",
+            "generation": 1,
+            "reason": "config",
+            "message": "CreditCapExceededError: quoted 30 > 15",
+        },
+    )
+    assert res.status_code == 200
+    assert res.json() == {"status": "failed"}
+
+    db_session.refresh(job)
+    db_session.refresh(idea)
+    assert job.status == "failed"
+    assert job.finished_at is not None
+    assert job.error == "config: CreditCapExceededError: quoted 30 > 15"
+    assert idea.status == "failed"
+
+
+def test_claim_payload_includes_credits_per_clip(client, db_session, test_fanpage, worker_token):
+    worker = GflowWorker(worker_id="w_claim", running_job_ids=[])
+    account = GflowAccount(worker_id="w_claim", profile="p_claim", status="ok", authenticated=True, credits=100)
+    db_session.add_all([worker, account])
+    db_session.flush()
+
+    job = VideoJob(
+        fanpage_id=test_fanpage.id,
+        template_key="motorsport_tech_explainer",
+        title="Claim Job",
+        caption="Claim Caption",
+        model="omni-1.2-flash",
+        aspect="9:16",
+        clip_seconds=10,
+        clips=[{"index": 1, "mode": "t2v", "prompt": "p"}],
+        credits_per_clip=30,
+        credits_estimate=30,
+        status="queued",
+        account_id=account.id,
+    )
+    db_session.add(job)
+    db_session.commit()
+
+    res = client.post(
+        "/worker/gflow/claim",
+        headers={"Authorization": f"Bearer {worker_token}"},
+        json={"worker_id": "w_claim"},
+    )
+    assert res.status_code == 200
+    payload_job = res.json()["job"]
+    assert payload_job["credits_per_clip"] == 30
+    assert payload_job["model"] == "omni-1.2-flash"

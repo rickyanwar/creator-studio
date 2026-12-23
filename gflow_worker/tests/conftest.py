@@ -30,7 +30,8 @@ def cfg(tmp_path, monkeypatch):
 
 def payload(clips=2):
     return dict(id=1, generation=1, fanpage_id=5, template_key="test", title="Test", model="omni-flash", aspect="9:16",
-                clip_seconds=1, clips=[dict(index=i, mode="t2v" if i == 1 else "i2v", prompt=f"clip {i}") for i in range(1, clips + 1)],
+                clip_seconds=1, credits_per_clip=30,
+                clips=[dict(index=i, mode="t2v" if i == 1 else "i2v", prompt=f"clip {i}") for i in range(1, clips + 1)],
                 clips_done=[], flow_project_id=None, project_name="ai-video-1-g1", account={"id": 1, "profile": "p1"}, lease_seconds=1200)
 
 

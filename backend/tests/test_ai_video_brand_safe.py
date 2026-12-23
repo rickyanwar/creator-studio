@@ -147,6 +147,17 @@ def test_policy_terminal_failure(db_session, job, monkeypatch, already_safe, tem
     delay.assert_not_called()
 
 
+def test_config_terminal_failure(db_session, job, monkeypatch):
+    delay = Mock()
+    monkeypatch.setattr(brand_safe_task.rewrite_job_brand_safe, "delay", delay)
+    ai_video_dispatch.record_failure(db_session, job, "w1", 1, "config", "exit 45: CreditCapExceededError")
+    assert job.status == "failed" and job.finished_at is not None
+    assert job.error == "config: exit 45: CreditCapExceededError"
+    idea = db_session.get(VideoIdea, job.idea_id)
+    assert idea.status == "failed" and idea.error == job.error
+    delay.assert_not_called()
+
+
 def test_enqueue_failure_is_best_effort(db_session, job, monkeypatch, caplog):
     monkeypatch.setattr(brand_safe_task.rewrite_job_brand_safe, "delay", Mock(side_effect=RuntimeError("broker offline")))
     ai_video_dispatch.record_failure(db_session, job, "w1", 1, "policy", "blocked")

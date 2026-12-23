@@ -90,10 +90,10 @@ Defined in `backend/app/models/ai_video.py:62` (`VideoIdea.status`).
 - Templates loaded from `backend/app/video_templates/*.json` and merged with `_shared_blocks.json` via `@lru_cache(maxsize=1)` (`video_templates.py:60`).
 - Registry entry points: `backend/app/services/video_templates.py:list_templates`, `get_template`, `render_clips`, `clip_templates_for`.
 - Templates include `motorsport_tech_explainer`, `motorsport_corner_masterclass`, `motorsport_legend_innovation`, `motorsport_tech_dive`, `motorcycle_commercial`, `health_3d_explainer`.
-- Core constants: `model="omni-flash"`, `aspect="9:16"`, `clip_seconds=10`, `credits_per_clip=15`.
+- Core constants: `model="omni-1.2-flash"` (`omni-flash` retired by Flow 2026-12-22; `gflow-cli` v0.122.0 rejects it with exit 11), `aspect="9:16"`, `clip_seconds=10`, `credits_per_clip=30` (30 credits / 10 s clip).
 - `backend/app/video_templates/health_3d_explainer.json`: `[1, 2, 3, 4, 5, 6]` clips, default 4; no vehicle; independent t2v clips, each with two shots and one cut. Pink/salmon medical animation, research-backed facts, no personal medical advice. The name says three cuts, but the rendered prompts request two shots.
-- `backend/app/video_templates/motorcycle_commercial.json`: exactly 3 clips (30 s / 45 credits), t2v then two i2v continuations. Timed commercial shots of one real bike/year through 2026; real sponsor lettering and race number preserved. `polish_fallback="render"`; Flow narration budget 18–22 English words, TTS 14–16. Narration engine is selected by page settings despite the JSON generation metadata saying never external TTS.
-- `backend/app/video_templates/motorsport_tech_dive.json`: exactly 1 t2v clip (10 s / 15 credits); braking hook 0–2 s, locked transparent mechanical reveal 2–7 s, whole-vehicle exit 7–10 s. Two deliberate cuts, 26–32 English narration words, original livery and page lettering; `polish_fallback="render"`. Single-clip jobs always use Flow voice.
+- `backend/app/video_templates/motorcycle_commercial.json`: exactly 3 clips (30 s / 90 credits), t2v then two i2v continuations. Timed commercial shots of one real bike/year through 2026; real sponsor lettering and race number preserved. `polish_fallback="render"`; Flow narration budget 18–22 English words, TTS 14–16. Narration engine is selected by page settings despite the JSON generation metadata saying never external TTS.
+- `backend/app/video_templates/motorsport_tech_dive.json`: exactly 1 t2v clip (10 s / 30 credits); braking hook 0–2 s, locked transparent mechanical reveal 2–7 s, whole-vehicle exit 7–10 s. Two deliberate cuts, 26–32 English narration words, original livery and page lettering; `polish_fallback="render"`. Single-clip jobs always use Flow voice.
 - **Templates without a vehicle** (`"uses_vehicle": false`, `video_templates.uses_vehicle`): no `vehicle_preset`, livery or lettering. `render_clips` → `_render_plain`: style + audio + one identical narrator sentence in every clip, slots `visual_subject` + `shot_<n>a/b` + `narration_<n>`, every clip `t2v` (two shots with one clean cut per clip, no frame chaining). Prompts over `MAX_PROMPT_CHARS` (2900) fail, because Flow refuses ~3,000+ characters.
 - **Niche** (`video_templates.fanpage_niche`, shared by fill, idea writer and research desk): `motogp` from gallery niches / name; else a non-motorsport niche from the page's templates (all health → `health`) or name; else `f1`.
 
@@ -107,7 +107,7 @@ In `ai_video_plan.py:62-77`, the planner prevents template fatigue on a fanpage:
 `video_templates.py:249-289`:
 - **Owner Override**: If `idea.source == 'owner'` and `idea.clips in template.clip_options`, owner choice is honored (`ai_video_plan.py:81`).
 - **Fanpage Seconds Range**: If `ai_video_seconds_min` / `ai_video_seconds_max` set, converts to allowable clip counts `[c for c in options if lo_s <= c * 10 <= hi_s]`.
-- **Credits Fit**: `fit_clips_to_credits(template, clips, budget)` finds largest `c <= clips` where `c * 15 <= budget`.
+- **Credits Fit**: `fit_clips_to_credits(template, clips, budget)` finds largest `c <= clips` where `c * 30 <= budget`.
 - **Hard Rejection**: If `fanpage.ai_video_max_credits_per_video` cannot cover the minimum clip count (`credits_estimate(template, min(clip_options))`), the idea fails permanently (`ai_video_plan.py:85-88`).
 - **Daily Budget Exhaustion**: If `per_day` budget minus spent today cannot cover minimum clips, idea stays `approved` and waits for midnight reset (`ai_video_plan.py:102`).
 
@@ -125,7 +125,7 @@ In `ai_video_plan.py:62-77`, the planner prevents template fatigue on a fanpage:
 ### 3.5 Prompt Writing and Polish
 
 - With prompt polish enabled, `ai_video_fill.fill_idea` asks ChatGPT CLI through gpt serve `POST /v1/text` with `thinking: "high"`. 9Router Codex falls back in this order: `cx/gpt-6.1-sol`, `cx/gpt-6-sol`, `cx/gpt-6-luna`. Both use the same checked template rendering, and a malformed direct answer can fall through to the next provider.
-- Drafting, polishing and QC rewrites identify Google Flow and the model configured by the template, such as `omni-flash`. Prompts explain how Flow generates clips separately and how image-to-video continues from the previous clip's last frame.
+- Drafting, polishing and QC rewrites identify Google Flow and the model configured by the template, such as `omni-1.2-flash`. Prompts explain how Flow generates clips separately and how image-to-video continues from the previous clip's last frame.
 - ChatGPT CLI prompts generated from scratch go directly to Flow after template validation. `prepare_idea` saves their actual account and a `prompt_author` marker. Prepared clips carry the marker into the job, and a failed clip check can rewrite just that prompt. Research-supplied or Codex-written inputs go through initial polish.
 - Prompt preparation and QC rewrites share the ChatGPT CLI to Codex order. A ChatGPT text cooldown skips the CLI, while an image-only ChatGPT cap leaves text available. A Codex rest period skips that provider. A rest longer than the five-hour window is rechecked against provider quota data. A future reset sooner than the stored rest and verified usage below the configured threshold in both windows allow Codex again. When both providers are unavailable, preparation uses its existing wait and retry path.
 - `polish_clips` validates up to three answers for verbatim quotes, clip order, i2v prefix, timed shots, protected restrictions, shared sound and motorsport motion. Availability failure after an answer saves a draft for resuming.
@@ -245,6 +245,7 @@ Implemented in `gflow_worker/proxy_guard.py`:
 - Auto-heal routine (`revive_phone_proxy`): connects to the configured phone ADB target (`<redacted>`), sleeps 1 s, starts `hev.socks5/.Socks5Service` with action `hev.socks5.START`.
 - Fail-Closed Gate (`ensure_proxy_ready`, line 51): If proxy unreachable, attempts auto-heal once. If still unreachable, raises `RuntimeError` (`proxy_guard.py:76`). Prevents launching gflow or probes, shielding residential accounts from datacenter IP exposure.
 - The CLI env carries the proxy as `GFLOW_PROXY` / `GFLOW_SOCKS5_PROXY` / `ALL_PROXY` / `HTTP(S)_PROXY` (read by the hand-patched gflow-cli 0.86.0 at `/home/gflow/gflow-cli-0832`) and `GFLOW_CLI_BROWSER_PROXY` (read natively by gflow-cli >= 0.88; v0.92.1 is installed side by side at `/home/gflow/gflow-cli-0921`, no patches needed) (`gflow_worker/gflow.py` `run`, `list_videos`, `recover_from_project`).
+- The worker needs `gflow-cli >= 0.122` (`--out-file`, `--resolution 720p`, `--max-credits` = `credits_per_clip`; exit 11/45 = `"config"`, job failed, no retry).
 
 ### 5.4 Playwright UI Credit Probe
 Implemented in `gflow_worker/probe_credits.py`:

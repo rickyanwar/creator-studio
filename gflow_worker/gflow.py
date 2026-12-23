@@ -80,6 +80,8 @@ def classify(result):
             return "identity_check"
     if result.exit_code in (9, 10, 15, 23, 25, 28, 31, 36) or result.error_class == "TimeoutExpired":
         return "transient"
+    if result.exit_code in (11, 45) or result.error_class == "CreditCapExceededError":
+        return "config"
     return "other"
 
 
@@ -168,12 +170,15 @@ class GflowRunner:
     def create_project(self, profile, name):
         return self.run(["project", "create", "--profile", profile, "--name", name], profile=profile)
 
-    def _video(self, mode, prompt, *, profile, project, model, aspect, duration, out, frame=None):
+    def _video(self, mode, prompt, *, profile, project, model, aspect, duration, out, frame=None, max_credits=None):
         args = ["video", mode]
         if frame is not None:
             args += ["--initial-frame", str(frame)]
-        return self.run([*args, prompt, "--model", model, "--aspect", aspect, "--duration", str(duration),
-                         "--profile", profile, "--project", project, "-o", str(out)], profile=profile)
+        args += [prompt, "--model", model, "--aspect", aspect, "--duration", str(duration),
+                 "--resolution", "720p", "--profile", profile, "--project", project, "--out-file", str(out)]
+        if isinstance(max_credits, int) and not isinstance(max_credits, bool) and max_credits > 0:
+            args += ["--max-credits", str(max_credits)]
+        return self.run(args, profile=profile)
 
     def t2v(self, prompt, **kwargs):
         return self._video("t2v", prompt, **kwargs)
@@ -183,7 +188,7 @@ class GflowRunner:
 
     def t2i(self, prompt, *, profile, project, model, aspect, out):
         return self.run(["image", "t2i", prompt, "--model", model, "--aspect", aspect,
-                         "--profile", profile, "--project", project, "-o", str(out)], profile=profile)
+                         "--profile", profile, "--project", project, "--out-file", str(out)], profile=profile)
 
     def download_media(self, media_id, *, profile, out):
         out_dir = Path(out).parent if Path(out).suffix else Path(out)

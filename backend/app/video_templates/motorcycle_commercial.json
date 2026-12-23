@@ -17,13 +17,13 @@
   "keep_era_vehicle": true,
   "generation": {
     "engine": "Google Flow via gflow-cli",
-    "model": "omni-flash",
+    "model": "omni-1.2-flash",
     "aspect": "9:16",
     "clip_seconds": 10,
     "clips": 3,
     "total_seconds": 30,
-    "credits_per_clip": 15,
-    "total_credits": 45,
+    "credits_per_clip": 30,
+    "total_credits": 90,
     "continuity": "clip 1 is t2v; clips 2 and 3 start from the last frame of the previous clip",
     "narration": "spoken by Flow inside the clip; never external TTS",
     "origin": "condensed from G-FLow_Automation_dekstop app/templates/motor_30s_base.txt (3-part motorcycle commercial); its realism rules are kept in a short form because Flow refuses prompts over ~3,000 characters"

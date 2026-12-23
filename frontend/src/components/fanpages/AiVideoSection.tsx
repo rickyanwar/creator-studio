@@ -35,7 +35,7 @@ export function AiVideoSection({ form, set, templates = [], onNavigateTab, locke
   const template = templates.find((item) => item.key === firstKey);
   const clips = form.ai_video_clips ?? template?.default_clips ?? 2;
   const secs = template?.clip_seconds ?? 10;
-  const credits = template?.credits_per_clip ?? 15;
+  const credits = template?.credits_per_clip ?? 30;
 
   const selectedTemplateObjs = selectedTemplates
     .map((key) => templates.find((t) => t.key === key))

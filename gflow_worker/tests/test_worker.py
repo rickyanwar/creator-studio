@@ -36,6 +36,10 @@ def test_happy_path(cfg, studio, runner, count):
     assert commands[0][:2] == ["project", "create"]
     for i, command in enumerate(commands[1:], 1):
         assert command[:2] == ["video", "t2v" if i == 1 else "i2v"]
+        assert "-o" not in command
+        assert "--out-file" in command
+        assert command[command.index("--resolution") + 1] == "720p"
+        assert command[command.index("--max-credits") + 1] == "30"
         assert command[command.index("--profile") + 1] == "p1"
         assert command[command.index("--project") + 1] == "project-1"
         assert command[-1] == "--json"
@@ -107,6 +111,12 @@ def test_auth_classification(code):
 @pytest.mark.parametrize("code", [9, 10, 15, 23, 25, 28, 31, 36])
 def test_transient_classification(code):
     assert classify(GflowResult(False, {}, code)) == "transient"
+
+
+def test_config_classification():
+    assert classify(GflowResult(False, {}, 11)) == "config"
+    assert classify(GflowResult(False, {}, 45)) == "config"
+    assert classify(GflowResult(False, {}, 1, "CreditCapExceededError")) == "config"
 
 
 def test_identity_check_classification():
@@ -1254,6 +1264,8 @@ def test_cover_background_success(cfg, studio, runner, monkeypatch):
     assert len(t2i_cmds) == 1
     t2i_cmd = t2i_cmds[0]
     assert t2i_cmd[2] == "f1 racing car dramatic cover"
+    assert "-o" not in t2i_cmd
+    assert "--out-file" in t2i_cmd
     assert t2i_cmd[t2i_cmd.index("--model") + 1] == cfg.cover_image_model
     assert t2i_cmd[t2i_cmd.index("--aspect") + 1] == job["aspect"]
     assert t2i_cmd[t2i_cmd.index("--profile") + 1] == job["account"]["profile"]
@@ -1394,3 +1406,38 @@ def test_resolve_cover_raw_reads_images_list_and_falls_back(tmp_path):
     stale = SimpleNamespace(payload={"path": str(tmp_path / "missing.png")})
     assert runner._resolve_cover_raw(stale, tmp_path / "cover_raw.png") == real
     assert runner._resolve_cover_raw(SimpleNamespace(payload={}), tmp_path / "nothing.png") is None
+
+
+def test_video_max_credits_omitted_when_unset_or_non_positive(cfg, runner, tmp_path):
+    out = tmp_path / "clip.mp4"
+    res_none = runner.gflow.t2v("p", profile="p1", project="project-1", model="omni-1.2-flash", aspect="9:16", duration=10, out=out)
+    res_zero = runner.gflow.t2v("p", profile="p1", project="project-1", model="omni-1.2-flash", aspect="9:16", duration=10, out=out, max_credits=0)
+    assert res_none.ok and res_zero.ok
+    for cmd in calls(cfg):
+        assert "--max-credits" not in cmd
+        assert "-o" not in cmd
+        assert cmd[cmd.index("--out-file") + 1] == str(out)
+        assert cmd[cmd.index("--resolution") + 1] == "720p"
+
+
+@pytest.mark.parametrize(
+    "payload_extra,suffix",
+    [
+        ({"videos": [{"local_path": "{file}"}]}, ".mp4"),
+        ({"clips": [{"local_path": "{file}"}]}, ".mp4"),
+        ({}, ".webm"),
+    ],
+)
+def test_generate_clip_path_fallbacks(cfg, runner, monkeypatch, payload_extra, suffix):
+    state = JobState(cfg.work_dir, 1, 1)
+    state.directory.mkdir(parents=True, exist_ok=True)
+    out = state.directory / "clip-1.mp4"
+    actual = out.with_suffix(suffix) if suffix != ".mp4" else state.directory / "alt-clip-1.mp4"
+    actual.write_bytes(b"mp4-bytes")
+
+    formatted = json.loads(json.dumps(payload_extra).replace("{file}", str(actual)))
+    formatted["media_id"] = "m-fallback-1"
+    monkeypatch.setattr(runner.gflow, "t2v", lambda *a, **kw: GflowResult(True, formatted, 0))
+
+    clip = runner._generate_clip(payload(1), state, index=1, prompt="p", is_t2v=True, frame=None, out=out, project="project-1")
+    assert clip == {"media_id": "m-fallback-1", "path": str(actual.resolve())}

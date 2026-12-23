@@ -313,8 +313,8 @@ def test_planner_clip_precedence_and_created_job(db_session, fanpage, monkeypatc
     job = db_session.query(VideoJob).filter_by(idea_id=idea_id).one()
     stored_idea = db_session.query(VideoIdea).filter_by(id=idea_id).one()
     assert job.status == "queued"
-    assert job.credits_estimate == expected * 15
-    assert job.model == "omni-flash"
+    assert job.credits_estimate == expected * 30
+    assert job.model == "omni-1.2-flash"
     assert job.clips == rendered
     assert stored_idea.status == "queued"
     assert stored_idea.variables == {"part": "stored"}

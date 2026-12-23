@@ -35,15 +35,15 @@ def test_ai_video_template_registry():
     assert len(templates) >= 1
     t = video_templates.get_template("motorsport_tech_explainer")
     assert t.key == "motorsport_tech_explainer"
-    assert t.model == "omni-flash"
+    assert t.model == "omni-1.2-flash"
     assert t.aspect == "9:16"
     assert t.clip_seconds == 10
-    assert t.credits_per_clip == 15
+    assert t.credits_per_clip == 30
     assert t.clip_options == (2, 3)
     assert t.default_clips == 2
     assert "f1" in t.niches
-    assert video_templates.credits_estimate(t, 2) == 30
-    assert video_templates.credits_estimate(t, 3) == 45
+    assert video_templates.credits_estimate(t, 2) == 60
+    assert video_templates.credits_estimate(t, 3) == 90
 
     with pytest.raises(ValueError, match="unknown template"):
         video_templates.get_template("non_existent_template")

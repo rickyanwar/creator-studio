@@ -327,12 +327,35 @@ class JobRunner:
         state.data["uploaded"] = True
         state.save()
 
+    def _resolve_clip_path(self, result, out: Path) -> Path | None:
+        payload = getattr(result, "payload", {})
+        payload = payload if isinstance(payload, dict) else {}
+        candidates = [Path(v) for v in (payload.get("local_path"), payload.get("path")) if v]
+        for list_key in ("videos", "clips"):
+            items = payload.get(list_key)
+            if isinstance(items, list) and items and isinstance(items[0], dict):
+                for key in ("local_path", "path"):
+                    if items[0].get(key):
+                        candidates.append(Path(items[0][key]))
+        out_abs = out if out.is_absolute() else self.cfg.cli_dir / out
+        candidates.append(out_abs)
+        if out_abs.parent.is_dir():
+            for match in sorted(out_abs.parent.iterdir()):
+                if match != out_abs and match.stem == out_abs.stem:
+                    candidates.append(match)
+        for cand in candidates:
+            p = cand if cand.is_absolute() else self.cfg.cli_dir / cand
+            if p.is_file() and p.stat().st_size > 0:
+                return p
+        return None
+
     def _generate_clip(self, job, state, *, index, prompt, is_t2v, frame, out, project):
         """Generate one clip file, preserving the existing retry and recovery behavior."""
         jid, generation = job["id"], job["generation"]
         profile = job["account"]["profile"]
         kwargs = dict(profile=profile, project=project, model=job["model"],
-                      aspect=job["aspect"], duration=job["clip_seconds"], out=out)
+                      aspect=job["aspect"], duration=job["clip_seconds"], out=out,
+                      max_credits=job.get("credits_per_clip"))
         submit_time = datetime.now(timezone.utc)
         if is_t2v:
             result = self.gflow.t2v(prompt, **kwargs)
@@ -391,12 +414,19 @@ class JobRunner:
                 if not result.ok:
                     self._fail(jid, generation, result, profile=profile)
                     return None
-        path = Path(result.payload.get("local_path") or result.payload.get("path") or out)
-        if not path.is_absolute():
-            path = self.cfg.cli_dir / path
-        if not path.is_file() or not path.stat().st_size:
+        path = self._resolve_clip_path(result, out)
+        if path is None:
             raise ValueError("CLI did not write clip")
-        return {"media_id": result.payload["media_id"], "path": str(path.resolve())}
+        media_id = result.payload.get("media_id")
+        if not media_id:
+            for list_key in ("videos", "clips"):
+                items = result.payload.get(list_key)
+                if isinstance(items, list) and items and isinstance(items[0], dict) and items[0].get("media_id"):
+                    media_id = items[0]["media_id"]
+                    break
+        if not media_id:
+            media_id = result.payload["media_id"]
+        return {"media_id": media_id, "path": str(path.resolve())}
 
     def _qc_clip(self, job, state, *, index, clip, is_t2v, frame, project):
         jid, generation = job["id"], job["generation"]

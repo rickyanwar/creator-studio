@@ -59,7 +59,7 @@ elif args[:2] == ["image", "t2i"]:
     if mode == "t2i_fail" or os.getenv("FAKE_GF_T2I_FAIL"):
         print(json.dumps({"status": "fail", "error": {"class": "T2iError", "detail": "fake t2i failure", "exit_code": 1}}))
         sys.exit(1)
-    out = Path(flag("-o"))
+    out = Path(flag("--out-file"))
     out.parent.mkdir(parents=True, exist_ok=True)
     subprocess.run([os.environ["FAKE_FFMPEG"], "-v", "error", "-y", "-f", "lavfi", "-i",
                     "color=c=blue:s=180x320", "-frames:v", "1", str(out)], check=True)
@@ -111,7 +111,7 @@ else:
                 payload["error"]["media_id"] = "recovered-media-1"
             print(json.dumps(payload))
             sys.exit(7)
-    out = Path(flag("-o"))
+    out = Path(flag("--out-file"))
     subprocess.run([os.environ["FAKE_FFMPEG"], "-v", "error", "-y", "-f", "lavfi", "-i",
                     "testsrc=size=180x320:rate=24", "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000",
                     "-t", "1", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", str(out)], check=True)

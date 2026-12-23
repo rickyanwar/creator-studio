@@ -11,13 +11,13 @@
   "usage": "Any everyday health topic (how a treatment, device, body process or common condition works, or how to use something correctly). Facts only from research_notes; explain, never give personal medical advice.",
   "generation": {
     "engine": "Google Flow via gflow-cli",
-    "model": "omni-flash",
+    "model": "omni-1.2-flash",
     "aspect": "9:16",
     "clip_seconds": 10,
     "clips": 4,
     "total_seconds": 40,
-    "credits_per_clip": 15,
-    "total_credits": 60,
+    "credits_per_clip": 30,
+    "total_credits": 120,
     "continuity": "every clip is its own t2v generation with two shots; the look is kept by the identical style block and visual_subject in every clip, not by frame chaining",
     "audio": "narration spoken by Flow inside the clip"
   },

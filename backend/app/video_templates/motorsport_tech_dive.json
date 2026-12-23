@@ -14,13 +14,13 @@
   "inspiration": "Owner reference reels (GRID MECHANICS style): a real braking moment, a cut to the same assembly seen through transparent bodywork with one airflow path drawn in light, then the car exits the corner; dense fact-based narration from the first second.",
   "generation": {
     "engine": "Google Flow via gflow-cli",
-    "model": "omni-flash",
+    "model": "omni-1.2-flash",
     "aspect": "9:16",
     "clip_seconds": 10,
     "clips": 1,
     "total_seconds": 10,
-    "credits_per_clip": 15,
-    "total_credits": 15,
+    "credits_per_clip": 30,
+    "total_credits": 30,
     "narration": "spoken by Flow inside the clip; never external TTS"
   },
   "blocks": {

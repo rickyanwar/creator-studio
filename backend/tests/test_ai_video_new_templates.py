@@ -28,19 +28,19 @@ def test_new_templates_load_and_list():
 
     t_innov = video_templates.get_template("motorsport_legend_innovation")
     assert t_innov.key == "motorsport_legend_innovation"
-    assert t_innov.model == "omni-flash"
+    assert t_innov.model == "omni-1.2-flash"
     assert t_innov.aspect == "9:16"
     assert t_innov.clip_seconds == 10
-    assert t_innov.credits_per_clip == 15
+    assert t_innov.credits_per_clip == 30
     assert t_innov.clip_options == (1, 2, 3, 4)
     assert t_innov.default_clips == 2
 
     t_corner = video_templates.get_template("motorsport_corner_masterclass")
     assert t_corner.key == "motorsport_corner_masterclass"
-    assert t_corner.model == "omni-flash"
+    assert t_corner.model == "omni-1.2-flash"
     assert t_corner.aspect == "9:16"
     assert t_corner.clip_seconds == 10
-    assert t_corner.credits_per_clip == 15
+    assert t_corner.credits_per_clip == 30
     assert t_corner.clip_options == (1, 2, 3, 4)
     assert t_corner.default_clips == 2
 

@@ -20,6 +20,14 @@ router = APIRouter(prefix="/worker/gflow", tags=["gflow_worker"])
 
 WORKER_ID_REGEX = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
 
+# Flow retired these video models on 2026-12-22; gflow-cli refuses them (exit 11).
+RETIRED_VIDEO_MODELS = {"omni-flash": "omni-1.2-flash"}
+
+
+def current_video_model(model: str) -> str:
+    """The model to send to gflow-cli: a retired name is replaced by its successor."""
+    return RETIRED_VIDEO_MODELS.get(model, model)
+
 
 def _validate_worker_id(worker_id: str):
     if not WORKER_ID_REGEX.match(worker_id):
@@ -79,7 +87,7 @@ class FailRequest(BaseModel):
     message: str
 
 
-VALID_FAIL_REASONS = {"transient", "out_of_credits", "auth", "policy", "lost_checkpoint", "other", "upload_terms", "unusual_activity", "usage_limit", "agent_only", "identity_check"}
+VALID_FAIL_REASONS = {"transient", "out_of_credits", "auth", "policy", "lost_checkpoint", "other", "upload_terms", "unusual_activity", "usage_limit", "agent_only", "identity_check", "config"}
 
 
 @router.post("/session")
@@ -126,9 +134,10 @@ def claim(
             "fanpage_id": job.fanpage_id,
             "template_key": job.template_key,
             "title": job.title,
-            "model": job.model,
+            "model": current_video_model(job.model),
             "aspect": job.aspect,
             "clip_seconds": job.clip_seconds,
+            "credits_per_clip": job.credits_per_clip,
             "clips": job.clips,
             "clips_done": job.clips_done,
             "flow_project_id": job.flow_project_id,
