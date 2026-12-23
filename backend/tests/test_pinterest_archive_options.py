@@ -147,8 +147,30 @@ def test_article_needs_facts_and_enough_text(monkeypatch):
     monkeypatch.setattr(pinterest_article, "wikipedia_notes", lambda query: "Notes")
     monkeypatch.setattr(pinterest_article, "_generate", lambda prompt, fanpage_id: "word " * 20)
     assert pinterest_article.write_article(**args) is None
+    monkeypatch.setattr(pinterest_article, "_generate", lambda prompt, fanpage_id: "word " * 100)
+    assert len(pinterest_article.write_article(**args).split()) == 100
     monkeypatch.setattr(pinterest_article, "_generate", lambda prompt, fanpage_id: "word " * 300)
     assert len(pinterest_article.write_article(**args).split()) == 300
+
+
+def test_sentences_that_describe_the_photo_are_removed():
+    article = (
+        "Alain Prost is pictured with McLaren-Honda, the team of his best years. He won four titles.\n\n"
+        "In this photo he smiles. McLaren won 15 of 16 races."
+    )
+    assert pinterest_article.drop_photo_talk(article) == "He won four titles.\n\nMcLaren won 15 of 16 races."
+    assert pinterest_article.drop_photo_talk(
+        "Seen here at Silverstone.\n\nThe picture of consistency, he won again."
+    ) == "The picture of consistency, he won again."
+
+
+def test_prompt_asks_for_a_short_story_without_photo_talk():
+    assert "120 to 170 words" in pinterest_article._PROMPT
+    assert "pictured" in pinterest_article._PROMPT
+    formatted = pinterest_article._PROMPT.format(
+        niche="F1", title="t", description="d", notes="n", language="British English",
+    )
+    assert '{"article":' in formatted
 
 
 def test_article_keeps_the_hashtags_of_the_short_caption():

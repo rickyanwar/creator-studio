@@ -125,6 +125,9 @@ export function CaptionsTab({
               }
             }}
           />
+          <p className="text-xs text-text2 mt-1">
+            Entries starting with # are always added to Pinterest captions as hashtags.
+          </p>
         </div>
 
         {/* Must Avoid tags */}

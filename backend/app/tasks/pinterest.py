@@ -173,18 +173,21 @@ def _consume_one(db, fanpage) -> bool:
     # hashtags appended fresh here (never baked into idea.description, which
     # stays clean for the design/queue display). Generated at consume time
     # rather than idea-creation time so a later pinterest_custom_prompt edit
-    # still applies to ideas that were already queued.
+    # still applies to ideas that were already queued. Brand hashtags (Must
+    # Include entries starting with #) always come first.
     post_caption = idea.description
-    from app.services.fanpage_caption import caption_settings
+    from app.services.fanpage_caption import brand_hashtags, caption_settings, merge_hashtags
     cs = caption_settings(fanpage)
+    generated = ""
     if cs.hashtag_count:
         try:
             from app.services.news_copywriter import generate_pinterest_hashtags
-            hashtags = generate_pinterest_hashtags(fanpage, idea.title, idea.description)
-            if hashtags:
-                post_caption = f"{idea.description}\n\n{hashtags}"
+            generated = generate_pinterest_hashtags(fanpage, idea.title, idea.description) or ""
         except Exception as exc:
             logger.warning("Pinterest: hashtag generation failed for idea %d: %s", idea.id, exc)
+    hashtags = merge_hashtags(brand_hashtags(cs), generated)
+    if hashtags:
+        post_caption = f"{idea.description}\n\n{hashtags}"
 
     job = PublishJob(
         fanpage_id=fanpage.id,

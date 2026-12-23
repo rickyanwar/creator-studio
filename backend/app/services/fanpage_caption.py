@@ -79,6 +79,44 @@ def caption_settings(fanpage) -> CaptionSettings:
     )
 
 
+def brand_hashtags(cs: CaptionSettings) -> list[str]:
+    """Hashtags the brand always wants: the Must Include entries that start with "#"."""
+    out: list[str] = []
+    seen: set[str] = set()
+    for entry in cs.must_include:
+        tag = entry.strip() if isinstance(entry, str) else ""
+        if not tag.startswith("#") or len(tag) < 2:
+            continue
+        key = tag.lower()
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append(tag)
+    return out
+
+
+def merge_hashtags(*groups: str | list[str]) -> str:
+    """One space-separated hashtag line from several groups, first spelling kept, case-insensitive duplicates dropped."""
+    out: list[str] = []
+    seen: set[str] = set()
+    for group in groups:
+        if not group:
+            continue
+        if isinstance(group, str):
+            items = re.findall(r"#\w+", group)
+        else:
+            items = [item.strip() for item in group if isinstance(item, str)]
+        for tag in items:
+            if not tag:
+                continue
+            key = tag.lower()
+            if key in seen:
+                continue
+            seen.add(key)
+            out.append(tag)
+    return " ".join(out)
+
+
 _CREDIT_LINE_RE = re.compile(
     r"^\W{0,3}(?:(?:credits?|kredit|cr|via|source|sources|sumber|photo|foto|pic)\b|[📸📷])\s*(?:[:：\-–—]\s*\S|@\S)",
     re.IGNORECASE,

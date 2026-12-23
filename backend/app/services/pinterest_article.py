@@ -16,12 +16,13 @@ _WIKI_API = "https://en.wikipedia.org/w/api.php"
 _WIKI_HEADERS = {"User-Agent": "photo-caption-research/1.0"}
 _WIKI_PAGES = 3
 _NOTES_PER_PAGE = 7000
-_MIN_WORDS = 180
+_MIN_WORDS = 80
 _NUMBER_RE = re.compile(r"\d+(?:[.,]\d+)*")
 _SENTENCE_RE = re.compile(r"(?<=[.!?])\s+(?=[A-Z0-9\"“‘'])")
 _HASHTAG_TAIL_RE = re.compile(r"(?:\s*#\w+)+\s*$")
+_PHOTO_TALK_RE = re.compile(r"\bpictured\b|\bseen here\b|\bin this (?:photo|picture|image|shot)\b|\bthis (?:photo|picture|image|shot) (?:shows|captures)\b", re.IGNORECASE)
 
-_PROMPT = """Write the text of a Facebook post for a history page about {niche}. The post shows one archive photo. People find it through search, so it must be a full article, not a caption.
+_PROMPT = """Write the text of a Facebook post for a history page about {niche}. The post shows one archive photo. Readers scroll fast and people also find it through search, so tell one short story well.
 
 PHOTO: {title}
 CHECKED CAPTION: {description}
@@ -30,10 +31,11 @@ NOTES (the only source of facts; pages about something else must be ignored):
 {notes}
 
 HOW TO WRITE
-- Language: {language}. Length: 350 to 450 words, in 5 to 7 short paragraphs with an empty line between them.
-- First sentence: at most 125 characters, names who and what is in the photo.
-- Then tell the story: what the car or person is, how it came about, what made it special, its results, the people around it, how it is remembered.
-- Use the full names people search for (driver, team, car, season, circuit) where they fit naturally. Do not repeat them just to repeat them.
+- Language: {language}. Length: 120 to 170 words, in 2 or 3 short paragraphs with an empty line between them.
+- Open with the story, not with the photo. The first sentence is at most 125 characters and gives a striking fact about the person, team or car, using the full name people search for.
+- Never describe the photo itself. Do not use the words "pictured", "seen here", "in this photo", "this image", "this shot" or "captured", and do not start with "<name> with <team>".
+- Then keep only the one or two most interesting things from the NOTES: what made them special, a key result, a rival, how they are remembered. Leave everything else out.
+- Use the full names of the driver, team, car, season or circuit where they fit naturally. Do not repeat them just to repeat them.
 - Plain, lively sentences, like a knowledgeable fan telling a friend.
 
 FACTS
@@ -85,6 +87,16 @@ def keep_supported_sentences(article: str, sources: str) -> str:
     return "\n\n".join(paragraphs)
 
 
+def drop_photo_talk(article: str) -> str:
+    """`article` without sentences that describe the photo ("X is pictured with Y") instead of telling the story."""
+    paragraphs = []
+    for paragraph in re.split(r"\n\s*\n", article.strip()):
+        kept = [sentence for sentence in _SENTENCE_RE.split(paragraph.strip()) if not _PHOTO_TALK_RE.search(sentence)]
+        if kept:
+            paragraphs.append(" ".join(kept))
+    return "\n\n".join(paragraphs)
+
+
 def _parse_article(raw: str) -> str:
     from app.services.pinterest_identify import last_json_object
 
@@ -122,7 +134,7 @@ def write_article(*, title: str, description: str, niche: str, language: str, fa
     except Exception as exc:
         logger.warning("Pinterest article failed for %r: %s", title, exc)
         return None
-    checked = keep_supported_sentences(article, f"{title}\n{description}\n{notes}")
+    checked = drop_photo_talk(keep_supported_sentences(article, f"{title}\n{description}\n{notes}"))
     words = len(checked.split())
     if words < _MIN_WORDS:
         logger.warning("Pinterest article for %r dropped: only %d words are backed by the notes", title, words)
