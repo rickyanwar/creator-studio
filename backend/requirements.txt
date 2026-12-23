@@ -25,6 +25,7 @@ bcrypt==4.2.1
 
 # ── HTTP client ────────────────────────────────
 httpx==0.28.1
+curl_cffi==0.17.1  # Chrome TLS/HTTP2 fingerprint for direct public Facebook reads (facebook_direct_fetch.py)
 
 # ── News scraping ──────────────────────────────
 beautifulsoup4==4.12.3

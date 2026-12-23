@@ -621,11 +621,13 @@ def test_422_per_photo_miss_advances_check_timestamp_and_continues(db, monkeypat
     resp_422 = httpx.Response(422, json={"error": "Compact Facebook response unusable"}, request=req)
     bad_html = '<html><body><pre id="studio-compact-reader-result">{"error":"not public"}</pre></body></html>'
     resp_ok_miss = httpx.Response(200, json={"content": {"text": bad_html}, "usage": {"tokens": 500}}, request=req)
-    post_mock = MagicMock(side_effect=[resp_422, resp_ok_miss])
+    # Every read is walled (422 or an error envelope): each photo uses all retry attempts, then the sweep moves on.
+    replies = iter([resp_422, resp_ok_miss] * engagement_svc._FETCH_ATTEMPTS)
+    post_mock = MagicMock(side_effect=lambda *a, **kw: next(replies))
     monkeypatch.setattr(image_downloader.httpx, "post", post_mock)
 
     assert facebook_photo._topup_queue(db, fp) == 0
-    assert post_mock.call_count == 2
+    assert post_mock.call_count == 2 * engagement_svc._FETCH_ATTEMPTS
     for watch in db.query(FacebookPhotoWatch).order_by(FacebookPhotoWatch.fbid.asc()).all():
         assert watch.first_checked_at == t0
         assert watch.last_checked_at == t0

@@ -161,7 +161,7 @@ def _seen_fbids(db, fanpage_id: int) -> set[str]:
     return seen
 
 
-_FETCH_ATTEMPTS = 3
+_FETCH_ATTEMPTS = 5
 
 
 def _photo_grid_nodes(payload: object) -> Iterator[dict]:
@@ -229,29 +229,48 @@ def _parse_grid_candidates(html: str) -> list[FacebookPhotoCandidate]:
 def fetch_photo_candidates(
     page_url: str, limit: int = _CANDIDATES_PER_TICK, skip_fbids: set[str] | None = None,
 ) -> list[FacebookPhotoCandidate]:
-    """Fetch compact public grid data via Jina and return up to `limit` unseen viewer images."""
+    """Read the public grid directly from the server IP, else via compact Jina; return up to `limit` unseen viewer images."""
+    from app.services import facebook_direct_fetch
     from app.services.facebook_photo_compact import COMPACT_GRID_FORMAT, decode_compact_grid_html
     from app.services.image_downloader import _9router_fetch
 
     if limit <= 0:
         return []
     base = _photos_url(page_url)
-    separator = "&" if "?" in base else "?"
-    for attempt in range(1, _FETCH_ATTEMPTS + 1):
-        raw = _9router_fetch(
-            f"{base}{separator}_cb={uuid.uuid4().hex[:10]}",
-            context="facebook_photo_source",
-            provider="jina-reader",
-            response_format=COMPACT_GRID_FORMAT,
-        )
-        html = decode_compact_grid_html(raw)
-        candidates = _parse_grid_candidates(html)
+
+    candidates = []
+    direct_html = facebook_direct_fetch.fetch_facebook_html(base)
+    if direct_html:
+        candidates = _parse_grid_candidates(direct_html)
         if candidates:
-            break
-        logger.info("Facebook photo: %s attempt %d had no viewer images (%d chars)", base, attempt, len(html))
-    else:
-        logger.warning("Facebook photo: %s returned no viewer images after %d attempts", base, _FETCH_ATTEMPTS)
-        return []
+            facebook_direct_fetch.record_parse_hit()
+            logger.info("Facebook photo: %s read directly (%d photos)", base, len(candidates))
+        else:
+            facebook_direct_fetch.record_parse_miss()
+
+    if not candidates:
+        separator = "&" if "?" in base else "?"
+        for attempt in range(1, _FETCH_ATTEMPTS + 1):
+            try:
+                raw = _9router_fetch(
+                    f"{base}{separator}_cb={uuid.uuid4().hex[:10]}",
+                    context="facebook_photo_source",
+                    provider="jina-reader",
+                    response_format=COMPACT_GRID_FORMAT,
+                )
+            except httpx.HTTPStatusError as exc:
+                if exc.response.status_code == 422:
+                    logger.info("Facebook photo: %s attempt %d hit the login wall (HTTP 422)", base, attempt)
+                    continue
+                raise
+            html = decode_compact_grid_html(raw)
+            candidates = _parse_grid_candidates(html)
+            if candidates:
+                break
+            logger.info("Facebook photo: %s attempt %d had no viewer images (%d chars)", base, attempt, len(html))
+        else:
+            logger.warning("Facebook photo: %s returned no viewer images after %d attempts", base, _FETCH_ATTEMPTS)
+            return []
 
     seen_fbids = set(skip_fbids or ())
     out = []

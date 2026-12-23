@@ -106,3 +106,93 @@ def test_localize_title_keeps_the_source_headline(monkeypatch):
     assert svc._localize_title("news", "Hamilton wants Horner at Ferrari", fanpage) == "**Hamilton** wants **Horner at Ferrari**"
     assert 'HEADLINE: "Hamilton wants Horner at Ferrari"' in prompts[0]
     assert "Sector One" in prompts[0]
+
+
+_VIEWER_URL = "https://scontent.example.fbcdn.net/full.jpg?stp=dst-jpg_tt6&oh=sig"
+
+
+def _compact_grid_html(fbid: str = "101") -> str:
+    import json
+
+    payload = [
+        {
+            "__typename": "TimelineAppCollectionPhotosRenderer",
+            "collection": {
+                "pageItems": {
+                    "edges": [
+                        {
+                            "node": {
+                                "node": {
+                                    "__typename": "Photo",
+                                    "id": fbid,
+                                    "accessibility_caption": "Driver shot",
+                                    "viewer_image": {"uri": _VIEWER_URL, "width": 1080, "height": 1920},
+                                }
+                            }
+                        }
+                    ]
+                }
+            },
+        }
+    ]
+    return f'<html><body><pre id="studio-compact-reader-result">{json.dumps({"payload": payload})}</pre></body></html>'
+
+
+def _walled_grid_html() -> str:
+    return '<html><body><pre id="studio-compact-reader-result">{"error":"Expected public Facebook payload not available"}</pre></body></html>'
+
+
+def _grid_http_status_error(status_code: int):
+    import httpx
+
+    req = httpx.Request("POST", "http://r")
+    return httpx.HTTPStatusError("x", request=req, response=httpx.Response(status_code, request=req))
+
+
+def test_fetch_photo_candidates_retries_walled_envelope_and_succeeds(monkeypatch):
+    from app.services import facebook_photo_source as svc
+
+    fetch = MagicMock(side_effect=[_walled_grid_html(), _walled_grid_html(), _compact_grid_html("101")])
+    monkeypatch.setattr("app.services.image_downloader._9router_fetch", fetch)
+
+    candidates = svc.fetch_photo_candidates("gpfansglobal", limit=5)
+    assert candidates == [
+        FacebookPhotoCandidate(fbid="101", image_url=_VIEWER_URL, alt_text="Driver shot", viewer_size=(1080, 1920))
+    ]
+    assert fetch.call_count == 3
+
+
+def test_fetch_photo_candidates_retries_422_and_succeeds(monkeypatch):
+    from app.services import facebook_photo_source as svc
+
+    fetch = MagicMock(side_effect=[_grid_http_status_error(422), _compact_grid_html("102")])
+    monkeypatch.setattr("app.services.image_downloader._9router_fetch", fetch)
+
+    candidates = svc.fetch_photo_candidates("gpfansglobal", limit=5)
+    assert candidates == [
+        FacebookPhotoCandidate(fbid="102", image_url=_VIEWER_URL, alt_text="Driver shot", viewer_size=(1080, 1920))
+    ]
+    assert fetch.call_count == 2
+
+
+def test_fetch_photo_candidates_all_422_returns_empty_after_five_attempts(monkeypatch):
+    from app.services import facebook_photo_source as svc
+
+    fetch = MagicMock(side_effect=_grid_http_status_error(422))
+    monkeypatch.setattr("app.services.image_downloader._9router_fetch", fetch)
+
+    assert svc.fetch_photo_candidates("gpfansglobal", limit=5) == []
+    assert svc._FETCH_ATTEMPTS == 5
+    assert fetch.call_count == svc._FETCH_ATTEMPTS
+
+
+def test_fetch_photo_candidates_500_propagates_without_retry(monkeypatch):
+    import httpx
+    from app.services import facebook_photo_source as svc
+
+    fetch = MagicMock(side_effect=_grid_http_status_error(500))
+    monkeypatch.setattr("app.services.image_downloader._9router_fetch", fetch)
+
+    with pytest.raises(httpx.HTTPStatusError):
+        svc.fetch_photo_candidates("gpfansglobal", limit=5)
+    assert fetch.call_count == 1

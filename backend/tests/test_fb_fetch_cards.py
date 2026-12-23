@@ -39,9 +39,9 @@ def test_cache_busting_query_separator(monkeypatch):
     fetch = MagicMock(return_value=_wrap_compact_grid({"error": "Expected public Facebook payload not available"}))
     monkeypatch.setattr("app.services.image_downloader._9router_fetch", fetch)
     assert service.fetch_photo_candidates("https://m.facebook.com/profile.php?id=123") == []
-    assert fetch.call_count == 3
+    assert fetch.call_count == service._FETCH_ATTEMPTS == 5
     assert all("?id=123&sk=photos&_cb=" in call.args[0] for call in fetch.call_args_list)
-    assert len({call.args[0] for call in fetch.call_args_list}) == 3
+    assert len({call.args[0] for call in fetch.call_args_list}) == service._FETCH_ATTEMPTS
     assert all(call.kwargs["provider"] == "jina-reader" for call in fetch.call_args_list)
     assert all(call.kwargs["response_format"] == "facebook-compact-grid" for call in fetch.call_args_list)
 

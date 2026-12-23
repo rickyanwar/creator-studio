@@ -642,7 +642,7 @@ def test_positive_and_negative_cache_and_cross_client_reuse(monkeypatch):
     monkeypatch.setattr("app.services.image_downloader._9router_fetch", fetch_neg)
     assert fetch_photo_engagement("GPfanscom", PHOTO_ID_2) is None
     assert fetch_photo_engagement("https://m.facebook.com/gpfanscom", PHOTO_ID_2) is None
-    assert fetch_neg.call_count == 1
+    assert fetch_neg.call_count == svc._FETCH_ATTEMPTS
     neg_key = f"fb_photo_engagement:v1:gpfanscom:{PHOTO_ID_2}"
     assert fake_redis.ttls[neg_key] == 900
     assert json.loads(fake_redis.store[neg_key]) == {"status": "miss"}
@@ -781,7 +781,7 @@ def test_provider_unavailable_propagates_with_or_without_redis(monkeypatch):
         fetch_photo_engagement("GPfanscom", PHOTO_ID_1, fresh=True)
 
 
-def test_422_from_9router_fetch_is_per_photo_miss_without_retry(monkeypatch):
+def test_422_from_9router_fetch_retries_and_is_per_photo_miss(monkeypatch):
     from app.services import image_downloader
 
     fake = _FakeRedis()
@@ -797,5 +797,62 @@ def test_422_from_9router_fetch_is_per_photo_miss_without_retry(monkeypatch):
     monkeypatch.setattr(image_downloader.httpx, "post", post_422)
 
     assert fetch_photo_engagement("GPfanscom", PHOTO_ID_1, fresh=True) is None
-    assert post_422.call_count == 1
+    assert post_422.call_count == svc._FETCH_ATTEMPTS
     assert fake.store == {}
+
+
+def _walled_post_html() -> str:
+    return '<html><body><pre id="studio-compact-reader-result">{"error":"Expected public Facebook payload not available"}</pre></body></html>'
+
+
+def _post_http_status_error(status_code: int) -> httpx.HTTPStatusError:
+    req = httpx.Request("POST", "http://r")
+    return httpx.HTTPStatusError("x", request=req, response=httpx.Response(status_code, request=req))
+
+
+def test_walled_envelope_twice_then_valid_post_parses_engagement(monkeypatch):
+    monkeypatch.setattr(svc, "_redis_client", lambda: _FakeRedis())
+    fetch_mock = MagicMock(side_effect=[_walled_post_html(), _walled_post_html(), _compact_html_for()])
+    monkeypatch.setattr("app.services.image_downloader._9router_fetch", fetch_mock)
+
+    res = fetch_photo_engagement("GPfanscom", PHOTO_ID_1)
+    assert res == FacebookPhotoEngagement(post_url=CANONICAL_1, likes=77, comments=3, reactions=102)
+    assert fetch_mock.call_count == 3
+
+
+def test_422_then_valid_post_parses_engagement(monkeypatch):
+    monkeypatch.setattr(svc, "_redis_client", lambda: _FakeRedis())
+    fetch_mock = MagicMock(side_effect=[_post_http_status_error(422), _compact_html_for()])
+    monkeypatch.setattr("app.services.image_downloader._9router_fetch", fetch_mock)
+
+    res = fetch_photo_engagement("GPfanscom", PHOTO_ID_1)
+    assert res == FacebookPhotoEngagement(post_url=CANONICAL_1, likes=77, comments=3, reactions=102)
+    assert fetch_mock.call_count == 2
+
+
+def test_always_walled_post_returns_empty_after_five_calls(monkeypatch):
+    fetch_mock = MagicMock(return_value=_walled_post_html())
+    monkeypatch.setattr("app.services.image_downloader._9router_fetch", fetch_mock)
+
+    assert svc._fetch_post_html(CANONICAL_1) == ""
+    assert svc._FETCH_ATTEMPTS == 5
+    assert fetch_mock.call_count == svc._FETCH_ATTEMPTS
+
+
+def test_always_422_post_raises_after_five_calls(monkeypatch):
+    fetch_mock = MagicMock(side_effect=_post_http_status_error(422))
+    monkeypatch.setattr("app.services.image_downloader._9router_fetch", fetch_mock)
+
+    with pytest.raises(httpx.HTTPStatusError):
+        svc._fetch_post_html(CANONICAL_1)
+    assert svc._FETCH_ATTEMPTS == 5
+    assert fetch_mock.call_count == svc._FETCH_ATTEMPTS
+
+
+def test_500_post_raises_immediately_without_retry(monkeypatch):
+    fetch_mock = MagicMock(side_effect=_post_http_status_error(500))
+    monkeypatch.setattr("app.services.image_downloader._9router_fetch", fetch_mock)
+
+    with pytest.raises(httpx.HTTPStatusError):
+        svc._fetch_post_html(CANONICAL_1)
+    assert fetch_mock.call_count == 1

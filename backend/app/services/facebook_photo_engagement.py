@@ -50,10 +50,10 @@ _MAX_COUNT_DIGITS = len(str(_PG_INT_MAX))
 
 _POSITIVE_CACHE_TTL_SECONDS = 60 * 60
 _NEGATIVE_CACHE_TTL_SECONDS = 15 * 60
-_CLAIM_TTL_SECONDS = 110  # must outlive two 50s fetch attempts below
+_CLAIM_TTL_SECONDS = 280  # must outlive five 50s fetch attempts below
 _REDIS_SOCKET_TIMEOUT_SECONDS = 1.0
 _FETCH_TIMEOUT_SECONDS = 50.0
-_FETCH_ATTEMPTS = 2  # a timeout is retried once: the page is usually ready by then
+_FETCH_ATTEMPTS = 5  # a timeout or a login wall is retried (owner 2026-12-23)
 _CACHE_KEY_PREFIX = "fb_photo_engagement:v1"
 _CLAIM_KEY_PREFIX = "fb_photo_engagement:lock:v1"
 _RELEASE_LUA = "if redis.call('get', KEYS[1]) == ARGV[1] then return redis.call('del', KEYS[1]) end return 0"
@@ -541,7 +541,7 @@ def _release_claim(client, lock_key: str, token: str) -> None:
 
 
 def _fetch_post_html(post_route: str) -> str:
-    """Fetch the compact post page; only a timeout is retried, any other error goes to the caller."""
+    """Fetch the compact post page; only a timeout or a login wall is retried, any other error goes to the caller."""
     from app.services.facebook_photo_compact import COMPACT_POST_FORMAT, decode_compact_post_html
     from app.services.image_downloader import _9router_fetch
 
@@ -554,11 +554,21 @@ def _fetch_post_html(post_route: str) -> str:
                 provider="jina-reader",
                 timeout=_FETCH_TIMEOUT_SECONDS,
             )
-            return decode_compact_post_html(raw)
         except httpx.TimeoutException:
             if attempt == _FETCH_ATTEMPTS:
                 raise
             logger.info("Facebook photo engagement: attempt %d timed out, retrying %s", attempt, post_route)
+            continue
+        except httpx.HTTPStatusError as exc:
+            if exc.response.status_code != 422 or attempt == _FETCH_ATTEMPTS:
+                raise
+            logger.info("Facebook photo engagement: attempt %d hit the login wall, retrying %s", attempt, post_route)
+            continue
+
+        html = decode_compact_post_html(raw)
+        if html or attempt == _FETCH_ATTEMPTS:
+            return html
+        logger.info("Facebook photo engagement: attempt %d hit the login wall, retrying %s", attempt, post_route)
     raise RuntimeError("no fetch attempt was made")
 
 
@@ -605,18 +615,28 @@ def fetch_photo_engagement(page_url: str, photo_id: str, *, fresh: bool = False)
             return cached
 
     try:
-        try:
-            html = _fetch_post_html(post_route)
-        except WebFetchUnavailable:
-            raise
-        except _TRANSIENT_FETCH_ERRORS as exc:
-            logger.warning(
-                "Facebook photo engagement: live fetch failed for %s/%s (%s)",
-                source_owner, pid, type(exc).__name__,
-            )
-            return None
+        from app.services import facebook_direct_fetch
 
-        result = parse_photo_engagement(html, pid, page_url)
+        result = None
+        direct_html = facebook_direct_fetch.fetch_facebook_html(post_route)
+        if direct_html:
+            result = parse_photo_engagement(direct_html, pid, page_url)
+            if result is not None:
+                facebook_direct_fetch.record_parse_hit()
+
+        if result is None:
+            try:
+                html = _fetch_post_html(post_route)
+            except WebFetchUnavailable:
+                raise
+            except _TRANSIENT_FETCH_ERRORS as exc:
+                logger.warning(
+                    "Facebook photo engagement: live fetch failed for %s/%s (%s)",
+                    source_owner, pid, type(exc).__name__,
+                )
+                return None
+
+            result = parse_photo_engagement(html, pid, page_url)
         _write_cache(client, cache_key, result)
         return result
     finally:

@@ -307,7 +307,7 @@ def test_fetch_photo_candidates_requests_compact_grid_and_fails_closed(monkeypat
 
 def test_engagement_requests_compact_post_with_updated_timeout_and_ttl(monkeypatch):
     assert engagement_svc._FETCH_TIMEOUT_SECONDS == 50.0
-    assert engagement_svc._CLAIM_TTL_SECONDS == 110
+    assert engagement_svc._CLAIM_TTL_SECONDS == 280
     assert engagement_svc._CLAIM_TTL_SECONDS > engagement_svc._FETCH_ATTEMPTS * engagement_svc._FETCH_TIMEOUT_SECONDS
 
     monkeypatch.setattr(engagement_svc, "_redis_client", lambda: None)

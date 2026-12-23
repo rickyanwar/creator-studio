@@ -42,3 +42,9 @@ def _after_metadata_create(metadata, connection, **kwargs):
 
 event.listen(Table, "after_create", _create_group_share_tables)
 event.listen(MetaData, "after_create", _after_metadata_create)
+
+
+@pytest.fixture(autouse=True)
+def _no_direct_facebook_fetch(monkeypatch):
+    """Unit tests never call Facebook; tests of the direct path re-enable it explicitly."""
+    monkeypatch.setenv("FACEBOOK_DIRECT_FETCH", "0")
