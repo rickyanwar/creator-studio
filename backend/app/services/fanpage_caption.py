@@ -117,6 +117,13 @@ def merge_hashtags(*groups: str | list[str]) -> str:
     return " ".join(out)
 
 
+def caption_hashtags(brand: list[str], generated: str) -> str:
+    """Hashtag line for a caption: the generated tags first, then the brand's own tags last (brand spelling kept)."""
+    brand_keys = {tag.lower() for tag in brand}
+    kept = [tag for tag in re.findall(r"#\w+", generated or "") if tag.lower() not in brand_keys]
+    return merge_hashtags(kept, brand)
+
+
 _CREDIT_LINE_RE = re.compile(
     r"^\W{0,3}(?:(?:credits?|kredit|cr|via|source|sources|sumber|photo|foto|pic)\b|[📸📷])\s*(?:[:：\-–—]\s*\S|@\S)",
     re.IGNORECASE,

@@ -203,7 +203,7 @@ Comprehensive architecture and implementation map covering content discovery, de
   - Classifies title into `"quote"` vs `"news"`.
   - Guard against combat-sports/motorsport nicknames: `_has_real_quote` (`pinterest_classifier.py:10`) requires quoted span $\ge$ 4 words. Names like `Anderson "The Spider" Silva` are classified as `"news"`, preventing giant decorative quote marks around person names (`pinterest_classifier.py:32-50`).
 - **Hashtag Injection** (`backend/app/services/news_copywriter.py:883` `generate_pinterest_hashtags`):
-  - Mode 5 description serves as Facebook caption. At consume time, AI generates exactly `cs.hashtag_count` hashtags, appended to caption (`tasks/pinterest.py:179-182`).
+  - Mode 5 description serves as Facebook caption. At consume time, AI generates exactly `cs.hashtag_count` hashtags; the brand's Must Include entries that start with # are always added after them (`fanpage_caption.caption_hashtags`, case-insensitive duplicates dropped), then the line is appended to the caption (`tasks/pinterest.py:_consume_one`).
 
 ---
 
